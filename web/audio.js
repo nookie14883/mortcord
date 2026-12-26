@@ -170,7 +170,6 @@ export function audioControls(voice,dialog,modal,notify) {
     byId('micManual').hidden=!!s.calibrate
     byId('voiceGate').hidden=s.mode!=='voice' || !!s.calibrate
     byId('pttOptions').hidden=s.mode!=='ptt'
-    byId('autoHint').textContent=s.mode==='ptt'?'Подстраивает усиление под голос':'Подстраивает порог и усиление под голос'
     byId('micKey').textContent=capturing?'Нажмите клавишу…':keyLabel(s.key)
     byId('micGlobal').closest('label').hidden=!native || !backgroundKey.test(s.key)
     byId('pttHint').textContent=s.global && native?'Работает и в других окнах.':
@@ -218,6 +217,12 @@ export function audioControls(voice,dialog,modal,notify) {
   }
   function meter(el) {
     if(el.dataset.phase!==mic.testPhase || byId('micTest').disabled!==testBlocked()) preview(el)
+    const hint=byId('autoHint'), ptt=mic.settings.mode==='ptt'
+    const auto=mic.settings.calibrate && mic.calibration
+    const summary=auto?
+      (ptt?'':'Порог '+auto.threshold+' дБ · ')+'Усиление '+(auto.gain>0?'+':'')+auto.gain+' дБ':
+      ptt?'Подстраивает усиление под голос':'Подстраивает порог и усиление под голос'
+    if(hint.textContent!==summary) hint.textContent=summary
     const phase=mic.testPhase
     const progress=phase?mic.testProgress:0
     const left=Math.ceil((1-progress)*3)

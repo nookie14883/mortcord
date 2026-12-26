@@ -66,6 +66,7 @@ fn asset(path: &str) -> Option<(&'static str, &'static str)> {
         "/chat.css" => ("text/css", include_str!("../web/chat.css")),
         "/cards.css" => ("text/css", include_str!("../web/cards.css")),
         "/cards.js" => ("text/javascript", include_str!("../web/cards.js")),
+        "/peek.js" => ("text/javascript", include_str!("../web/peek.js")),
         "/banner.js" => ("text/javascript", include_str!("../web/banner.js")),
         "/invitations.js" => ("text/javascript", include_str!("../web/invitations.js")),
         "/timeline.js" => ("text/javascript", include_str!("../web/timeline.js")),

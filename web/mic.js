@@ -27,6 +27,7 @@ if (typeof registerProcessor === 'function') {
       this.floor = new Float32Array(n/2 + 1);
       this.power = new Float32Array(n/2 + 1);
       this.gain = new Float32Array(n/2 + 1);
+      this.reference = new Float32Array(n/2 + 1);
     }
 
     reset() {
@@ -36,6 +37,8 @@ if (typeof registerProcessor === 'function') {
       this.floor.fill(0);
       this.power.fill(0);
       this.gain.fill(1);
+      this.reference.fill(0);
+      this.impact = 0;
     }
 
     fft(sign) {
@@ -71,11 +74,14 @@ if (typeof registerProcessor === 'function') {
       }
       if (energy < 1e-13) {
         power.fill(0);
+        this.reference.fill(0);
+        this.impact = Math.max(0, this.impact - size / 2);
         if (learn) for (let i=0; i<floor.length; i++) floor[i] *= .85;
         return;
       }
       imag.fill(0);
       this.fft(-1);
+      const impact = Math.min(1, this.impact / (sampleRate * .026));
       // Learn stationary background between phrases. Keep some ambience
       // below the floor to avoid isolated, metallic-sounding spectral holes.
       for (let i = 0; i <= size/2; i++) {
@@ -88,7 +94,15 @@ if (typeof registerProcessor === 'function') {
         const low = i * sampleRate / size < 65 && floor[i] > 1e-6;
         const target = Math.min(1, Math.max(.11, (ratio - 1.5) * (low ? .045 : .32)));
         gain[i] += (target - gain[i]) * (target > gain[i] ? 1 : .55);
+        // A key can ring for several frames beyond the initial attack.
+        // Keep the vocal bands and limit only new peaks above the recent
+        // speech spectrum, relaxing the limit as the impact dies away.
+        if (impact) {
+          const cap = this.reference[i] * 2.5 + floor[i] + 1e-8;
+          if (p > cap) gain[i] *= 1 - impact * (1 - Math.sqrt(cap / p));
+        } else this.reference[i] += .45 * (p - this.reference[i]);
       }
+      this.impact = Math.max(0, this.impact - size / 2);
       for (let i = 0; i < size; i++) {
         const k = Math.min(i, size - i);
         const g = gain[k] * .82 + .09 * (gain[k-1] ?? gain[k]) + .09 * (gain[k+1] ?? gain[k]);
@@ -132,7 +146,9 @@ if (typeof registerProcessor === 'function') {
           this.last = this.high = this.candidate = this.burst = this.duration = 0;
           this.peak = -100;
           this.floor = -58;
-          this.gainDb = this.measured = this.freeze = 0;
+          this.gainDb = this.measured = this.freeze = this.tail = this.ringing = 0;
+          this.nextReport = 0;
+          this.confidence = this.voicedFrames = 0;
           this.voiced = false;
         }
         // The native hotkey reports regularly. Expire it on the audio thread
@@ -151,7 +167,7 @@ if (typeof registerProcessor === 'function') {
       const size = delay.length, end = position + size - before;
       const begin = end - Math.round(sampleRate * (before ? .010 : .016));
       if (begin < sampleRate * .013) return 0;
-      let dip = false, best = .9, period = 0;
+      let dip = false, best = before ? .9 : .65, period = 0;
       for (let lag = step; lag <= sampleRate * .013; lag += step) {
         let energy = 0, cross = 0;
         for (let i = begin; i < end; i += step) {
@@ -162,24 +178,26 @@ if (typeof registerProcessor === 'function') {
         if (2 * cross < .25 * energy) dip = true;
         if (!dip || lag < sampleRate * .002 || energy < 1e-9) continue;
         const score = 2 * cross / energy;
-        if (!before && score > .65) return lag;
         if (score > best) { best = score; period = lag; }
       }
+      if (!before) this.confidence = period ? best : 0;
       return period;
     }
 
     // Look ahead inside the existing pre-roll. Only soften a sharp treble
     // attack if it has also decayed within 12–15 ms. Leave sustained sounds alone.
-    suppressClick(n, high, bright) {
-      if (!this.burst && bright && high > Math.max(1e-6, this.high * 12)) {
+    suppressClick(n, high, bright, power) {
+      if (!this.burst && bright && high > Math.max(1e-6, this.high * 9)) {
         this.burst = high;
+        this.strike = power;
         this.duration = 0;
       }
       this.high += (high - this.high) * (1 - Math.exp(-n / (sampleRate * .035)));
       if (!this.burst) return;
       this.burst = Math.max(this.burst, high);
+      this.strike = Math.max(this.strike, power);
       if (this.duration >= sampleRate * .012) {
-        if (high < this.burst * .12) this.soften();
+        if (high < this.burst * .12) this.soften(power < this.strike * .2);
         this.burst = 0;
       }
       this.duration += n;
@@ -187,7 +205,7 @@ if (typeof registerProcessor === 'function') {
 
     // A centred moving average preserves low vocal harmonics under the
     // click. Crossfade into it for 1 ms and gradually restore the treble.
-    soften() {
+    soften(decaying) {
       const {delay, position, duration, smoothed} = this, size = delay.length;
       const fade = Math.round(sampleRate * .001), radius = Math.round(sampleRate * .0006);
       const length = duration + fade - radius, start = position + size - duration - fade;
@@ -199,18 +217,33 @@ if (typeof registerProcessor === 'function') {
         smoothed[i] = sum / (2 * radius + 1);
         sum -= delay[(start + i - radius) % size];
       }
-      // When the preceding pitch is highly consistent, blend in one
-      // matching period so the click repair preserves more vocal detail.
+      // Protect ongoing speech. Only duck the resonating tail when there
+      // was no comparable signal before the impact and it is already fading.
       const period = this.period(duration + fade);
+      let previous = 0;
+      for (let i=1; i<=5*fade; i++) previous += delay[(start+size-i)%size] ** 2;
+      previous /= 5 * fade;
+      const isolated = decaying && !period && previous < this.strike * .05;
+      if (isolated || period) {
+        this.filter.impact = sampleRate * (period ? .057 : .048);
+        this.peak = db(previous);
+      }
+      if (isolated) {
+        this.ringing = sampleRate * .03;
+        this.tail = Math.round(sampleRate * .018);
+        this.candidate = 0;
+      }
       for (let i = 0; i < length; i++) {
         const k = (start + i) % size;
-        const weight = Math.min(1, i / fade, (length - i) / (fade * 8));
-        if (period && i < period) {
-          const mix = .85 * Math.min(1, (period - i) / (2 * fade));
-          smoothed[i] += (delay[(start + i - period) % size] - smoothed[i]) * mix;
+        const weight = Math.min(1, i / fade, isolated ? 1 : (length - i) / (fade * 6));
+        if (period) {
+          const mix = .9 * Math.min(1, (length - i) / (5 * fade));
+          smoothed[i] += (delay[(start + i % period - period) % size] - smoothed[i]) * mix;
         }
+        if (isolated) smoothed[i] *= .12;
         delay[k] += (smoothed[i] - delay[k]) * weight;
       }
+      if (isolated) for (let i=1; i<=radius; i++) delay[(position + size - i) % size] *= .12;
     }
 
     process(inputs, outputs) {
@@ -234,7 +267,8 @@ if (typeof registerProcessor === 'function') {
       this.last = last;
       const power = sum / n, high = diff / n * (sampleRate / 48000) ** 2;
       const bright = high > .09 * power;
-      if (p.noise) this.suppressClick(n, high, bright);
+      if (p.noise) this.suppressClick(n, high, bright, power);
+      this.ringing = Math.max(0, this.ringing - n);
       const smoothing = Math.exp(-n / (sampleRate * (power > this.power ? 0.006 : 0.025)));
       this.power = power + (this.power - power) * smoothing;
       const raw = db(power), signal = db(this.power);
@@ -243,22 +277,28 @@ if (typeof registerProcessor === 'function') {
         this.measured += n;
         if (this.measured >= sampleRate * .016) {
           this.measured = 0;
-          this.voiced = raw > -65 && this.period() > 0;
-          if (!this.voiced && !this.burst) {
-            const floor = Math.max(-70, Math.min(-32, raw));
+          this.voiced = !this.ringing && raw > -65 && this.period() > 0;
+          this.voicedFrames = this.voiced ? this.voicedFrames+1 : 0;
+          if (!this.voiced && !this.burst && !this.ringing) {
+            const floor = Math.max(-70, Math.min(-16, raw));
             this.floor += (floor - this.floor) * (floor > this.floor ? .25 : .1);
           }
         }
       }
-      this.freeze = this.voiced || this.burst || signal > this.floor + 8
+      this.freeze = this.voiced || this.burst || this.ringing || signal > this.floor + 8
         ? sampleRate * .08 : Math.max(0,this.freeze - n);
       if (p.calibrate) {
         // Measure the gate before gain. Amplifying a quiet speaker must
         // not recursively amplify background noise or keep the gate open.
-        threshold = Math.max(-59, this.floor + 9);
-        if (this.voiced && signal >= threshold) {
+        threshold = Math.min(-23, Math.max(-59, this.floor + 9));
+        // A quieter speaker can enter before the room estimate settles.
+        // Two matching pitch windows let us lower the gate, within bounds.
+        if (this.voicedFrames >= 2 && this.confidence > .72) {
+          threshold = Math.max(-59, Math.min(threshold, signal - 3));
+        }
+        if (this.voiced && !this.burst && signal >= threshold) {
           const target = Math.max(-12, Math.min(6, -21 - signal));
-          const seconds = target < this.gainDb ? .045 : .35;
+          const seconds = target < this.gainDb ? .045 : this.gainDb < 0 ? .08 : .2;
           this.gainDb += (target - this.gainDb) * (1 - Math.exp(-n / (sampleRate * seconds)));
         }
         gain = 10 ** (this.gainDb / 20);
@@ -269,8 +309,10 @@ if (typeof registerProcessor === 'function') {
       // as speech. The 40 ms delay retains the start of the first syllable.
       this.peak = Math.max(raw, this.peak - 420 * n / sampleRate);
       const limit = threshold - (this.hold ? 3 : 0);
-      if (raw >= Math.max(limit - 2, this.peak - 9) && (!bright || this.voiced && !this.burst)) this.candidate = Math.min(sampleRate * .034, this.candidate + n);
-      else this.candidate = Math.max(0, this.candidate - 2 * n);
+      const evidence = p.calibrate && this.voiced ? Math.min(signal - 6, limit - 2) : limit - 2;
+      if (!this.ringing && raw >= Math.max(evidence, this.peak - 9) && (!bright || this.voiced && !this.burst)) {
+        this.candidate = Math.min(sampleRate * .034, this.candidate + n);
+      } else this.candidate = Math.max(0, this.candidate - 2 * n);
       const confirmed = !p.noise || (this.candidate >= sampleRate * .026 && (this.voiced || signal >= this.floor + 8));
       if (signal >= limit && confirmed) this.hold = sampleRate * 0.24;
       else this.hold = Math.max(0, this.hold - n);
@@ -286,7 +328,8 @@ if (typeof registerProcessor === 'function') {
         let value = input[i];
         if (offset >= 0 || p.calibrate) {
           if (offset >= 0) value = this.delay[(this.position + offset) % this.delay.length];
-          this.delay[this.position] = input[i];
+          const envelope = this.tail ? 1 - .88 * this.tail-- / (sampleRate * .018) : 1;
+          this.delay[this.position] = input[i] * envelope;
           this.position = (this.position + 1) % this.delay.length;
         }
         if (p.noise) value = this.filter.sample(value, !this.freeze);
@@ -312,7 +355,12 @@ if (typeof registerProcessor === 'function') {
         // The UI reflects actual outgoing sound, not simply an enabled mic.
         if (this.energy / this.count >= SPEECH_POWER) this.speakingUntil = currentTime + 0.18;
         this.count = this.energy = 0;
-        this.port.postMessage({epoch:p.epoch, level, open, speaking:open && currentTime < this.speakingUntil});
+        const status = {epoch:p.epoch, level, open, speaking:open && currentTime < this.speakingUntil};
+        if (p.calibrate && currentTime >= this.nextReport) {
+          this.nextReport = currentTime + .4;
+          status.calibration = {threshold:Math.round(threshold), gain:Math.round(this.gainDb)};
+        }
+        this.port.postMessage(status);
       }
       return true;
     }
@@ -380,6 +428,7 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}) {
     const enabled = track.enabled && !track.muted;
     if (reset) {
       level = -100;
+      c.calibration = null;
       transmitting = false;
       speech(false);
       c.epoch++;
@@ -522,6 +571,7 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}) {
         if (active !== c || c.epoch !== data.epoch) return;
         if (data.expired) return press(false);
         if (data.clip) return playTest(c, data.clip);
+        if (data.calibration) c.calibration = data.calibration;
         level = data.level;
         transmitting = data.open;
         speech(data.speaking);
@@ -640,6 +690,7 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}) {
     configure, press, test, devices,
     get settings() { return settings; },
     get level() { return level; },
+    get calibration() { return active?.calibration ?? null; },
     get transmitting() { return transmitting; },
     get speaking() { return speaking; },
     get testing() { return !!active?.phase; },

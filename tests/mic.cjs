@@ -68,7 +68,10 @@ async function checkMeter(browser) {
   const click=id=>page.evaluate(id=>document.querySelector(id).click(),id)
   await click('#micCalibrate')
   for (const id of ['#micGain','#micThreshold','#micAgc']) assert.equal(await page.isVisible(id),false)
+  await page.evaluate(()=>{voice.mic.calibration={gain:4,threshold:-41};ui.sync()})
+  assert.equal(await page.textContent('#autoHint'),'Порог -41 дБ · Усиление +4 дБ')
   await click('[data-mode=ptt]')
+  assert.equal(await page.textContent('#autoHint'),'Усиление +4 дБ')
   assert.equal(await page.isVisible('#micKey'),true)
   await page.setViewportSize({width:340,height:650})
   assert.ok(await page.locator('#dialog').evaluate(el=>el.clientWidth>=el.scrollWidth),'Горизонтальная прокрутка на узком экране')
@@ -171,6 +174,38 @@ async function checkFilter(browser,rate) {
     const floor=await render(fan,true), held=await render(fan,true,false,false)
     const noisy=await render(both,true), quiet=await render(soft,true)
     const mixedQuiet=await render(soft.map((x,i)=>x+fan[i]*.4),true)
+    // Быстрый набор. Два разных затухающих корпуса, стук вниз и отпускание.
+    const keys=new Float32Array(length)
+    for (let k=0;k<23;k++) {
+      const start=Math.round((.09+k*.122+.016*random())*rate)
+      const hz=470+180*random(), level=.12+.036*random()
+      for (let j=0;j<rate*.084;j++) {
+        const t=j/rate
+        keys[start+j]+=level*(sine(hz*t)*Math.exp(-t*82)+.72*sine(1720*t)*Math.exp(-t*133)+
+          1.5*random()*Math.exp(-t*435))
+        if (t>.046) keys[start+j]+=(.06*sine(2830*t)+.18*random())*Math.exp(-295*(t-.046))
+      }
+    }
+    const typing=await render(keys,true), radio=await render(keys,true,false,false)
+    const automatic=await render(keys,true,true)
+    const desk=await render(keys.map((x,i)=>x+fan[i]*.35),true,true)
+    const talk=await render(clean.map((x,i)=>x+keys[i]),true)
+    // Меняется фон комнаты, затем после громкой фразы собеседник говорит тихо.
+    const change=fan.map((x,i)=>{
+      const t=i/rate, voice=sine(180*t)+.32*sine(540*t)+.2*sine(1080*t)
+      return x*(t<.45?.15:t<1.6?1.6:.6)+voice*(t>=1&&t<1.6?.46:t>=1.8&&t<2.8?.017:0)
+    })
+    const adjusted=await render(change,true,true)
+    const loudRoom=await render(fan.map(x=>8*x),true,true)
+    // Убедиться, что восстановлена именно фраза, а не только усилен шум.
+    let cross=0, signal=0, target=0
+    for (let i=Math.round(rate*1.9); i<rate*2.8; i++) {
+      const t=i/rate-.04
+      const expected=sine(180*t)+.32*sine(540*t)+.2*sine(1080*t)
+      cross+=adjusted[i]*expected
+      signal+=adjusted[i]**2
+      target+=expected**2
+    }
     URL.revokeObjectURL(url)
     return {
       clicks:rms(baseline,0,.68), residual:rms(filtered,0,.68),
@@ -181,6 +216,11 @@ async function checkFilter(browser,rate) {
       underVoice:rms(noisy,.8,2,speech), soft:rms(quiet,.8,2), reference:rms(soft,.76,1.96),
       quietError:rms(quiet,.8,2,speech.map(x=>x*.16)), msPerSecond:ms/rendered,
       softInFan:rms(mixedQuiet,.8,2), softError:rms(mixedQuiet,.8,2,quiet),
+      keys:rms(keys,0,2.9), typing:rms(typing,0,2.9), radio:rms(radio,0,2.9),
+      autoTyping:rms(automatic,0,2.9), desk:rms(desk,.4,2.9),
+      typingVoice:rms(talk,.8,2,speech), newRoom:rms(adjusted,.75,1),
+      afterLoud:rms(adjusted,1.9,2.15), settled:rms(adjusted,2.5,2.8),
+      loudRoom:rms(loudRoom,.8,2.9), similarity:cross/Math.sqrt(signal*target||1),
     }
   },rate)
   console.log('RMS',rate,Object.fromEntries(Object.entries(result).map(([k,v])=>[k,+v.toFixed(5)])))
@@ -192,6 +232,11 @@ async function checkFilter(browser,rate) {
   assert.ok(result.quietError<result.reference*.05,'Потеря тихой речи')
   assert.ok(result.softInFan>result.reference*.8 && result.softError<result.reference*.4,'Потеря тихой речи на фоне вентилятора')
   assert.ok(result.room<.001 && result.quiet>.02 && result.loud>.06 && result.loud<.13,'Адаптация к фону и громкости')
+  assert.ok(result.typing<.00005 && result.radio<result.keys*.13,'Набор и отпускание клавиш в паузе или на рации')
+  assert.ok(result.autoTyping<.00005 && result.desk<.00005,'Клавиатура открывает микрофон при автокалибровке')
+  assert.ok(result.typingVoice<result.keys*.38,'Резонанс клавиатуры во время разговора')
+  assert.ok(result.newRoom<.001 && result.loudRoom<.001,'Изменившийся фон открывает передачу')
+  assert.ok(result.afterLoud>.008 && result.settled>.016 && result.similarity>.8,'После громкой фразы пропала тихая речь')
   await page.close()
 }
 
@@ -318,10 +363,12 @@ async function main() {
     await wait(() => mic.speaking)
     await page.evaluate(() => mic.configure({agc:true,calibrate:true,threshold:-15,gain:0}))
     await wait(() => mic.transmitting && amplitude()>.105)
+    await wait(() => mic.calibration?.threshold< -25 && mic.calibration.gain>=1)
     assert.equal(await page.evaluate(()=>create().mic.settings.calibrate),true)
     assert.equal(await page.evaluate(()=>hardwareAgc),false)
     await page.evaluate(() => ctl.allow(false))
     await wait(() => !sent.enabled && !raw.enabled && !mic.transmitting)
+    assert.equal(await page.evaluate(()=>mic.calibration),null)
     await page.evaluate(() => ctl.allow(true))
     await page.evaluate(() => mic.configure({calibrate:false}))
     await wait(() => !sent.enabled && !raw.enabled && !mic.transmitting)

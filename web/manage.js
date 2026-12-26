@@ -64,7 +64,7 @@ export function serverPreview({context,avatar,escape,paintAvatars}) {
   return ()=>{if(tile && !timer)update()}
 }
 
-export function management({context,dialog,modal,api,refresh,notify,escape,action,select}) {
+export function management({context,dialog,modal,api,refresh,notify,escape,action,select,mentions}) {
   const menu=document.querySelector('#actions')
   const edit=()=>dialog.querySelector('#edit')
   const target=(id,server)=>{
@@ -86,7 +86,8 @@ export function management({context,dialog,modal,api,refresh,notify,escape,actio
     close()
     const {state,server,rights,users,voice}=context()
     if(!server || dialog.open || e.target.closest('input,textarea,select')) return
-    const node=e.target.closest('.server-tile,.cover,.channel,.group-head,.listener,[data-action=member],.message .avatar,#channels,#servers,#profile')
+    const node=e.target.closest('.channel-line')?.querySelector('.channel')||
+      e.target.closest('.server-tile,.cover,.channel,.group-head,.listener,[data-action=member],.message .avatar,#channels,#servers,#profile')
     if(!node) return
     const id=Number(node.dataset.id||node.dataset.userId)
     let rows='',heading='',sid=server.id
@@ -96,6 +97,7 @@ export function management({context,dialog,modal,api,refresh,notify,escape,actio
       sid=current.id
       const r=access(current,state.me)
       heading=current.name
+      if(mentions.server(sid).unread) rows+=item('readServer','check','Всё прочитано',sid)
       if(r.allowed('invite')) rows+=item('invite','invite','Пригласить друзей')
       if(r.allowed('avatar')) rows+=item('avatar','image','Изменить аватар')+item('serverBanner','cover','Изменить шапку')
       if(r.allowed('channels')) rows+=item('channel','hash','Создать канал','text')+item('section','folder','Создать раздел')
@@ -119,7 +121,8 @@ export function management({context,dialog,modal,api,refresh,notify,escape,actio
           <input type="range" id="listenVolume" data-id="${who}" min="0" max="200" value="${value}" aria-valuetext="${value}%">
         </div>`
         if(person && rights.write) rows+=item('mention','mention','Упомянуть',who)
-        if(person) rows+=item('member','people',person.canAssign?'Профиль и роль':'Профиль',who)
+        if(person) rows+=item('member','people','Профиль',who)
+        if(person?.canAssign) rows+=item('quickRole','shield','Назначить роль',who)
         if(person?.canMute) {
           if(inVoice) rows+=item('muteVoice','muted',person.voiceMuted?'Вернуть голос':'Отключить микрофон',who,false,person.voiceMuted)
           rows+=item('muteText','chatOff',person.textMuted?'Вернуть чат':'Запретить писать',who,false,person.textMuted)
@@ -137,6 +140,7 @@ export function management({context,dialog,modal,api,refresh,notify,escape,actio
       if(c.kind==='text') rows=item('open','hash','Открыть чат',id)
       else if(c.id===voice.channelId) rows=item('leave','phone','Отключиться',id)
       else if(c.canUse) rows=item('voice','volume','Подключиться',id)
+      if(mentions.channel(id).unread) rows+=item('readChannel','check','Отметить прочитанным',id)
       if(c.canManage) {
         rows+=item('editChannel','settings','Настроить канал',id)+item('accessChannel','shield','Доступ по ролям',id)
         if(c.kind==='voice' && admin(rights)) rows+=item('magicSettings','magic','Настроить Магию',id)
@@ -202,9 +206,10 @@ export function management({context,dialog,modal,api,refresh,notify,escape,actio
       return
     }
     const sid=Number(menu.dataset.server)
+    if(button?.dataset.action==='quickRole') button.origin=origin
     close()
     if(!button || !context().state.servers.some(s=>s.id===sid))return
-    if(sid!==context().server?.id) select(sid)
+    if(sid!==context().server?.id && button.dataset.action!=='readServer') select(sid)
     action(button).catch(err=>notify(err.message))
   })
 
@@ -212,12 +217,13 @@ export function management({context,dialog,modal,api,refresh,notify,escape,actio
     const {server}=context()
     const old=server.sections?.find(s=>s.id===id)
     if(remove && !old)return
-    modal(remove?'Удалить раздел?':old?'Название раздела':'Новый раздел',
+    modal(remove?'Удалить раздел?':old?'Переименовать раздел':'Новый раздел',
       remove?`<p>Каналы из «${escape(old.name)}» вернутся в основные разделы. Переписка сохранится.</p>`:
-      `<label>Название<input name="name" value="${escape(old?.name||'')}" autocomplete="off" placeholder="Например, Игры" required maxlength="48" autofocus></label>`,
+      `<label class="section-title">${icon('folder',18)}<input name="name" aria-label="Название раздела" value="${escape(old?.name||'')}" autocomplete="off" placeholder="Например, Игры" required maxlength="48" autofocus></label>`,
       remove?'sectionDelete':'sectionSave',remove?'Удалить раздел':old?'Сохранить':'Создать раздел')
     target(id,server)
     if(remove) edit().querySelector('.primary').classList.add('danger')
+    else if(old) edit().elements.name.select()
   }
   function removeChannel(id) {
     const {server}=context()
@@ -234,36 +240,152 @@ export function management({context,dialog,modal,api,refresh,notify,escape,actio
     const label=n=>!n?'Выкл.':n<60?n+' с':n/60+' мин'
     const form=document.createElement('form')
     form.id='slowModeForm'
-    form.innerHTML=`<details><summary>${icon('clock',17)}Медленный режим
-      <strong>${label(c.slowMode)}</strong>${icon('down',15)}</summary>
-      <p>Пауза между сообщениями одного участника. Для владельца и админов ограничение не действует.</p>
-      <div><select aria-label="Интервал между сообщениями" name="slowMode">
+    form.innerHTML=`<label>${icon('clock',17)}Медленный режим
+      <select aria-label="Интервал между сообщениями" name="slowMode">
       ${choices.map(n=>`<option value="${n}" ${c.slowMode===n?'selected':''}>${label(n)}</option>`).join('')}
-      </select><button type="submit" disabled>Применить</button></div>
-      <output role="status"></output></details>`
+      </select></label><div hidden><small>Пауза между сообщениями. Не действует на владельца и админов.</small>
+      <button type="submit">Применить</button></div>
+      <output role="status"></output>`
     edit().before(form)
     const select=form.elements.slowMode, button=form.querySelector('button'), status=form.querySelector('output')
     let active=c.slowMode
     select.onchange=()=>{
       status.textContent=''
-      button.disabled=Number(select.value)===active
+      button.parentElement.hidden=Number(select.value)===active
     }
     form.onsubmit=async e=>{
       e.preventDefault()
       e.stopPropagation()
-      if(button.disabled)return
+      if(button.disabled || button.parentElement.hidden)return
       button.disabled=select.disabled=true
       try {
         await api('slow_mode',c.id,select.value)
         active=Number(select.value)
-        form.querySelector('strong').textContent=label(active)
+        button.parentElement.hidden=true
         status.textContent=active?'Интервал сохранён':'Медленный режим выключен'
         await refresh()
       } catch(error) {
         status.textContent=error.message
-        button.disabled=false
-      } finally {select.disabled=false}
+      } finally {button.disabled=select.disabled=false}
     }
+  }
+  function sectionPicker(form,server) {
+    const picker=form.querySelector('.new-section')
+    const panel=form.querySelector('.section-create')
+    const select=form.elements.section
+    const input=panel.querySelector('input'), add=panel.querySelector('button')
+    const error=form.querySelector('#error')
+    function toggle(open) {
+      picker.setAttribute('aria-expanded',String(open))
+      panel.hidden=!open
+      error.textContent=''
+      form.querySelector('.primary').disabled=open
+      if(open)input.focus()
+      else select.focus()
+    }
+    picker.onclick=()=>toggle(panel.hidden)
+    input.onkeydown=e=>{
+      if(e.key==='Escape') { e.preventDefault();toggle(false) }
+      if(e.key==='Enter'&&!e.isComposing) { e.preventDefault();add.click() }
+    }
+    add.onclick=async ()=>{
+      const name=input.value.trim()
+      if(!name) {input.focus();return}
+      picker.disabled=add.disabled=input.disabled=true
+      try {
+        const {id}=await api('section_save',server.id,'',name)
+        select.add(new Option(name,id,false,true))
+        input.value=''
+        toggle(false)
+        await refresh()
+      } catch(err) {error.textContent=err.message}
+      finally {picker.disabled=add.disabled=input.disabled=false}
+    }
+  }
+  function accessPicker(form,{roles},rights,c) {
+    const box=form.querySelector('.acl')
+    const privateRight=rights.allowed('private')
+    const selectable=roles.filter(r=>!['owner','none'].includes(r.id))
+    const admins=selectable.filter(r=>r.id==='admin').map(r=>r.id)
+    const all='Все роли'
+    const check=(name,id,title)=>`<label><input type="checkbox" name="${name}" value="${id}" aria-label="${escape(title)}"></label>`
+    const row=(role,name)=>`<div><span class="cut" title="${escape(name)}">${escape(name)}</span>
+      ${privateRight?check(role?'view':'viewAll',role,'Видят · '+name):''}
+      ${check(role?'use':'useAll',role,'Доступ · '+name)}</div>`
+    box.innerHTML=`<div class="access-presets" role="group" aria-label="Быстрый выбор доступа">
+      <button type="button" data-preset="public">${icon('people',16)}Общий</button>
+      ${privateRight?`<label title="Видят роли с правом на закрытые каналы"><input type="checkbox" name="private">${icon('lock',15)}Закрытый</label>`:''}
+      <button type="button" data-preset="news" title="Видят все, ${admins.length?'пишут владелец и админы':'пишет только владелец'}">${icon('announcement',16)}Объявления</button>
+    </div>
+    <div class="audience" aria-live="polite">
+      <span>Видят</span><strong class="cut"></strong>
+      <span></span><strong class="cut"></strong>
+    </div>
+    <small class="access-warning" role="status" hidden></small>
+    <details><summary>${icon('shield',16)}Настроить по ролям${icon('down',15)}</summary>
+      <div class="role-options ${privateRight?'':'use-only'}">
+        <div><span>Роль</span>${privateRight?'<span>Видят</span>':''}<span class="use-title"></span></div>
+        ${row('',all)}${selectable.map(r=>row(r.id,r.name)).join('')}
+      </div>
+      <small>Владелец имеет полный доступ. Права сервера действуют и здесь.</small>
+    </details>`
+    const field=s=>box.querySelector(s)
+    const open=field('[data-preset=public]'), news=field('[data-preset=news]')
+    const privacy=form.elements.private, fields=field('.role-options')
+    const [viewText,useText]=box.querySelectorAll('.audience strong')
+    const warning=field('.access-warning')
+    // null сохраняет доступ будущим ролям, пустой список — только владельцу.
+    let view=c?.visibleRoles??null, use=c?.useRoles??null
+    const sees=r=>view==='@private'?r.permissions.includes('private'):!view||view.includes(r.id)
+    const csv=list=>list===null?'*':Array.isArray(list)?list.join(','):list
+    const names=list=>list.length?['Владелец',...list.map(r=>r.name)].join(', '):'Только владелец'
+    function sync() {
+      const voice=(form.elements.kind?.value||form.dataset.kind)==='voice'
+      const permission=voice?'voice':'write'
+      const action=voice?'Входят':'Пишут'
+      const canUse=r=>sees(r)&&r.permissions.includes(permission)
+      const allowed=r=>canUse(r)&&(!use||use.includes(r.id))
+      form.dataset.rules=csv(view)+';'+csv(use)
+      form.elements.name.placeholder=voice?'Комната':'идеи'
+      open.setAttribute('aria-pressed',String(!view&&!use))
+      if(privacy) privacy.checked=view==='@private'
+      news.hidden=voice
+      news.setAttribute('aria-pressed',String(!view&&csv(use)===csv(admins)))
+      viewText.textContent=viewText.title=view?names(selectable.filter(sees)):'Все на сервере'
+      useText.previousElementSibling.textContent=field('.use-title').textContent=action
+      useText.textContent=useText.title=names(selectable.filter(allowed))
+      const self=rights.member.role
+      warning.hidden=self==='owner'||((!view||selectable.some(r=>r.id===self&&sees(r)))&&(!use||use.includes(self)))
+      warning.textContent=warning.hidden?'':'После сохранения вы не сможете настраивать этот канал.'
+      if(privateRight)form.elements.viewAll.checked=!view
+      form.elements.useAll.checked=!use
+      form.elements.useAll.setAttribute('aria-label',action+' · '+all)
+      selectable.forEach((role,i)=>{
+        const line=fields.children[i+2]
+        if(privateRight)line.querySelector('[name=view]').checked=sees(role)
+        const input=line.querySelector('[name=use]')
+        input.checked=allowed(role)
+        input.disabled=!canUse(role)
+        input.setAttribute('aria-label',action+' · '+role.name)
+        input.title=!sees(role)?'Сначала откройте видимость':input.disabled?'Нет права на сервере':''
+      })
+    }
+    open.onclick=()=>{view=use=null;sync()}
+    news.onclick=()=>{view=null;use=admins;sync()}
+    form.onchange=({target})=>{
+      const chosen=name=>[...fields.querySelectorAll('input[name='+name+']:checked')].map(el=>el.value)
+      switch(target.name) {
+        case 'private': view=target.checked?'@private':null;break
+        case 'viewAll': view=target.checked?null:[];break
+        case 'useAll': use=target.checked?null:[];break
+        case 'view': view=chosen('view');break
+        case 'use': use=chosen('use');break
+        case 'kind': break
+        default: return
+      }
+      sync()
+    }
+    sync()
   }
   function channel(id,kind='text',access=false,group=0) {
     const {server,rights}=context()
@@ -271,42 +393,33 @@ export function management({context,dialog,modal,api,refresh,notify,escape,actio
     if(id && !c?.canManage)return
     if(c)kind=c.kind
     const sections=(server.sections||[]).filter(s=>s.canManage||s.id===c?.section)
-    const choice=sections.length?`<label class="section-choice">Раздел<select name="section">
-      <option value="0">По типу канала</option>
+    const choice=server.sections?`<div class="section-field"><label for="channelSection">Раздел</label>
+      <select id="channelSection" name="section">
+      <option value="0">Без раздела</option>
       ${sections.map(s=>`<option value="${s.id}" ${s.id===(c?.section||group)?'selected':''}>${escape(s.name)}</option>`).join('')}
-      </select></label>`:''
-    const roles=server.roles.filter(r=>!['owner','none'].includes(r.id))
-    const filter=(name,list,title)=>`<fieldset>
-      <legend>${title}</legend>
-      <label><input type="checkbox" name="${name}All" ${!Array.isArray(list)?'checked':''}>Все с правом на сервере</label>
-      <div class="role-options">${roles.map(r=>`<label><input type="checkbox" name="${name}" value="${r.id}"
-        ${list?.includes(r.id)?'checked':''}><span class="cut">${escape(r.name)}</span></label>`).join('')}</div>
-      </fieldset>`
-    const acl=server.sections?`<details class="acl" ${access?'open':''}><summary>${icon('shield',17)}Доступ по ролям${icon('down',16)}</summary>
-      ${rights.allowed('private')?filter('view',c?.visibleRoles,'Кто видит канал'):''}
-      ${filter('use',c?.useRoles,'Кто может писать')}
-      <small>Владелец всегда имеет доступ. У остальных должны быть права и на сервере, и в этом канале.</small></details>`:''
-    modal(c?'Настроить канал':'Новый канал',`<div class="type">
-      ${['text','voice'].map(k=>`<label><input type="radio" name="kind" value="${k}" ${kind===k?'checked':''} ${c?'disabled':''}>
-      ${icon(k==='voice'?'volume':'hash')}${k==='text'?'Текстовый':'Голосовой'}</label>`).join('')}</div>
-      <label>Название канала<input name="name" value="${escape(c?.name||'')}" autocomplete="off" placeholder="${kind==='text'?'идеи':'Комната'}" required maxlength="48" autofocus></label>
-      ${choice}
-      ${rights.allowed('private')?`<label class="privacy"><input type="checkbox" name="private" ${c?.visibleRoles==='@private'?'checked':''}>Только с правом на закрытые каналы</label>`:''}
-      ${acl}`,'channel',c?'Сохранить':'Создать канал')
+      </select><button type="button" class="new-section" aria-label="Новый раздел" aria-expanded="false" title="Новый раздел">${icon('plus',17)}</button></div>`:''
+    const type=c?'':`<div class="type">${['text','voice'].map(k=>`<label>
+      <input type="radio" name="kind" value="${k}" ${kind===k?'checked':''}>
+      ${icon(k==='voice'?'volume':'hash',17)}${k==='text'?'Текстовый':'Голосовой'}</label>`).join('')}</div>`
+    modal(c?'Настроить канал':'Новый канал',`${type}
+      <div class="channel-fields"><label>Название канала<input name="name" value="${escape(c?.name||'')}" autocomplete="off" required maxlength="48" autofocus></label>
+      ${choice}</div>
+      ${server.sections?`<div class="section-create" hidden><input aria-label="Название раздела" placeholder="Новый раздел" maxlength="48" autocomplete="off">
+        <button type="button">Создать раздел</button></div><div class="acl"></div>`:
+      rights.allowed('private')?'<label class="privacy"><input type="checkbox" name="private">Только с правом на закрытые каналы</label>':''}`,
+      'channel',c?'Сохранить':'Создать канал')
     const form=edit()
     target(id,server)
     form.dataset.kind=kind
     if(c && kind==='text' && admin(rights)) slowSettings(c)
-    form.onchange=()=>{
-      const use=form.querySelector('fieldset:last-of-type legend')
-      if(use) use.textContent=form.elements.kind.value==='voice'?'Кто может подключиться':'Кто может писать'
-      for(const field of form.querySelectorAll('fieldset')) {
-        const all=field.querySelector('input')
-        field.querySelector('.role-options').hidden=all.checked
-        if(all.name==='viewAll')field.hidden=form.elements.private.checked
+    if(server.sections) {
+      sectionPicker(form,server)
+      accessPicker(form,server,rights,c)
+      if(access) {
+        form.querySelector('.acl details').open=true
+        form.querySelector('.acl summary').focus()
       }
     }
-    form.onchange()
   }
   function magic(id) {
     const {server}=context()
@@ -337,8 +450,7 @@ export function management({context,dialog,modal,api,refresh,notify,escape,actio
     if(type==='channelDelete') return api('channel_delete',server.id,id)
     const kind=data.get('kind')||form.dataset.kind
     if(!server.sections)return api('create_channel',server.id,kind,name,data.has('private')?'1':'0')
-    const csv=k=>!form.elements[k+'All'] || data.has(k+'All')?'*':data.getAll(k).join(',')
-    return api('channel_save',server.id,id||kind,name,data.get('section')||'0',(data.has('private')?'@private':csv('view'))+';'+csv('use'))
+    return api('channel_save',server.id,id||kind,name,data.get('section')||'0',form.dataset.rules)
   }
   return {section,channel,removeChannel,magic,submit,close}
 }

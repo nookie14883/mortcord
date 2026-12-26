@@ -1,6 +1,7 @@
 // Изолированный --test-ui и отдельный журнал создаёт tests/check.cjs.
 const {chromium}=require('playwright-core')
 const assert=require('node:assert/strict')
+const path=require('node:path')
 const host='http://127.0.0.1:4142'
 const errors=[]
 let stage='Запуск'
@@ -74,6 +75,16 @@ async function main() {
     const first=await id(b), second=await id(c)
     const member=n=>a.locator('#people .member[data-id="'+n+'"]')
     await member(second).waitFor()
+    stage='Поиск участников по имени и роли'
+    await a.click('#people [data-action=findMember]')
+    await a.fill('#memberQuery','@Саша')
+    assert.equal(await a.locator('#people .member:visible').count(),2)
+    await a.fill('#memberQuery','владелец')
+    assert.equal(await a.locator('#people .member:visible').count(),1)
+    await a.fill('#memberQuery','никого нет')
+    await a.locator('#noMembers').waitFor()
+    await a.press('#memberQuery','Escape')
+    assert.equal(await a.locator('#people .member:visible').count(),3)
 
     stage='Непрочитанное без упоминания, выбор конкретного тёзки'
     await send(a,'Почта example@domain.test')
@@ -91,6 +102,28 @@ async function main() {
     await badge(b,1)
     assert.equal(await c.locator('.mention-badge').count(),0)
 
+    stage='Карточка по упоминанию, аватару и имени автора'
+    const tag=a.locator('#messages .mention[data-person="'+first+'"]')
+    await tag.click()
+    await a.locator('#peek [data-assign]').waitFor()
+    assert.ok((await a.locator('#peek').innerText()).includes('№'+first))
+    await a.locator('#peek [data-action=mention]').click()
+    assert.equal(await draft(a).inputValue(),'@Саша Ким#'+first+' ')
+    await draft(a).fill('')
+    for(const selector of ['.author-face .avatar','.meta button']) {
+      await a.locator('#messages '+selector).first().click()
+      await a.locator('#peek [data-action=profile]').waitFor()
+      await a.keyboard.press('Escape')
+      await hidden(a.locator('#peek'))
+    }
+    await tag.focus()
+    await tag.press('Enter')
+    await a.locator('#peek [data-assign]').click()
+    await a.click('#peek [data-pick=admin]')
+    await a.locator('#peek [data-approve]').waitFor()
+    await a.keyboard.press('Escape')
+    assert.equal(await member(first).evaluate(el=>el.closest('.group').dataset.role),'member')
+
     stage='Упоминание из контекстного меню и групповая роль'
     await member(second).click({button:'right'})
     await a.click('#actions [data-action=mention]')
@@ -103,11 +136,14 @@ async function main() {
     await a.click('#edit .primary')
     const role=await a.locator('#dialog [data-action=editRole]').filter({hasText:'На связи'}).getAttribute('data-id')
     await a.keyboard.press('Escape')
-    for(const n of [first,second]) {
-      await member(n).click()
-      await a.selectOption('#edit select[name=role]',role)
-      await save(a)
-    }
+    stage='Быстрая смена роли по упоминанию и ПКМ'
+    await tag.click()
+    await a.click('#peek [data-assign]')
+    await a.click('#peek [data-pick="'+role+'"]')
+    await a.locator('#people [data-role="'+role+'"] [data-id="'+first+'"]').waitFor()
+    await member(second).click({button:'right'})
+    await a.click('#actions [data-action=quickRole]')
+    await a.click('#peek [data-pick="'+role+'"]')
     await a.locator('#people [data-role="'+role+'"] [data-id="'+second+'"]').waitFor()
     await draft(a).fill('Ждём @на св')
     await draft(a).press('Enter')
@@ -122,6 +158,28 @@ async function main() {
     await badge(b,2)
     await room(b).click()
     await b.locator('#messages .mention.mine[data-role="'+role+'"]').waitFor()
+    stage='Список роли, чужой профиль, узкое окно и отсутствие прав'
+    await b.click('#messages .mention[data-role="'+role+'"]')
+    assert.equal(await b.locator('#peek button[data-person]').count(),2)
+    await b.click('#peek [data-person="'+second+'"]')
+    await b.locator('#peek [data-action=mention]').waitFor()
+    assert.equal(await b.locator('#peek [data-assign]').count(),0)
+    await b.keyboard.press('Escape')
+    await b.locator('#messages .meta button').first().click()
+    await b.locator('#peek .peek-name').filter({hasText:'Ника'}).waitFor()
+    if(process.argv.includes('--preview')) {
+      await b.screenshot({path:path.join(process.env.TEMP,'peek.png'),animations:'disabled'})
+      console.log('Превью '+path.join(process.env.TEMP,'peek.png'))
+    }
+    await b.keyboard.press('Escape')
+    await b.setViewportSize({width:400,height:550})
+    stage='Узкое окно и возврат из карточки к вводу'
+    await b.locator('#messages .mention[data-person="'+second+'"]').click()
+    const rect=await b.locator('#peek').boundingBox()
+    assert.ok(rect && rect.x>=0 && rect.x+rect.width<=400 && rect.y>=0 && rect.y+rect.height<=550)
+    await b.click('#composer textarea')
+    await hidden(b.locator('#peek'))
+    await b.setViewportSize({width:1360,height:820})
     assert.equal(await b.locator('#messages .mention.mine').count(),2)
     await hidden(room(b).locator('.mention-badge'))
     assert.equal(await b.locator('.channel.has-unread').count(),0)
@@ -145,6 +203,11 @@ async function main() {
     await hidden(room(b).locator('.mention-badge'))
     await send(b,'Проверка @На связи всем')
     await badge(c,4)
+    stage='Снять отметки целого сервера без перехода'
+    await c.locator('.server-tile').click({button:'right'})
+    await c.click('#actions [data-action=readServer]')
+    await hidden(room(c).locator('.mention-badge'))
+    assert.ok(!(await room(c).evaluate(node=>node.classList.contains('selected'))))
     assert.equal(await b.locator('.channel.has-unread,.mention-badge').count(),0)
 
     stage='Новые сообщения во время чтения старой истории'
@@ -154,6 +217,10 @@ async function main() {
     await b.locator('#feed').evaluate(el=>{el.scrollTop=0})
     await b.locator('#latest').waitFor()
     await send(a,'Ещё @На связи тут')
+    await badge(c,1)
+    await room(c).click({button:'right'})
+    await c.click('#actions [data-action=readChannel]')
+    await hidden(room(c).locator('.mention-badge'))
     await badge(b,1)
     await b.click('#latest')
     await hidden(room(b).locator('.mention-badge'))
@@ -163,6 +230,6 @@ async function main() {
   } finally {await browser.close()}
 }
 main().catch(error=>{
-  console.error(stage,error.message.split('\n')[0].replace(/[a-f0-9]{32,}/gi,'…'))
+  console.error(stage,error.stack.split('\n').slice(0,14).join('\n').replace(/[a-f0-9]{32,}/gi,'…'))
   process.exitCode=1
 })

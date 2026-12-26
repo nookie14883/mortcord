@@ -54,23 +54,23 @@ async function test(script, args=[]) {
 }
 
 async function run(){
+  const preview=process.argv.includes('--preview')?['--preview']:[]
   if(process.argv.includes('--voice')) return test('voice.cjs')
   if(process.argv.includes('--video')) return test('video.cjs')
-  if(process.argv.includes('--mentions')) return test('mentions.cjs')
+  if(process.argv.includes('--mentions')) return test('mentions.cjs',preview)
   if(process.argv.includes('--replies')) return test('chat.cjs')
   if(process.argv.includes('--cards')) return test('cards.cjs')
   if(process.argv.includes('--relay')) return test('relay.cjs')
-  if(process.argv.includes('--manage')) return test('manage.cjs')
+  if(process.argv.includes('--manage')) return test('manage.cjs',preview)
   if(process.argv.includes('--magic')) return test('magic.cjs')
-  if(process.argv.includes('--roles')) return test('roles.cjs')
+  if(process.argv.includes('--roles')) return test('roles.cjs',preview)
   if(process.argv.includes('--chat')) return test('ui.cjs')
-  const preview=process.argv.includes('--preview')?['--preview']:[]
   await test('motion.cjs',preview)
   if(process.argv.includes('--motion')) return
   await test('ui.cjs',preview)
-  await test('roles.cjs')
-  await test('manage.cjs')
-  await test('mentions.cjs')
+  await test('roles.cjs',preview)
+  await test('manage.cjs',preview)
+  await test('mentions.cjs',preview)
   await test('chat.cjs')
   await test('cards.cjs')
   await test('video.cjs')

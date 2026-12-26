@@ -1,0 +1,63 @@
+# Разработка Mortcord
+
+## Сборка
+
+Для Windows x64 нужны Rust 1.89+ с Cargo, MSVC, Windows SDK с `rc.exe` и WebView2 Runtime. Рядом с EXE положите `WebView2Loader.dll` из пакета Microsoft.Web.WebView2 1.0.3485.44 x64. Подойдёт DLL из официального ZIP Mortcord.
+
+```powershell
+cargo run --locked
+```
+
+Без `MORTCORD_BETA_ORIGIN` запускается локальный клиент. Он хранит данные в `data/desktop` и не проверяет GitHub в фоне. Для сборки без сети с готовым кэшем Cargo добавьте `--offline`. [Настройка сетевой версии и службы Windows](SERVER.md).
+
+<details>
+<summary>Структура проекта</summary>
+
+| Компонент | Где смотреть |
+| --- | --- |
+| Окно Win32 и WebView2 | [src/desktop.rs](../src/desktop.rs), [src/desktop/](../src/desktop/), [build.rs](../build.rs) |
+| Интерфейс, встроенный в EXE | [web/app.js](../web/app.js), [web/](../web/). Локальный HTTP на `127.0.0.1:4141` обслуживает [src/http.rs](../src/http.rs) |
+| Лента чата | [web/timeline.js](../web/timeline.js) сохраняет неизменённые строки по ID сообщения. Реплики одного автора с интервалом до пяти минут группируются в пределах одного дня. Для анимаций учитывается `prefers-reduced-motion` |
+| Упоминания | [web/mentions.js](../web/mentions.js) сохраняет идентификаторы адресатов внутри сообщения до шифрования и считает непрочитанные локально |
+| Ответы и частота сообщений | [web/replies.js](../web/replies.js) включает ID оригинала в зашифрованное сообщение. [src/engine/limits.rs](../src/engine/limits.rs) ограничивает отправку |
+| Карточки участников и обложки | [web/cards.js](../web/cards.js), [web/peek.js](../web/peek.js), [web/banner.js](../web/banner.js), [src/engine/profiles.rs](../src/engine/profiles.rs). В общем снимке передаётся только версия обложки |
+| Серверы, каналы, роли и журнал операций | [src/engine.rs](../src/engine.rs), [src/engine/channels.rs](../src/engine/channels.rs), [src/roles.rs](../src/roles.rs). Движок восстанавливает состояние из журнала при запуске. [Кэш снимков](../src/engine/snapshots.rs) разделён по пользователям и ограничен 4 МиБ и 64 профилями. Изменения сбрасывают снимки, голос и «Магия» всегда рассчитываются заново. Контекстные меню и доступы в [web/manage.js](../web/manage.js) |
+| Магия и приглашения | [src/engine/magic.rs](../src/engine/magic.rs), [web/invitations.js](../web/invitations.js), [web/join.html](../web/join.html), [обработчик Windows](../src/desktop/invites.rs). Ключ передаёт участник разговора через зашифрованный ответ на одноразовую заявку |
+| Сетевой API и служба Windows | [src/beta.rs](../src/beta.rs), [src/service.rs](../src/service.rs) |
+| Контроль размера ответов и проверка данных перед отрисовкой | [web/protocol.js](../web/protocol.js) |
+| Профиль, шифрование и вложения | [src/privacy.rs](../src/privacy.rs), [web/sealed.js](../web/sealed.js), [web/files.js](../web/files.js), [src/files.rs](../src/files.rs) |
+| Звонки и микрофон | [src/voice.rs](../src/voice.rs), [web/voice.js](../web/voice.js), [web/mic.js](../web/mic.js). [Звуки звонка](../web/sounds.js) синтезируются на устройстве |
+| Аудио и видео | [web/audio.js](../web/audio.js) управляет настройками. Фильтр и калибровка работают в AudioWorklet. [web/video.js](../web/video.js) переключает источник в согласованной видеодорожке WebRTC |
+| Резервный голос | [web/codec.js](../web/codec.js) обрабатывает Opus, [web/relay.js](../web/relay.js) шифрует пакеты для каждой пары. [src/voice/relay.rs](../src/voice/relay.rs) проверяет сессии и хранит короткие очереди в памяти |
+| Обновления из GitHub | [web/updates.js](../web/updates.js), [загрузка](../src/desktop/github.rs), [проверка SHA-256](../src/desktop/update.rs), [замена EXE](../src/desktop/install.rs) |
+
+Клиент сверяет SHA-256 с данными релиза на GitHub. Отдельной подписи автора нет. В режиме отладки `cargo run --locked -- --server` журнал `data/mortcord.log` хранится открытым текстом. Этот режим занимает тот же порт, что и приложение.
+
+</details>
+
+<details>
+<summary>Тесты</summary>
+
+```powershell
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+```
+
+Для проверки интерфейса нужны Node.js, `playwright-core` и Chromium. Проверено с `playwright-core` 1.59.1. При необходимости задайте `NODE_PATH` для модуля и `MORTCORD_CHROMIUM` для исполняемого файла браузера. Тестовые серверы занимают порты 4142 и 47831. Данные тестов остаются в `target/`.
+
+```powershell
+cargo build --locked
+node tests/sealed.cjs
+node tests/mic.cjs
+node tests/sounds.cjs
+node tests/updates.cjs
+node tests/beta.cjs
+node tests/check.cjs
+```
+
+Флаги `node tests/check.cjs` позволяют проверить отдельно `--magic` (поиск, вступление и голос), `--manage` (контекстные меню и права), `--relay` (потери пакетов при сбое WebRTC) и `--motion` (движение, клавиатура и узкое окно). С `--preview` обновляются снимки в `designs/` и `target/`. Для локального замера формирования ответа Rust используйте `cargo test --release --locked state_benchmark -- --ignored --nocapture`.
+
+Команда `node tests/check.cjs --video` проверяет захват на синтетических источниках, декодирование кадров и остановку трансляции, `--voice` проверяет громкость на выходе, `--mentions` — подсказки и отметки, `--cards` — профили и роли, `--replies` — ответы, реакции и лимиты. Команда `node tests/sounds.cjs --preview` сохраняет восемь сигналов в одном WAV в `dist/`. Для прослушивания громкость в файле увеличена в 3,5 раза.
+
+</details>

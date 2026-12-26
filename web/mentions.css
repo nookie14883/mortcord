@@ -15,9 +15,11 @@
 #mentionList :is(.avatar,.mention-role) {width:30px;height:30px;font-size:13px;flex:none}
 .mention-role {display:grid;place-items:center;background:var(--tint);color:var(--accent);border-radius:9px}
 .mention {
+  display:inline;text-align:start;overflow-wrap:anywhere;white-space:inherit;
   color:var(--accent);background:var(--tint);font-weight:600;
   border-radius:5px;padding:1px 3px;box-decoration-break:clone;unicode-bidi:isolate;
 }
+button.mention:is(:hover,:focus-visible) {background:var(--active);text-decoration:underline;text-underline-offset:3px}
 .message:not(.own) .mention.mine {color:var(--accent-ink);background:var(--accent)}
 .message:not(.own) .mention.mine mark {color:inherit;text-decoration:underline}
 .channel[data-action=open]:not(.selected,.has-unread,:hover) {color:var(--muted)}

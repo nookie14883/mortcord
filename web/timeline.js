@@ -88,7 +88,8 @@ export function createTimeline({feed,latest,results,escape,avatar,btn,paintAvata
       const chips=reactions.map(r=>`<button data-action="react" data-id="${m.id}" data-emoji="${escape(r.emoji)}" class="reaction ${r.mine?'mine':''}" aria-pressed="${r.mine}" ${rights.write?'':'disabled'}>${escape(r.emoji)} <span>${r.count}</span></button>`).join('')
       const add=rights.write?btn('addReaction','react','Добавить реакцию',m.id,'react-add'):''
       const reply=rights.write?btn('reply','reply','Ответить',m.id,'reply-add'):''
-      const head=grouped?`<time aria-label="${escape(user.name)}, ${time}">${time}</time>`:avatar(m.author)
+      const head=grouped?`<time aria-label="${escape(user.name)}, ${time}">${time}</time>`:
+        `<button class="author-face" data-action="member" data-id="${m.author}" aria-label="Профиль · ${escape(user.name)}">${avatar(m.author)}</button>`
       template.innerHTML=`<article data-message="${m.id}" data-user-id="${m.author}" class="message ${me===m.author?'own':''} ${grouped?'grouped':''}">
         ${divider?`<div class="day">${divider}</div>`:''}
         ${head}<div class="copy">

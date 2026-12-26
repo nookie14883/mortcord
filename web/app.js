@@ -2,6 +2,7 @@ import {icon} from './icons.js'
 import {createVoice} from './voice.js'
 import {identity,prepareAvatar} from './profile.js'
 import {profileCards,statusOf,statusLabel} from './cards.js'
+import {memberPreview} from './peek.js'
 import {keyring,parseInvite} from './sealed.js'
 import {invitationsUI} from './invitations.js'
 import {management,serverPreview} from './manage.js'
@@ -43,10 +44,11 @@ const context=()=>({state,server,channel,rights,users,voice,client,ring,profile}
 const cards=profileCards({context,dialog,modal,escape,avatar,api,notify,resources:()=>resources(),archiveList})
 const updatePreview=serverPreview({context,avatar,escape,paintAvatars})
 const mentionInput=mentionControls({draft,context,avatar,paintAvatars,escape,notify})
+const peek=memberPreview({context,cards,avatar,paintAvatars,escape,api,refresh,notify,action})
 const chat=chatControls({context,draft,feed,escape,notify,api,refresh,syncDraft})
 const mentions=readReceipts({feed,dialog,context,renderNav,storage})
 const links=invitationsUI({context,dialog,modal,api,refresh,notify,escape})
-const manage=management({context,dialog,modal,api,refresh,notify,escape,action,
+const manage=management({context,dialog,modal,api,refresh,notify,escape,action,mentions,
   select(id){ serverId=id;render() }})
 let serverId = Number(localStorage.getItem(storage+'server'))
 let channelId = Number(localStorage.getItem(storage+'channel'))
@@ -234,12 +236,13 @@ function renderGroup(kind,section) {
       const saved=text && !selected && (drafts.get(c.id)?.trim() || chat.selected(c.id))
       const hint=locked?'Недоступно для вашей роли':listenOnly?'Только прослушивание':c.name+(saved?' · Черновик':'')
       const count=mentions.channel(c.id)
-      return `<button class="row channel ${selected?'selected':''}${count.unread?' has-unread':''}" data-id="${c.id}" data-action="${text?'open':'voice'}" aria-current="${selected}" title="${escape(hint)}"
+      return `<div class="channel-line"><button class="row channel ${selected?'selected':''}${count.unread?' has-unread':''}" data-id="${c.id}" data-action="${text?'open':'voice'}" aria-current="${selected}" title="${escape(hint)}"
         ${locked?'aria-disabled="true"':''} ${listenOnly?'data-listen-only="true"':''}>
         ${icon(listenOnly?'muted':symbol)}<span class="cut">${escape(c.name)}</span>
         ${saved?`<span class="draft" role="img" aria-label="Черновик">${icon('pencil',15)}</span>`:''}${c.private||locked?icon('lock',15):''}
         ${server.magic===c.id?`<span class="magic-flag" title="Открыт для Магии">${icon('magic',15)}</span>`:''}
         ${inCall.length?`<small>${inCall.length}</small>`:mentions.badge(count)}</button>
+        ${c.canManage?btn('editChannel','settings','Настроить канал «'+c.name+'»',c.id):''}</div>
         ${inCall.map(p=>{
           const indicator=voiceStatus(p)
           return `<button class="listener" data-action="member" data-id="${p.id}" data-voice-status="${indicator.status}">${avatar(p.id)}
@@ -289,7 +292,37 @@ function renderCall() {
 const resources=()=>`<div class="resources">
   <button data-action="telegram" title="Новости в Telegram">${icon('send',15)}Новости</button>
   <button data-action="github" title="Mortcord на GitHub">${icon('link',15)}GitHub</button></div>`
+function filterPeople(value) {
+  const query=value.trim().replace(/^@/,'').toLocaleLowerCase('ru')
+  let total=0
+  for(const group of document.querySelectorAll('#people .group')) {
+    let count=0
+    for(const row of group.querySelectorAll('.member')) {
+      row.hidden=!row.title.toLocaleLowerCase('ru').includes(query)
+      if(!row.hidden) count++
+    }
+    group.hidden=!count
+    group.querySelector('h3 span').textContent=count
+    total+=count
+  }
+  $('#noMembers').hidden=!!total
+}
+function findMember(show) {
+  const input=$('#memberQuery')
+  if(!input) return
+  input.hidden=!show
+  input.parentElement.classList.toggle('filtering',show)
+  if(show) input.focus()
+  else {
+    input.value=''
+    filterPeople('')
+    $('#people [data-action=findMember]')?.focus()
+  }
+}
 function renderPeople() {
+  const former=$('#memberQuery')
+  const focused=former===document.activeElement
+  const restore=former && !former.hidden && Number(former.dataset.server)===server.id
   const list=server.members.slice().sort((a,b)=>Number(users.get(b.id).online)-Number(users.get(a.id).online)||
     (b.id===state.me)-(a.id===state.me)||users.get(a.id).name.localeCompare(users.get(b.id).name,'ru'))
   const roleOrder=r=>({owner:0,admin:1,moderator:2,member:4,guest:5,none:6})[r.id]??3
@@ -303,10 +336,29 @@ function renderPeople() {
         ${role.id==='owner'?`<span class="crown" title="Владелец">${icon('crown',16)}</span>`:''}
       </button>`}).join('')}</section>`
   }).join('')
-  put('#people',`<div class="people-title"><strong>Участники</strong><span class="counter">${list.length}</span>
+  const changed=put('#people',`<div class="people-title"><strong>Участники</strong><span class="counter">${list.length}</span>
+    ${list.length>=3?`${btn('findMember','search','Найти участника')}<input hidden autocomplete="off" type="search" data-server="${server.id}" id="memberQuery" aria-label="Ник или роль" placeholder="Ник или роль">${btn('endFind','close','Закрыть поиск')}`:''}
     ${peoplePanel()?btn('dismiss','close','Закрыть участников'):btn('roles','shield','Роли и права')}</div>
-    <div class="people-list">${parts}</div><div class="people-actions">${rights.allowed('invite')?`<button class="row" data-action="invite">${icon('invite')}Пригласить</button>`:''}
+    <div class="people-list">${parts}<p id="noMembers" hidden>Никого не нашли</p></div><div class="people-actions">${rights.allowed('invite')?`<button class="row" data-action="invite">${icon('invite')}Пригласить</button>`:''}
     ${peoplePanel()?`<button class="row" data-action="roles">${icon('shield')}Роли и права</button>`:''}${resources()}</div>`)
+  const input=$('#memberQuery')
+  if(changed && input) {
+    input.oninput=()=>filterPeople(input.value)
+    input.onkeydown=e=>{
+      if(e.key==='Escape') {e.stopPropagation();e.preventDefault();findMember(false)}
+      if(e.key==='Enter' && !e.isComposing) $('#people .member:not([hidden])')?.click()
+    }
+    if(restore) {
+      input.value=former.value
+      filterPeople(input.value)
+      input.hidden=false
+      input.parentElement.classList.add('filtering')
+      if(focused) {
+        input.focus({preventScroll:true})
+        input.setSelectionRange(former.selectionStart,former.selectionEnd)
+      }
+    }
+  }
 }
 function renderNav() {
   const brand = '<span class="brand"><img src="/mark.svg" alt="">mortcord</span>'
@@ -449,6 +501,7 @@ async function refresh() {
     if(state.me) voice.update(state.me,state.voice)
     else if(voice.session || voice.connecting) voice.leave(true)
     if(changed) render()
+    if(changed) peek.sync()
     if(changed) updatePreview()
     cards.presence()
     links.grant()
@@ -472,6 +525,7 @@ async function poll() {
 const input = (label, placeholder='', value='', max=48) => `<label>${label}
   <input name="name" required autocomplete="off" maxlength="${max}" placeholder="${placeholder}" value="${escape(value)}" autofocus></label>`
 function modal(heading, content, form='', submit='Сохранить') {
+  peek.close()
   manage.close()
   audio.release()
   const previousTitle=dialog.querySelector('h2')?.textContent
@@ -610,6 +664,10 @@ async function action(button) {
       break
     case 'dismiss': drawer(); break
     case 'search': toggleSearch(); break
+    case 'findMember': findMember(true); break
+    case 'endFind': findMember(false); break
+    case 'readServer':
+    case 'readChannel': mentions.markRead(n,a==='readServer'); renderMessages();break
     case 'server':
       serverId=n
       render()
@@ -693,8 +751,11 @@ async function action(button) {
       drawer()
       mentionInput.person(n)
       break
+    case 'quickRole': peek.open(n,button.origin,'assign'); break
+    case 'roleMembers': peek.open(id,button,'group');break
     case 'member':
-      if(n===state.me) cards.edit()
+      if(button.closest('.message')) peek.open(n,button)
+      else if(n===state.me) cards.edit()
       else roles.member(n,undefined,button.matches('.listener'))
       break
     case 'invite': links.show(); break
@@ -864,9 +925,6 @@ document.addEventListener('submit',async e=>{
 })
 document.addEventListener('click',e=>{
   const button=e.target.closest('button[data-action]')
-  if(!button && e.target.closest('.message .avatar')) {
-    e.target.closest('.message').querySelector('.meta button')?.click()
-  }
   if(button?.dataset.action!=='emoji' && !$('#emoji').hidden) showEmoji(false)
   if(button && (state||['updates','dismissUpdate','close'].includes(button.dataset.action))) action(button).catch(err=>notify(err.message))
   if(e.target===dialog) {

@@ -148,7 +148,9 @@ mark {border-radius:3px;color:var(--fg);background:color-mix(in srgb,var(--accen
 .day {grid-column:1/-1;margin:7px 0 21px;display:flex;align-items:center;gap:18px;font:600 12px var(--body);color:var(--muted)}
 .day:before,.day:after {content:'';height:1px;flex:1;background:var(--line)}
 .message {position:relative;display:grid;grid-template-columns:var(--face) minmax(0,1fr);align-items:start;column-gap:13px;padding:18px 0 3px}
-.message>.avatar {width:var(--face);margin-top:1px}
+.author-face {width:var(--face);margin-top:1px;border-radius:50%}
+.author-face .avatar {width:100%}
+.author-face:hover {box-shadow:0 0 0 3px var(--active)}
 .copy {min-width:0;padding-right:36px;position:relative}
 .message.grouped {padding:2px 0}
 .grouped>.copy .text {margin-top:0}
@@ -203,11 +205,16 @@ time {font-variant-numeric:tabular-nums;color:var(--muted);font-size:12px}
 #emoji button,.choices button {padding:5px 8px}
 #readonly {text-align:center;padding:12px;color:var(--muted);background:var(--field);border-radius:var(--radius)}
 #people {border-left:1px solid var(--line);overflow:auto}
-.people-title {border-bottom:1px solid var(--line);padding:0 17px 0 23px;font-size:16px}
-.people-title .icon {margin-left:auto}
+.people-title {border-bottom:1px solid var(--line);padding:0 13px 0 21px;font-size:16px;gap:7px}
+.people-title .icon {margin-left:auto;width:31px;height:31px}
+.people-title:has([data-action=findMember]) .icon:last-child {margin-left:0}
+.people-title:not(.filtering) [data-action=endFind],.people-title.filtering>:not(#memberQuery,[data-action=endFind]) {display:none}
+.people-title #memberQuery {padding:8px 10px;font-size:14px}
+#noMembers {margin:34px 0;color:var(--muted);text-align:center;font-size:14px}
 .counter,.badge {font-size:12px;font-weight:600;border-radius:6px;padding:2px 7px;color:var(--muted);background:var(--field)}
 #people .group {padding:0 12px;margin-top:24px}
 #people h3 {margin-bottom:10px}
+#people h3 span {display:inline-block;font-size:11px;font-weight:600;min-width:19px;text-align:center;padding:1px 5px;background:var(--field);color:var(--muted);border-radius:6px;vertical-align:1px}
 .member {font-weight:600;min-height:54px}
 .member .avatar {width:36px}
 .member .badge {margin-left:auto;font-size:11px}

@@ -179,7 +179,7 @@ export function profileCards({context,dialog,modal,escape,avatar,api,notify,reso
       for(const node of document.querySelectorAll('.member-name,.listener .cut,.meta button[data-id],.member-card strong,.bio strong,.group[data-role] h3,.role-row .cut,.mention')) {
         const role=node.closest('[data-role]')?.dataset.role || node.closest('.role-row')?.dataset.id
         const id=node.dataset.person||node.closest('[data-id]')?.dataset.id||node.closest('.member-card')?.dataset.user||state.me
-        const color=(role?colors.get(role):people.get(+id))||''
+        const color=node.matches('.mention.mine')?'':(role?colors.get(role):people.get(+id))||''
         if(node.roleColor!==color) {node.roleColor=color;node.style.color=color}
       }
     })

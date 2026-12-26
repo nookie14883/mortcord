@@ -44,7 +44,7 @@ async function slow(p,seconds) {
   await p.locator('#channels .channel.selected').click({button:'right'})
   await p.click('#actions [data-action=editChannel]')
   await p.fill('#edit input[name=name]','Несохранённое название')
-  await p.click('#slowModeForm summary')
+  assert.equal(await p.locator('#slowModeForm button').isVisible(),false)
   await p.selectOption('#slowModeForm select',String(seconds))
   await p.click('#slowModeForm button')
   await p.locator('#slowModeForm output').filter({hasText:seconds?'сохранён':'выключен'}).waitFor()

@@ -71,16 +71,88 @@ dialog .once {cursor:pointer}
 .invites .invite-code button {min-width:118px}
 .invites footer button {color:var(--danger);padding:4px 0}
 .section-choice {margin-top:14px}
-.acl {margin-top:14px;border:1px solid var(--line);border-radius:11px;padding:11px 12px}
-.acl summary {display:flex;align-items:center;cursor:pointer;gap:9px;font-weight:600;font-size:14px;color:var(--accent)}
+.channel-line {position:relative}
+.channel-line>[data-action=editChannel] {position:absolute;right:4px;top:50%;translate:0 -50%;width:30px;height:30px;border-radius:8px;opacity:0;pointer-events:none}
+.channel-line>[data-action=editChannel] svg {width:17px}
+.channel-line:is(:hover,:focus-within)>[data-action=editChannel] {opacity:1;pointer-events:auto}
+.channel-line:has([data-action=editChannel]):is(:hover,:focus-within)>.channel {padding-right:39px}
+.channel-line>[data-action=editChannel]:is(:focus-visible,:hover) {background:var(--tint);color:var(--accent)}
+@media(hover:none) {
+  .channel-line>[data-action=editChannel] {opacity:1;pointer-events:auto}
+  .channel-line:has([data-action=editChannel])>.channel {padding-right:39px}
+}
+
+#dialog:has(#edit[data-type=channel]) {width:min(474px,95vw);max-height:94dvh;padding:21px}
+#dialog:has(#edit[data-type=channel]) header {margin-bottom:14px}
+#edit[data-type=channel] #error:empty {display:none}
+#edit[data-type=channel]>.primary {margin-top:13px}
+#edit[data-type=channel]>.primary:disabled {opacity:.55}
+.section-title {position:relative}
+.section-title svg {position:absolute;top:50%;translate:0 -50%;left:13px;color:var(--accent)}
+#edit .section-title input {padding-left:40px;margin:0}
+.channel-fields {display:flex;gap:12px}
+.channel-fields>* {flex:1;min-width:0}
+.channel-fields>label {flex:1.13}
+.section-field {display:grid;grid-template-columns:minmax(0,1fr) 32px;align-items:end;column-gap:4px}
+.section-field label {grid-column:1/-1}
+#edit .channel-fields :is(input,select),#edit .section-create input {padding:8px 10px;height:39px;font-size:14px;text-overflow:ellipsis}
+.new-section {height:39px;color:var(--accent);background:var(--tint);border-radius:9px}
+.new-section[aria-expanded=true] svg {transform:rotate(45deg)}
+.section-create {display:flex;gap:8px;margin-top:8px}
+.section-create button {flex:none;padding:0 10px;background:var(--active);color:var(--accent);font-size:13px;font-weight:600}
+#dialog #slowModeForm {border:none;border-radius:0;margin:0 0 14px;padding:0 0 11px;background:none;border-bottom:1px solid var(--line)}
+#slowModeForm label {display:flex;align-items:center;gap:8px}
+#slowModeForm label svg {color:var(--accent)}
+#dialog #slowModeForm select {margin:0 0 0 auto;flex:none;padding:5px 8px;width:auto;font-size:13px}
+#slowModeForm>div {display:flex;align-items:center;gap:9px;margin-top:9px}
+#slowModeForm>div small {font-size:12px}
+
+#edit .type,.access-presets {display:flex;gap:3px;margin:0 0 14px;padding:4px;background:var(--field);border-radius:12px;flex-wrap:nowrap}
+#edit .type label,.access-presets :is(label,button) {
+  position:relative;min-width:0;flex:1 auto;display:flex;align-items:center;justify-content:center;gap:6px;
+  padding:7px 4px;border:0;border-radius:9px;color:var(--soft);font-size:13px;font-weight:600;cursor:pointer;
+}
+#edit .type label {flex:1;font-size:14px}
+#edit .type input,.access-presets input {position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0;cursor:pointer}
+#edit .type label:hover,.access-presets :is(label,button):hover {color:var(--fg);background:var(--tint)}
+#edit .type label:has(:checked),.access-presets :is(label:has(:checked),button[aria-pressed=true]) {
+  color:var(--accent);background:var(--panel);box-shadow:0 1px 5px #09081921;
+}
+#edit :is(.type,.access-presets) label:has(:focus-visible) {outline:2px solid var(--accent)}
+.acl {margin-top:16px;padding-top:14px;border-top:1px solid var(--line)}
+.access-presets {margin-bottom:10px}
+.audience {display:grid;grid-template-columns:64px minmax(0,1fr);gap:4px 10px;padding:0 4px;color:var(--muted);font-size:13px}
+.audience strong {font:500 13px/1.45 var(--body);color:var(--soft)}
+.acl summary {display:flex;align-items:center;min-height:34px;cursor:pointer;gap:8px;font-size:13px;font-weight:600;color:var(--accent);margin-top:5px;padding:0 4px;border-radius:8px}
+.acl summary:hover {background:var(--tint)}
 .acl summary svg:last-child {margin-left:auto}
-.acl[open] summary svg:last-child {transform:rotate(180deg)}
-.acl fieldset {margin:16px 0 10px;border:none;padding:0;min-width:0}
-.acl legend {padding:0;font:600 14px var(--body);margin-bottom:6px}
-.acl label,dialog label.privacy {display:flex;align-items:center;gap:9px;color:var(--soft);cursor:pointer;font-size:13px;font-weight:500;min-height:29px}
-.acl input {margin:0;flex:none;width:16px;height:16px}
-.acl small {font-size:12px;color:var(--muted)}
-.role-options {margin:2px 0 4px 8px;padding:3px 4px 3px 14px;border-left:1px solid var(--line);max-height:155px;overflow:auto}
+.acl details[open] summary svg:last-child {transform:rotate(180deg)}
+.acl small {font-size:12px;color:var(--muted);margin:7px 4px 0}
+.acl small.access-warning {color:var(--danger)}
+.role-options {border:1px solid var(--line);border-radius:11px;margin-top:4px;max-height:clamp(132px,32dvh,244px);overflow:auto;overscroll-behavior:contain}
+.role-options>div {display:grid;grid-template-columns:minmax(0,1fr) 65px 65px;align-items:center;font-size:13px;min-height:35px;padding:0 4px 0 11px}
+.role-options.use-only>div {grid-template-columns:minmax(0,1fr) 65px}
+.role-options>div:first-child {position:sticky;top:0;background:var(--field);color:var(--soft);font-size:12px;min-height:29px}
+.role-options>div:first-child span+span {text-align:center}
+.role-options>div:nth-child(2) {border-bottom:1px solid var(--line);font-weight:600;color:var(--accent)}
+.role-options>div:not(:first-child):is(:hover,:focus-within) {background:var(--tint)}
+.role-options label {display:grid;place-items:center;min-height:34px;cursor:pointer}
+.role-options input {margin:0;width:18px;height:18px;cursor:pointer;accent-color:var(--accent)}
+.role-options input:disabled {cursor:not-allowed;opacity:.5}
+@media(max-width:450px),(max-height:560px) {
+  #dialog:has(#edit[data-type=channel]) {padding:13px;max-height:96dvh}
+  #dialog:has(#edit[data-type=channel]) header {margin-bottom:8px}
+  #edit .type,#dialog #slowModeForm {margin-bottom:9px}
+  .channel-fields {gap:8px}
+  .acl {margin-top:10px;padding-top:10px}
+  .access-presets :is(label,button) {gap:3px;padding-inline:3px}
+  .access-presets svg {display:none}
+  #edit[data-type=channel]>.primary {min-height:39px;margin-top:8px}
+}
+@media(max-width:365px) {
+  .channel-fields {flex-direction:column}
+  .access-presets :is(label,button) {font-size:12px}
+}
 @media(prefers-reduced-motion:no-preference) {
   #actions:not([hidden]),.role-options:not([hidden]) {animation:lift .13s var(--ease)}
 }

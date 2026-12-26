@@ -275,6 +275,7 @@ impl Engine {
         }
         self.journal.append(e)?;
         s.members.insert(e.actor, Role::Member);
+        self.snapshots.clear();
         Ok("{}".into())
     }
 }

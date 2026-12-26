@@ -4,6 +4,7 @@ mod channels;
 mod limits;
 mod magic;
 mod profiles;
+mod snapshots;
 use crate::{
     files::Store,
     quote,
@@ -310,7 +311,7 @@ impl Channel {
         }
     }
 
-    fn write_json(&self, out: &mut String, server: &Server, me: u64, skip: usize) {
+    fn write_json(&self, out: &mut String, server: &Server, me: u64, skip: usize) -> bool {
         write!(
             out,
             r#"{{"id":{},"name":{},"kind":"{}","private":{},"section":{},"visibleRoles":{},"useRoles":{},"canUse":{},"canManage":{}"#,
@@ -325,7 +326,7 @@ impl Channel {
             server.can_manage(me, self)
         )
         .unwrap();
-        self.write_limits(out, server, me);
+        let countdown = self.write_limits(out, server, me);
         out.push_str(r#","messages":["#);
         for (index, message) in self.messages.iter().skip(skip).enumerate() {
             if index != 0 {
@@ -334,6 +335,7 @@ impl Channel {
             message.write_json(out, me);
         }
         out.push_str("]}");
+        countdown
     }
 }
 
@@ -529,6 +531,7 @@ pub struct Engine {
     voice: Voice,
     magic: magic::Matches,
     journal: Journal,
+    snapshots: BTreeMap<u64, snapshots::Snapshot>,
 }
 
 impl Engine {
@@ -545,6 +548,7 @@ impl Engine {
             voice: Voice::default(),
             magic: magic::Matches::default(),
             journal: Journal::default(),
+            snapshots: BTreeMap::new(),
         }
     }
 
@@ -963,6 +967,9 @@ impl Engine {
     }
 
     fn change(&mut self, e: Entry<'_>) -> Result<String, String> {
+        // Здесь проходят все постоянные изменения, кроме прямого допуска
+        // через Магию. Даже отклонённый send может включить временный мут.
+        self.snapshots.clear();
         let me = e.actor;
         if me != 0 && !self.users.contains_key(&me) {
             return Err(DENIED.into());
@@ -1536,8 +1543,9 @@ impl Engine {
         }
     }
 
-    fn state(&mut self, me: u64, session: Option<u64>, now: u64) -> String {
+    fn snapshot(&self, me: u64, now: u64) -> snapshots::Snapshot {
         let history = self.beta.as_ref().map(|_| self.beta_history(me));
+        let mut expires = u64::MAX;
         let mut known = BTreeSet::from([me]);
         let mut shared = BTreeSet::from([me]);
         let mut visible = Vec::new();
@@ -1553,6 +1561,9 @@ impl Engine {
             let invites = if s.roles.allows(role, P::Invite) {
                 s.active_invites(now)
                     .map(|(code, invite)| {
+                        if invite.expires != 0 {
+                            expires = expires.min(invite.expires);
+                        }
                         let once = if invite.once { r#","once":true"# } else { "" };
                         format!(
                             r#"{{"code":{},"expires":{}{once}}}"#,
@@ -1617,10 +1628,14 @@ impl Engine {
                     .copied()
                     .unwrap_or(0);
                 known.extend(c.messages.iter().skip(skip).map(|m| m.author));
-                c.write_json(&mut servers, s, me, skip);
+                if c.write_json(&mut servers, s, me, skip) {
+                    // Секундные счётчики нельзя отдавать из кэша.
+                    expires = 0;
+                }
             }
             servers.push_str("]}");
         }
+        let mut statuses = Vec::with_capacity(shared.len());
         let users = known
             .into_iter()
             .map(|id| {
@@ -1635,11 +1650,14 @@ impl Engine {
                     .map(quote)
                     .unwrap_or_else(|| "null".into());
                 let visible = shared.contains(&id);
-                let online = visible
-                    && user
-                        .seen
-                        .is_some_and(|t| t.elapsed() < Duration::from_secs(15));
-                let status=if online {user.status} else {"offline"};
+                let status = if visible {
+                    let status = user.current_status();
+                    statuses.push((id, status));
+                    status
+                } else {
+                    "offline"
+                };
+                let online = status != "offline";
                 let bio=if visible {user.bio.as_str()} else {""};
                 let banner=if visible {user.banner.version()} else {"null".into()};
                 format!(
@@ -1649,7 +1667,30 @@ impl Engine {
             })
             .collect::<Vec<_>>()
             .join(",");
-        let voice = self.voice.state(me, &visible, session);
+        snapshots::Snapshot {
+            users,
+            servers,
+            archived: archived.join(","),
+            visible,
+            statuses,
+            roles: self.servers.iter().map(|s| s.role(me)).collect(),
+            created: now,
+            expires,
+        }
+    }
+
+    fn state(&mut self, me: u64, session: Option<u64>, now: u64) -> String {
+        let transient = self.refresh_snapshot(me, now);
+        let snapshot = transient.as_ref().unwrap_or_else(|| &self.snapshots[&me]);
+        let snapshots::Snapshot {
+            users,
+            servers,
+            archived,
+            visible,
+            ..
+        } = snapshot;
+        // Чтение сигналов и продление сессии обязательны и при попадании в кэш.
+        let voice = self.voice.state(me, visible, session);
         let matches = self.magic_requests(me, session);
         let needs_name = if self.users[&me].needs_name {
             r#","needsName":true"#
@@ -1661,7 +1702,6 @@ impl Engine {
         } else {
             String::new()
         };
-        let archived = archived.join(",");
         let mut state =
             String::with_capacity(users.len() + servers.len() + archived.len() + voice.len() + 160);
         write!(

@@ -13,7 +13,7 @@ $files = [ordered]@{
     'WebView2Loader.dll' = 'target\webview-sdk\WebView2Loader.dll'
     'WebView2-LICENSE.txt' = 'target\webview-sdk\LICENSE.txt'
     'LICENSE.txt' = 'LICENSE.txt'
-    'TESTING.txt' = 'TESTING.txt'
+    'TESTING.txt' = 'docs\TESTING.txt'
     'windows-sys-and-windows-link-LICENSE.txt' = 'windows-sys-and-windows-link-LICENSE.txt'
 }
 foreach ($item in $files.Values) {
@@ -32,7 +32,7 @@ $version = [Diagnostics.FileVersionInfo]::GetVersionInfo($exe).FileVersion
 if ($version -notmatch '^\d+\.\d+\.\d+$') {throw 'Expected a release EXE'}
 $manifest = [IO.File]::ReadAllText("$root\Cargo.toml")
 if (!$manifest.Contains(('version = "{0}"' -f $version)) -or
-    ![IO.File]::ReadAllText("$root\TESTING.txt").StartsWith("Mortcord $version ")) {
+    ![IO.File]::ReadAllText("$root\docs\TESTING.txt").StartsWith("Mortcord $version ")) {
     throw 'Version mismatch. Check Cargo.toml, TESTING.txt and the release build.'
 }
 $binary = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($exe))

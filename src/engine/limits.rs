@@ -101,9 +101,9 @@ impl Server {
 }
 
 impl Channel {
-    pub(super) fn write_limits(&self, out: &mut String, server: &Server, user: u64) {
+    pub(super) fn write_limits(&self, out: &mut String, server: &Server, user: u64) -> bool {
         if self.voice {
-            return;
+            return false;
         }
         let now = Instant::now();
         let (slow, spam) = if server.admin(user) {
@@ -119,6 +119,7 @@ impl Channel {
             spam != 0
         )
         .unwrap();
+        slow != 0 || spam != 0
     }
 }
 

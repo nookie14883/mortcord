@@ -37,7 +37,10 @@ export function mentionText(text,entries,me,role,format) {
     if(!format) return '@'+name
     const mine=personal(part,me,role)
     const attrs=group?`data-role="${part.slice(1)}"`:`data-person="${part}" title="Участник №${part}"`
-    return `<span class="mention${mine?' mine':''}" ${attrs}>${format('@'+name)}</span>`
+    const body=format('@'+name)
+    if(!entry) return `<span class="mention" ${attrs}>${body}</span>`
+    return `<button class="mention${mine?' mine':''}" data-action="${group?'roleMembers':'member'}"
+      data-id="${group?part.slice(1):part}" ${attrs}>${body}</button>`
   }).join('')
 }
 
@@ -255,9 +258,20 @@ export function readReceipts({feed,dialog,context,renderNav,storage}) {
   dialog.addEventListener('close',check)
   const channel=id=>channels.get(id)||empty
   const server=id=>servers.get(id)||empty
+  function markRead(id,all) {
+    const {state,server}=context()
+    const target=all?state.servers.find(s=>s.id===id):server
+    if(!target) return
+    for(const c of target.channels) {
+      if((all||c.id===id) && channels.has(c.id)) Object.assign(channels.get(c.id),empty,{first:0})
+    }
+    save()
+    observe(state)
+    renderNav()
+  }
   function badge({unread,mentions}) {
     if(mentions) return `<span class="mention-badge" role="img" aria-label="Упоминаний: ${mentions}">@${mentions>99?'99+':mentions}</span>`
     return unread?`<span class="unread-badge" role="img" aria-label="Непрочитанных: ${unread}"></span>`:''
   }
-  return {observe,check,channel,server,badge,group:group=>total(group.map(c=>channel(c.id)))}
+  return {observe,check,channel,server,badge,markRead,group:group=>total(group.map(c=>channel(c.id)))}
 }

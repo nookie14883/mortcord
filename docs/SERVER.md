@@ -1,6 +1,6 @@
 # Служба Mortcord Beta
 
-Клиент и служба используют один EXE для Windows x64. Для [локальной сборки](README.md#сборка) адрес сервера не нужен. Для сетевой версии укажите адрес HTTPS-прокси перед сборкой. Значение `MORTCORD_BETA_ORIGIN` встраивается в EXE, поэтому не включайте в него секреты.
+Клиент и служба используют один EXE для Windows x64. Для [локальной сборки](DEVELOPMENT.md#сборка) адрес сервера не нужен. Для сетевой версии укажите адрес HTTPS-прокси перед сборкой. Значение `MORTCORD_BETA_ORIGIN` встраивается в EXE, поэтому не включайте в него секреты.
 
 ```powershell
 $env:MORTCORD_BETA_ORIGIN = "https://chat.example.org"
@@ -59,7 +59,7 @@ chat.example.org {
 
 ## Выпуск
 
-Проверьте версию в Cargo.toml, Cargo.lock, TESTING.txt, ссылке на ZIP в README и сетевом тесте, выполните проверки из README. Подготовьте подписанную x64 DLL и LICENSE.txt из указанной версии SDK в `target/webview-sdk/`. Укажите тот же MORTCORD_BETA_ORIGIN при упаковке, что при сборке.
+Проверьте версию в Cargo.toml, Cargo.lock, docs/TESTING.txt, ссылке на релиз в README и сетевом тесте. Выполните [проверки](DEVELOPMENT.md). Подготовьте подписанную x64 DLL и LICENSE.txt из указанной версии SDK в `target/webview-sdk/`. Укажите тот же MORTCORD_BETA_ORIGIN при упаковке, что при сборке.
 
 ```powershell
 $env:MORTCORD_BETA_ORIGIN = "https://chat.example.org"

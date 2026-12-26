@@ -12,6 +12,24 @@ const permissions = [
 ]
 const systemNames={owner:'Владелец',admin:'Админ',moderator:'Модератор',member:'Участник',guest:'Гость'}
 const glyph=id=>({owner:'crown',admin:'shield',moderator:'shield',member:'people',guest:'people'})[id]||'star'
+const presets=[
+  ['Чтение',[]],
+  ['Общение',['write','voice']],
+  ['Модерация',['write','voice','mute','kick']]
+]
+function presetControls(form) {
+  const checks=[...form.querySelectorAll('input[name=permission]')]
+  const buttons=[...form.querySelectorAll('.role-presets button')]
+  function reflect() {
+    buttons.forEach((b,i)=>b.setAttribute('aria-pressed',String(checks.every(c=>c.checked===presets[i][1].includes(c.value)))))
+  }
+  buttons.forEach((b,i)=>b.onclick=()=>{
+    for(const c of checks) c.checked=presets[i][1].includes(c.value)
+    reflect()
+  })
+  for(const c of checks) c.onchange=reflect
+  reflect()
+}
 const roleOf=(server,id)=>server.roles?.find(r=>r.id===id)
 export const roleName=(server,id)=>roleOf(server,id)?.name||systemNames[id]||'Участник'
 
@@ -105,12 +123,16 @@ export function roleControls({context,dialog,modal,avatar,escape,api,refresh,not
       <input type="checkbox" name="permission" value="${key}" ${value.includes(key)?'checked':''}></label>`).join('')
     modal(id?'Настроить роль':'Новая роль',back+
       `<label>Название<input name="name" autocomplete="off" placeholder="Например, Организатор" value="${escape(role?.name||'')}" required maxlength="32" autofocus></label>
-      ${tint?palette():''}<fieldset class="permissions"><legend>Права на сервере</legend>${rights}</fieldset>
-      <small class="role-note">Читать открытые чаты могут все. Модерация действует только на участников и гостей.</small>
+      ${tint?palette():''}
+      <div class="role-presets" role="group" aria-label="Шаблоны прав">${presets.map(([label])=>
+        `<button type="button">${label}</button>`).join('')}</div>
+      <fieldset class="permissions"><legend>Права на сервере</legend>${rights}</fieldset>
+      <small class="role-note">Модерация действует на участников и гостей.</small>
       ${id && (!count || role.canDelete)?`<button type="button" class="role-delete danger" data-action="deleteRole" data-id="${id}">${icon('trash',16)}Удалить роль</button>`:''}`,
       'roleSave',id?'Сохранить права':'Создать роль')
     dialog.querySelector('form').dataset.role=id
     setupColor(dialog.querySelector('form'),role)
+    presetControls(dialog.querySelector('form'))
   }
 
   function confirm(kind,id) {

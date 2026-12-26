@@ -15,6 +15,7 @@
 #micPanel .mic-toggle {gap:6px;min-height:32px}
 #micPanel .mic-toggle input {flex:none}
 #micPanel .mic-calibration {margin:14px 0 10px;font-weight:600}
+#micPanel #autoHint {font-variant-numeric:tabular-nums}
 #micPanel .mic-toggle small {font-weight:400}
 .mic-levels,.mic-filters {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:22px}
 #voiceGate[hidden]+.mic-range {grid-column:1/-1}
