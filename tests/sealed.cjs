@@ -189,9 +189,16 @@ async function protocol() {
     channels:[{id:8,kind:'text',name:'общий',messages:[{id:6,author:7,time:1,text:'тест',reactions:[]}]}]
   }],archived:[],voice:{members:[],signals:[]}}
   checkState(valid)
+  checkState({me:null})
   checkState({me:null,requiresInvite:true})
+  const link={code:'a'.repeat(32),expires:0,once:true}
+  valid.servers[0].invites.push(link)
+  checkState(valid)
   for(const change of [
     v=>v.users.push(v.users[0]), v=>v.me=8,
+    v=>v.servers[0].invites[0].expires=-1,
+    v=>v.servers[0].invites[0].expires=8640000000001,
+    v=>v.servers[0].invites[0].once='true',
     v=>v.servers[0].roles[0].id='invalid role',
     v=>v.servers[0].channels[0].messages[0].author=8,
     v=>v.servers[0].channels[0].messages[0].id='6',
@@ -211,7 +218,7 @@ async function protocol() {
 
 async function main() {
   await protocol()
-  const {keyring} = await webModule('sealed.js')
+  const {keyring,parseInvite,inviteLink} = await webModule('sealed.js')
   const {identity,prepareAvatar} = await webModule('profile.js')
   const master = randomKey()
   const code = randomBytes(16).toString('hex')
@@ -221,7 +228,14 @@ async function main() {
   const invite = a.invite(2,code)
   const accepted = b.parse(invite)
   assert.ok(accepted.code === code && /^[0-9a-f]{64}$/.test(accepted.key))
-  for(const malformed of [code,invite+' ',invite+'\n',invite.slice(1),invite.replace('.','/'),invite+'0','x'+invite.slice(1),null]) {
+  assert.ok(invite==='mortcord://join/#'+code+'.'+accepted.key)
+  assert.deepEqual(b.parse(code+'.'+accepted.key),accepted)
+  assert.deepEqual(b.parse(invite.toUpperCase()),accepted)
+  assert.equal(parseInvite(inviteLink(code),false).code,code)
+  assert.equal(parseInvite(code,false).code,code)
+  assert.throws(()=>parseInvite(invite,false))
+  for(const malformed of [code,invite+' ',invite+'\n',invite.slice(1),invite.replace('.','/'),invite+'0','x'+invite.slice(1),null,
+    inviteLink(code),invite.replace('join','other'),invite.replace('mortcord:','https:'),invite+'?x=1']) {
     assert.throws(()=>b.parse(malformed),/приглашение/)
   }
   const plain = 'Привет, 雪 🧊\n<img src=x onerror="test()"> & <script>тест</script>'

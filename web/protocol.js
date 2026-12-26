@@ -34,7 +34,8 @@ export function checkState(data) {
     if(!list(server.roles,17) || server.roles.some(r=>!validRole(r?.id) || !name(r.name)
       || !list(r.permissions,8) || r.permissions.some(k=>!string(k,32)))) throw invalid()
     if(!list(server.invites,10) || server.invites.some(t=>!string(t?.code,32)
-      || !/^[0-9a-f]{32}$/i.test(t.code) || !Number.isSafeInteger(t.expires))) throw invalid()
+      || !/^[0-9a-f]{32}$/i.test(t.code) || !Number.isSafeInteger(t.expires) || t.expires<0
+      || t.expires>8640000000000 || (t.once!==undefined && typeof t.once!=='boolean'))) throw invalid()
     if(!list(server.channels,24) || !server.channels.some(c=>c?.kind==='text')) throw invalid()
     for(const c of server.channels) {
       if(!id(c?.id) || channels.has(c.id) || !name(c.name) || !['text','voice'].includes(c.kind)) throw invalid()

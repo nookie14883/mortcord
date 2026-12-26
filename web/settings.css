@@ -56,17 +56,27 @@
 #updateBar button {font:600 14px var(--body);padding:10px 15px;overflow-wrap:anywhere}
 #updateBar button:hover {color:inherit;background:#0001}
 #updateBar button:last-child {font-size:19px;padding:3px 12px;flex-shrink:0}
-.release-actions {margin-top:14px;gap:8px;flex-wrap:wrap}
-.release-actions button {flex:1 1 125px;padding:0 10px}
-#releasePanel p {line-height:1.45;margin:8px 0 12px}
+#dialog:has(#releasePanel) {width:min(380px,94vw);padding:22px}
+#dialog:has(#releasePanel) header {margin-bottom:16px}
+.release-summary {display:flex;align-items:center;gap:13px}
+.release-summary>span {display:grid;place-items:center;flex:none;width:50px;height:50px;background:#1f1b35;border:1px solid #aa98ff45;border-radius:15px}
+.release-summary img {width:35px;height:35px}
+#releaseTitle {font:700 17px/1.35 var(--display);overflow-wrap:anywhere}
+#releasePanel small {margin-top:3px;font-size:13px}
+#releasePanel p {line-height:1.5;margin:14px 0}
 #releasePanel p:empty {display:none}
-#releasePanel>.secondary {width:100%}
-#releaseProgress {display:block;width:100%;height:8px;accent-color:var(--accent)}
-#nativeStatus {font-variant-numeric:tabular-nums}
-#integrity {margin-top:16px;padding-top:12px;border-top:1px solid var(--line)}
-#integrity summary {cursor:pointer;color:var(--muted)}
-#releasePanel small {margin-top:16px}
-#zipInput {margin-top:6px;font-size:13px;max-width:100%}
+#releaseStatus {font-variant-numeric:tabular-nums}
+#nativeStatus {color:var(--danger)}
+#releaseProgress {display:block;width:100%;height:8px;appearance:none;background:var(--line);border:0;border-radius:8px;overflow:hidden}
+#releaseProgress::-webkit-progress-bar {background:var(--line)}
+#releaseProgress::-webkit-progress-value {background:var(--accent);border-radius:8px;transition:width .26s linear}
+.release-actions {margin-top:18px;gap:8px;flex-wrap:wrap}
+.release-actions button {flex:1 1 115px;padding:0 10px}
+.release-actions .release-link {flex-basis:100%;min-height:32px;font-size:13px;color:var(--muted)}
+.release-actions .release-link:hover {color:var(--accent)}
+@media (prefers-reduced-motion:reduce) {
+  #releaseProgress::-webkit-progress-value {transition:none}
+}
 @media (max-width:520px) {
   #dialog:has(#micPanel) {padding:16px}
   .mic-modes button {font-size:13px}

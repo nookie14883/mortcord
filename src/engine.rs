@@ -17,13 +17,16 @@ const DENIED: &str = "Нет доступа";
 const INVALID: &str = "Неверные параметры";
 const HISTORY: usize = 80;
 const INVITE_TTL: u64 = 7 * 24 * 60 * 60;
+const CLAIM_RETRY: u64 = 10 * 60;
+const BAD_INVITE: &str = "Приглашение недействительно или истекло";
 const MAX_INVITES: usize = 10;
 const FIRST_USER: u64 = 7;
 const FIRST_MESSAGE: u64 = 6;
 const EMOJI: [&str; 4] = ["🔥", "💜", "👍", "👀"];
 
-const BETA_PROFILES: usize = 64;
+pub(crate) const BETA_PROFILES: usize = 64;
 const BETA_SERVERS: usize = 24;
+const SERVERS_PER_PROFILE: usize = 2;
 const BETA_MEMBERS: usize = 32;
 const BETA_CHANNELS: usize = 24;
 const BETA_BYTES: u64 = 64 * 1024 * 1024;
@@ -33,7 +36,6 @@ const PROFILE_AVATAR: usize = 8192;
 // С запасом для старых записей, экранирования и обёртки DPAPI.
 const MAX_RECORD: u64 = 1024 * 1024;
 const BETA_FULL: &str = "Журнал беты заполнен (64 МиБ). Обратитесь к владельцу установки";
-const INVITE_REQUIRED: &str = "Для входа в закрытую бету нужен код приглашения";
 
 struct Beta {
     owner_key: String,
@@ -99,6 +101,7 @@ impl Invite {
 
 struct Server {
     id: u64,
+    created_by: u64,
     name: String,
     invites: BTreeMap<String, Invite>,
     avatar: Option<String>,
@@ -114,6 +117,7 @@ impl Server {
     fn new(id: u64, name: &str, owner: u64, channels: Vec<Channel>) -> Self {
         Self {
             id,
+            created_by: owner,
             name: name.into(),
             invites: BTreeMap::new(),
             avatar: None,
@@ -173,11 +177,16 @@ impl Server {
 
     // Вступление записано в журнал одной операцией. Метка нужна лишь для
     // повтора от того же профиля, если ответ не дошёл. При выходе метка исчезает.
-    fn claim(&mut self, code: &str, user: u64) {
+    fn claim(&mut self, code: &str, user: u64, now: u64) {
         if let Some(invite) = self.invites.get_mut(&code.trim().to_ascii_lowercase())
             && invite.once
         {
             invite.claimed = Some(user);
+            // Бессрочность действует только до первого входа. У старых срочных
+            // приглашений сохраняем прежний срок, в том числе при чтении журнала.
+            if invite.expires == 0 {
+                invite.expires = now.saturating_add(CLAIM_RETRY);
+            }
         }
     }
 
@@ -312,6 +321,30 @@ fn valid_key(s: &str, len: usize) -> bool {
     s.len() == len && s.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
+// Храним 16 байт на выданное приглашение, включая отозванные. Повторно
+// выпустить тот же идентификатор нельзя даже после очистки списка на сервере.
+fn new_invite(issued: &BTreeSet<u128>, code: &str) -> Result<u128, &'static str> {
+    if valid_key(code, 32)
+        && let Ok(key) = u128::from_str_radix(code, 16)
+        && !issued.contains(&key)
+    {
+        return Ok(key);
+    }
+    Err("Создайте новое приглашение")
+}
+
+fn invite_expiry(now: u64, seconds: Option<&str>) -> Result<u64, &'static str> {
+    let ttl = match seconds {
+        Some("0") => return Ok(0),
+        Some("3600") => 3600,
+        Some("86400") => 86400,
+        Some("2592000") => 2592000,
+        None | Some("604800") => INVITE_TTL,
+        _ => return Err("Недопустимый срок приглашения"),
+    };
+    Ok(now.saturating_add(ttl))
+}
+
 fn name(s: &str, limit: usize) -> Result<&str, String> {
     let s = s.trim();
     if s.is_empty() || s.chars().count() > limit || s.contains(char::is_control) {
@@ -435,7 +468,7 @@ pub struct Engine {
     profiles: HashMap<String, u64>,
     users: BTreeMap<u64, User>,
     servers: Vec<Server>,
-    issued: BTreeSet<String>,
+    issued: BTreeSet<u128>,
     next_channel: u64,
     next_message: u64,
     voice: Voice,
@@ -581,11 +614,12 @@ impl Engine {
             let [actor, time, op, args @ ..] = fields.as_slice() else {
                 return Err(invalid());
             };
-            let args: Vec<_> = args.iter().map(String::as_str).collect();
+            let mut op = op.as_str();
+            let mut args: Vec<_> = args.iter().map(String::as_str).collect();
             if n == 1
                 && let Some(beta) = &engine.beta
             {
-                if op != "beta_start" || args.len() != 2 {
+                if !matches!((op, args.len()), ("beta_start", 2) | ("beta_first", 3)) {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "Для беты нужен отдельный журнал",
@@ -596,6 +630,12 @@ impl Engine {
                         io::ErrorKind::PermissionDenied,
                         "Ключ владельца не совпадает с журналом беты",
                     ));
+                }
+                // До 0.7.0 первым всегда входил владелец. Если теперь первым
+                // пришёл кто-то другой, в начале записи отдельно указан хеш владельца.
+                if op == "beta_first" {
+                    op = "beta_start";
+                    args.remove(0);
                 }
             }
             engine
@@ -648,9 +688,6 @@ impl Engine {
         }
         let Some(&me) = self.profiles.get(token) else {
             return match op {
-                "state" if self.beta.as_ref().is_some_and(|b| token != b.owner_key) => {
-                    Ok(r#"{"me":null,"requiresInvite":true}"#.into())
-                }
                 "state" => Ok(r#"{"me":null}"#.into()),
                 _ => Err(DENIED.into()),
             };
@@ -780,7 +817,7 @@ impl Engine {
                             || (invite.claimed == Some(user) && s.members.contains_key(&user)))
                 })
             })
-            .ok_or("Недействительный код приглашения")?;
+            .ok_or(BAD_INVITE)?;
         let server = &self.servers[index];
         if self.beta.is_some()
             && server.members.len() >= BETA_MEMBERS
@@ -791,10 +828,35 @@ impl Engine {
         Ok(index)
     }
 
-    fn can_create(&self, user: u64) -> bool {
+    // Проверяется под той же блокировкой движка, что и регистрация.
+    #[cfg(windows)]
+    pub(crate) fn needs_signup_slot(&self, verifier: &str) -> bool {
         self.beta
             .as_ref()
-            .is_none_or(|b| self.profiles.get(&b.owner_key) == Some(&user))
+            .is_some_and(|beta| beta.owner_key != verifier)
+            && !self.profiles.contains_key(verifier)
+    }
+
+    fn creation_quota(&self, user: u64) -> Result<(), &'static str> {
+        let Some(beta) = &self.beta else {
+            return Ok(());
+        };
+        let owner = self.profiles.get(&beta.owner_key).copied();
+        let mut limit = BETA_SERVERS;
+        if owner != Some(user) {
+            // Считаем автора при создании, а не текущего владельца. Передача
+            // и архив не освобождают место. Первый сервер владельца резервируем.
+            if self.servers.iter().filter(|s| s.created_by == user).count() >= SERVERS_PER_PROFILE {
+                return Err("Можно создать не более двух серверов на профиль");
+            }
+            if !self.servers.iter().any(|s| Some(s.created_by) == owner) {
+                limit -= 1;
+            }
+        }
+        if self.servers.len() >= limit {
+            return Err("Достигнут общий лимит серверов");
+        }
+        Ok(())
     }
 
     fn change(&mut self, e: Entry<'_>) -> Result<String, String> {
@@ -823,19 +885,30 @@ impl Engine {
                 if !valid_key(token, 64) || self.profiles.contains_key(*token) {
                     return Err("Профиль уже существует".into());
                 }
-                if self.users.len() >= BETA_PROFILES {
-                    return Err("Лимит профилей закрытой беты исчерпан".into());
+                let beta = self.beta.as_ref().ok_or(DENIED)?;
+                let reserve =
+                    *token != beta.owner_key && !self.profiles.contains_key(&beta.owner_key);
+                if self.users.len() >= BETA_PROFILES - usize::from(reserve) {
+                    return Err("Достигнут общий лимит профилей".into());
                 }
                 let nick = name(e.args[1], 32)?;
                 let id = self.users.len() as u64 + FIRST_USER;
-                let invited = match e.args.get(2) {
-                    Some(code) => Some(self.invitation(code, e.time, id)?),
-                    None if self.beta.as_ref().is_some_and(|b| b.owner_key == *token) => None,
-                    None => return Err(INVITE_REQUIRED.into()),
-                };
+                let invited = e
+                    .args
+                    .get(2)
+                    .map(|code| self.invitation(code, e.time, id))
+                    .transpose()?;
                 // Один подтверждённый факт регистрации включает вступление в сервер.
                 // Восстановление сверяет приглашение на момент этой записи.
-                self.journal.append(&e)?;
+                if self.users.is_empty() && *token != beta.owner_key {
+                    self.journal.append(&Entry {
+                        op: "beta_first",
+                        args: &[&beta.owner_key, token, nick],
+                        ..e
+                    })?;
+                } else {
+                    self.journal.append(&e)?;
+                }
                 self.profiles.insert((*token).into(), id);
                 self.users.insert(
                     id,
@@ -848,7 +921,7 @@ impl Engine {
                 );
                 if let Some(index) = invited {
                     self.servers[index].members.insert(id, Role::Member);
-                    self.servers[index].claim(e.args[2], id);
+                    self.servers[index].claim(e.args[2], id, e.time);
                 }
             }
             ("register", [token]) | ("start", [token, _]) if me == 0 && self.beta.is_none() => {
@@ -913,19 +986,18 @@ impl Engine {
                 user.needs_name = false;
             }
             ("create_server", [value] | [value, _]) if me != 0 => {
-                if !self.can_create(me) || (self.beta.is_some() && e.args.len() != 1) {
-                    return Err("В закрытой бете серверы создаёт владелец установки".into());
-                }
-                if self.beta.is_some() && self.servers.len() >= BETA_SERVERS {
-                    return Err("Достигнут лимит серверов закрытой беты".into());
-                }
-                let name = name(value, 48)?;
-                let legacy_invite = e.args.get(1).map(|code| code.to_ascii_lowercase());
-                if let Some(code) = &legacy_invite
-                    && (!valid_key(code, 32) || self.issued.contains(code))
-                {
+                if self.beta.is_some() && e.args.len() != 1 {
                     return Err(INVALID.into());
                 }
+                self.creation_quota(me)?;
+                let name = name(value, 48)?;
+                let legacy_invite = e
+                    .args
+                    .get(1)
+                    .map(|code| {
+                        new_invite(&self.issued, code).map(|key| (key, code.to_ascii_lowercase()))
+                    })
+                    .transpose()?;
                 self.journal.append(&e)?;
                 let id = self.servers.last().map_or(2, |s| s.id + 1);
                 let mut server = Server::new(
@@ -938,14 +1010,15 @@ impl Engine {
                     ],
                 );
                 self.next_channel += 2;
-                if let Some(code) = legacy_invite {
-                    self.issued.insert(code.clone());
+                if let Some((key, code)) = legacy_invite {
+                    self.issued.insert(key);
                     server.invites.insert(code, Invite::default());
                 }
                 self.servers.push(server);
                 return Ok(response(id));
             }
-            ("invite" | "invite_once" | "revoke", [server, code]) => {
+            ("invite" | "invite_once", [server, code] | [server, code, _])
+            | ("revoke", [server, code]) => {
                 let server_id = id(server)?;
                 let server = self
                     .servers
@@ -954,26 +1027,25 @@ impl Engine {
                     .ok_or(DENIED)?;
                 let code = code.to_ascii_lowercase();
                 if e.op != "revoke" {
-                    if !valid_key(&code, 32) || self.issued.contains(&code) {
-                        return Err("Создайте другой код приглашения".into());
-                    }
+                    let expires = invite_expiry(e.time, e.args.get(2).copied())?;
+                    let key = new_invite(&self.issued, &code)?;
                     if server.active_invites(e.time).count() >= MAX_INVITES {
                         return Err("На сервере уже 10 действующих приглашений".into());
                     }
                     self.journal.append(&e)?;
                     server.invites.retain(|_, invite| invite.valid_at(e.time));
-                    self.issued.insert(code.clone());
+                    self.issued.insert(key);
                     server.invites.insert(
                         code,
                         Invite {
-                            expires: e.time.saturating_add(INVITE_TTL),
+                            expires,
                             once: e.op == "invite_once",
                             claimed: None,
                         },
                     );
                 } else {
                     if !server.invites.contains_key(&code) {
-                        return Err("Приглашение уже недействительно".into());
+                        return Err(BAD_INVITE.into());
                     }
                     self.journal.append(&e)?;
                     server.invites.remove(&code);
@@ -1006,7 +1078,7 @@ impl Engine {
                         Role::Member
                     };
                     slot.insert(role);
-                    server.claim(code, me);
+                    server.claim(code, me, e.time);
                 }
                 return Ok(response(server.id));
             }
@@ -1105,9 +1177,7 @@ impl Engine {
                             .bytes()
                             .all(|b| b.is_ascii_alphanumeric() || b"+/_=-.".contains(&b))
                     {
-                        return Err(
-                            "В закрытой бете требуется зашифрованное сообщение формата mc1".into(),
-                        );
+                        return Err("Требуется зашифрованное сообщение формата mc1".into());
                     }
                     *text
                 } else {
@@ -1420,7 +1490,7 @@ impl Engine {
             ""
         };
         let create = if self.beta.is_some() {
-            format!(r#","canCreateServer":{}"#, self.can_create(me))
+            format!(r#","canCreateServer":{}"#, self.creation_quota(me).is_ok())
         } else {
             String::new()
         };
@@ -1545,11 +1615,7 @@ mod tests {
         {
             let mut e = Engine::open_beta(&path, A).unwrap();
             assert_eq!(e.execute(A, "state", &[]).unwrap(), r#"{"me":null}"#);
-            assert_eq!(
-                e.execute(B, "state", &[]).unwrap(),
-                r#"{"me":null,"requiresInvite":true}"#
-            );
-            assert!(e.execute(B, "start", &["Тим"]).is_err());
+            assert_eq!(e.execute(B, "state", &[]).unwrap(), r#"{"me":null}"#);
             assert!(e.execute(B, "start", &["Тим", CODE]).is_err());
             assert!(e.execute(B, "beta_start", &[B, "Тим"]).is_err());
             assert!(e.users.is_empty());
@@ -1567,12 +1633,13 @@ mod tests {
             assert!(!e.profiles.contains_key(B) && e.servers[1].members.len() == 1);
             e.journal.remaining = prior;
             let member = e.execute(B, "start", &["Тим", CODE]).unwrap();
-            assert!(member.contains(r#""canCreateServer":false"#));
+            assert!(member.contains(r#""canCreateServer":true"#));
             assert!(member.contains("Друзья") && !member.contains("Закрытый"));
             assert!(!member.contains(CODE) && !member.contains(A) && !member.contains(B));
             assert!(e.servers[1].members[&8] == Role::Member);
             assert!(e.execute(B, "start", &["Замена", CODE]).is_err());
-            assert!(e.execute(B, "create_server", &["Чужой"]).is_err());
+            e.execute(B, "create_server", &["Личный"]).unwrap();
+            assert!(!e.execute(A, "state", &[]).unwrap().contains("Личный"));
             assert!(e.execute(B, "avatar", &["3", ""]).is_err());
             assert!(e.execute(B, "role", &["3", "8", "admin"]).is_err());
             e.execute(A, "revoke", &["3", CODE]).unwrap();
@@ -1593,6 +1660,167 @@ mod tests {
             e.execute(B, "send", &["10", FRAME]).unwrap();
             assert!(e.execute(C, "start", &["Анна", CODE]).is_err());
         }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn first_signup_does_not_grant_installation_ownership_and_quota_follows_creator() {
+        let path = temp_journal("first-signup");
+        {
+            let mut e = Engine::open_beta(&path, A).unwrap();
+            #[cfg(windows)]
+            {
+                assert!(e.needs_signup_slot(B));
+                assert!(!e.needs_signup_slot(A));
+            }
+            assert!(e.execute(B, "start", &[" "]).is_err());
+            assert!(e.users.is_empty());
+            let state = e.execute(B, "start", &["Первый"]).unwrap();
+            assert!(
+                state.contains(r#""servers":[]"#) && state.contains(r#""canCreateServer":true"#)
+            );
+            #[cfg(windows)]
+            assert!(!e.needs_signup_slot(B));
+            e.execute(B, "create_server", &["Сообщество"]).unwrap();
+            e.execute(B, "invite", &["2", CODE, "0"]).unwrap();
+            let newcomer = e.execute(C, "start", &["Второй"]).unwrap();
+            assert!(!newcomer.contains("Первый") && !newcomer.contains("Сообщество"));
+            assert!(e.execute(C, "send", &["8", FRAME]).is_err());
+            e.execute(C, "join_server", &[CODE]).unwrap();
+            e.execute(B, "leave", &["2", "8"]).unwrap();
+            assert!(e.execute(B, "join_server", &[CODE]).is_err());
+            e.execute(B, "create_server", &["Архив"]).unwrap();
+            e.execute(B, "leave", &["3", ""]).unwrap();
+            assert!(e.execute(B, "create_server", &["Третий"]).is_err());
+            assert!(
+                e.execute(B, "state", &[])
+                    .unwrap()
+                    .contains(r#""canCreateServer":false"#)
+            );
+            e.execute(C, "create_server", &["Для себя"]).unwrap();
+            e.execute(C, "create_server", &["Ещё один"]).unwrap();
+        }
+        assert!(
+            matches!(Engine::open_beta(&path, B), Err(err) if err.kind()==io::ErrorKind::PermissionDenied)
+        );
+        {
+            let mut e = Engine::open_beta(&path, A).unwrap();
+            assert!(e.execute(B, "create_server", &["Третий"]).is_err());
+            e.execute(B, "restore", &["3"]).unwrap();
+            assert_eq!(e.servers[0].created_by, 7);
+            assert!(e.servers[0].owned_by(8));
+            let owner = e.execute(A, "start", &["Владелец"]).unwrap();
+            assert!(!owner.contains("Сообщество") && !owner.contains("Архив"));
+            for name in ["Первый", "Второй", "Третий"] {
+                e.execute(A, "create_server", &[name]).unwrap();
+            }
+            assert!(e.execute(A, "role", &["2", "8", "member"]).is_err());
+        }
+        assert_eq!(Engine::open_beta(&path, A).unwrap().servers.len(), 7);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn ordinary_signups_cannot_consume_the_last_owner_profile_or_first_server() {
+        let mut e = Engine::empty();
+        e.beta = Some(Beta {
+            owner_key: A.into(),
+            writes: HashMap::new(),
+        });
+        for n in 1..BETA_PROFILES {
+            let key = format!("{n:064x}");
+            e.execute(&key, "start", &["Друг"]).unwrap();
+            if n < BETA_SERVERS {
+                e.execute(&key, "create_server", &["Сервер"]).unwrap();
+            }
+        }
+        assert_eq!(e.servers.len(), BETA_SERVERS - 1);
+        assert!(e.execute(B, "start", &["Лишний"]).is_err());
+        let first = format!("{:064x}", 1);
+        assert!(e.execute(&first, "create_server", &["Ещё сервер"]).is_err());
+        e.execute(A, "start", &["Владелец"]).unwrap();
+        assert!(e.execute(&first, "create_server", &["Ещё сервер"]).is_err());
+        e.execute(A, "create_server", &["Резерв"]).unwrap();
+        assert_eq!(e.users.len(), BETA_PROFILES);
+        assert_eq!(e.servers.len(), BETA_SERVERS);
+        assert!(
+            e.execute(A, "state", &[])
+                .unwrap()
+                .contains(r#""canCreateServer":false"#)
+        );
+    }
+
+    #[test]
+    fn invite_lifetimes_are_exact_and_permanent_links_can_be_revoked_after_replay() {
+        let path = temp_journal("invite-ttl");
+        let once = "f".repeat(32);
+        {
+            let mut e = Engine::open_beta(&path, A).unwrap();
+            e.execute(A, "start", &["Лина"]).unwrap();
+            e.execute(A, "create_server", &["Команда"]).unwrap();
+            for bad in [
+                "",
+                "-1",
+                "1",
+                "+3600",
+                "03600",
+                "3600 ",
+                "2592001",
+                "18446744073709551615",
+            ] {
+                assert!(e.execute(A, "invite", &["2", CODE, bad]).is_err());
+            }
+            for (i, ttl) in [3600, 86400, 604800, 2592000].into_iter().enumerate() {
+                let code = format!("{i:032x}");
+                e.change(Entry {
+                    actor: 7,
+                    time: 123,
+                    op: "invite",
+                    args: &["2", &code, &ttl.to_string()],
+                })
+                .unwrap();
+                assert!(e.invitation(&code, 122 + ttl, 8).is_ok());
+                assert!(e.invitation(&code, 123 + ttl, 8).is_err());
+            }
+            e.execute(A, "invite", &["2", CODE, "0"]).unwrap();
+            e.execute(A, "invite_once", &["2", &once, "0"]).unwrap();
+            assert!(e.invitation(CODE, u64::MAX, 8).is_ok());
+            assert_eq!(
+                e.execute(A, "state", &[])
+                    .unwrap()
+                    .matches(r#""expires":0"#)
+                    .count(),
+                2
+            );
+            assert!(e.execute(A, "revoke", &["2", CODE, "0"]).is_err());
+        }
+        {
+            let mut e = Engine::open_beta(&path, A).unwrap();
+            e.execute(A, "revoke", &["2", CODE]).unwrap();
+            assert_eq!(
+                e.execute(B, "start", &["Тим", CODE]).unwrap_err(),
+                BAD_INVITE
+            );
+            e.execute(B, "start", &["Тим", &once]).unwrap();
+            assert!(e.execute(C, "start", &["Соня", &once]).is_err());
+            let until = e.servers[0].invites[&once].expires;
+            assert!(until > 0 && e.invitation(&once, until - 1, 8).is_ok());
+            assert!(e.invitation(&once, until, 8).is_err());
+            e.change(Entry {
+                actor: 7,
+                time: until,
+                op: "invite",
+                args: &["2", &"e".repeat(32)],
+            })
+            .unwrap();
+            assert!(!e.servers[0].invites.contains_key(&once));
+            assert!(e.execute(A, "invite", &["2", &once, "0"]).is_err());
+        }
+        let mut e = Engine::open_beta(&path, A).unwrap();
+        assert!(e.execute(C, "start", &["Соня", CODE]).is_err());
+        assert!(e.execute(C, "start", &["Соня", &once]).is_err());
+        assert_eq!(e.servers[0].members[&8], Role::Member);
+        drop(e);
         std::fs::remove_file(path).unwrap();
     }
 

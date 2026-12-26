@@ -373,39 +373,6 @@ fn bridge_is_available_only_on_the_main_page() {
     }
 }
 
-fn release_url(command: &str) -> Option<String> {
-    const BASE: &str = "https://github.com/nookie14883/mortcord/releases";
-    if command == "releases" {
-        return Some(format!("{BASE}/latest"));
-    }
-    let version = command.strip_prefix("download:")?;
-    if !super::update::newer(version) {
-        return None;
-    }
-    Some(format!(
-        "{BASE}/download/v{version}/Mortcord-{version}-win-x64.zip"
-    ))
-}
-
-#[test]
-fn download_is_limited_to_newer_official_packages() {
-    assert!(
-        release_url("download:9.12.3")
-            .unwrap()
-            .ends_with("/download/v9.12.3/Mortcord-9.12.3-win-x64.zip")
-    );
-    for bad in [
-        "download:0.1.0",
-        "download:0.99.0/../x",
-        "download://example.com",
-        "download:9.9",
-        "download:1.02.3",
-        "download:1000000.1.0",
-    ] {
-        assert!(release_url(bad).is_none());
-    }
-}
-
 // A native-only bridge lets the current Windows user reopen a profile without
 // persisting the key in localStorage. The HTTP server has no identity endpoint.
 unsafe extern "system" fn profile_message(_: Raw, view: Raw, args: Raw) -> HRESULT {
@@ -439,19 +406,6 @@ unsafe extern "system" fn profile_message(_: Raw, view: Raw, args: Raw) -> HRESU
             let reply = super::update::handle(command);
             let text = wide(std::ffi::OsStr::new(&reply));
             return (api.post_string)(view, text.as_ptr());
-        }
-        if let Some(url) = release_url(&value) {
-            // User-initiated only. No shell command, arguments or client-supplied URL.
-            let url = wide(std::ffi::OsStr::new(&url));
-            windows_sys::Win32::UI::Shell::ShellExecuteW(
-                null_mut(),
-                w!("open"),
-                url.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                1,
-            );
-            return S_OK;
         }
         if matches!(value.as_str(), "theme:white" | "theme:polaris") {
             super::caption_theme(value == "theme:white");

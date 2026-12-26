@@ -192,7 +192,7 @@ pub(super) fn confirm() {
         return;
     };
     let message = format!(
-        "Установить Mortcord {version} с GitHub и перезапустить приложение?\n\nПредыдущий EXE останется рядом в файле .bak. Профиль и настройки сохранятся."
+        "Установить Mortcord {version} и перезапустить приложение?\n\nПрофиль и настройки сохранятся."
     );
     let text = wide(message.as_ref());
     let response = unsafe {

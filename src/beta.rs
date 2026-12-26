@@ -5,7 +5,7 @@ use crate::{
     http::{Deadline, read_headers, text_request},
     privacy, quote,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream};
 use std::path::Path;
@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 const BIND: &str = "127.0.0.1:47831";
 const ORIGIN: &str = "http://127.0.0.1:4141";
 const MAX_BODY: usize = 65536;
+const SIGNUPS_PER_HOUR: usize = 6;
+const HOUR: Duration = Duration::from_secs(3600);
 
 pub fn init_owner() -> io::Result<()> {
     if crate::endpoint().is_none() {
@@ -55,8 +57,34 @@ impl Window {
 #[derive(Default)]
 struct Limits {
     clients: HashMap<IpAddr, Window>,
+    // Успешные регистрации живут только в памяти. Не зависят от короткого
+    // окна запросов, которое сбрасывается каждые 10 секунд.
+    signups: VecDeque<(IpAddr, Instant)>,
 }
 impl Limits {
+    fn signup_delay(&mut self, ip: IpAddr, now: Instant) -> Option<u64> {
+        while self
+            .signups
+            .front()
+            .is_some_and(|(_, at)| now.duration_since(*at) >= HOUR)
+        {
+            self.signups.pop_front();
+        }
+        let ip = ip.to_canonical();
+        let mut matching = self.signups.iter().filter(|(addr, _)| *addr == ip);
+        let (_, first) = matching.next()?;
+        (matching.count() + 1 >= SIGNUPS_PER_HOUR)
+            .then(|| HOUR.as_secs() - now.duration_since(*first).as_secs())
+    }
+
+    fn record_signup(&mut self, ip: IpAddr, now: Instant) {
+        // Профиль создаётся только один раз за всё время работы службы.
+        // Очередь не может быть больше общего числа профилей установки.
+        if self.signups.len() < crate::engine::BETA_PROFILES {
+            self.signups.push_back((ip.to_canonical(), now));
+        }
+    }
+
     fn window(&mut self, ip: IpAddr, now: Instant) -> Option<&mut Window> {
         let ip = ip.to_canonical();
         let span = Duration::from_secs(10);
@@ -158,17 +186,24 @@ fn read_head(input: &mut impl BufRead) -> Option<Head> {
 }
 
 fn reply(socket: TcpStream, status: &str, body: &str) -> io::Result<()> {
+    respond(socket, status, body, None)
+}
+
+fn respond(
+    socket: TcpStream,
+    status: &str,
+    body: &str,
+    retry_after: Option<u64>,
+) -> io::Result<()> {
     let version = env!("CARGO_PKG_VERSION");
     let length = if status.starts_with("204 ") {
         String::new()
     } else {
         format!("Content-Length: {}\r\n", body.len())
     };
-    let retry = if status.starts_with("429 ") {
-        "Retry-After: 10\r\n"
-    } else {
-        ""
-    };
+    let retry = retry_after
+        .map(|seconds| format!("Retry-After: {seconds}\r\n"))
+        .unwrap_or_default();
     let header = format!(
         "HTTP/1.1 {status}\r\nConnection: close\r\n{length}{retry}\
         Content-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\n\
@@ -193,7 +228,7 @@ fn handle(conn: TcpStream, engine: &Mutex<Engine>, limits: &Mutex<Limits>) -> io
         .map_err(|_| io::ErrorKind::Other)?
         .admit_head(&head, Instant::now())
     {
-        return reply(conn, "429 Too Many Requests", BUSY);
+        return respond(conn, "429 Too Many Requests", BUSY, Some(10));
     }
     let Some((token, size)) = head.post else {
         return reply(conn, "204 No Content", "");
@@ -211,7 +246,7 @@ fn handle(conn: TcpStream, engine: &Mutex<Engine>, limits: &Mutex<Limits>) -> io
         .map_err(|_| io::ErrorKind::Other)?
         .allow(head.ip, op, Instant::now())
     {
-        return reply(conn, "429 Too Many Requests", BUSY);
+        return respond(conn, "429 Too Many Requests", BUSY, Some(10));
     }
     if args.len() > 5
         || op.len() > 32
@@ -232,10 +267,36 @@ fn handle(conn: TcpStream, engine: &Mutex<Engine>, limits: &Mutex<Limits>) -> io
     } else {
         None
     };
-    let result = engine
-        .lock()
-        .map_err(|_| io::ErrorKind::Other)?
-        .execute(&verifier, op, &args);
+    let result = {
+        // Одна блокировка движка на проверку, создание и учёт. Параллельные
+        // запросы не могут одновременно занять последнее место. Во время
+        // записи журнала остальные подключения могут проверять сетевые квоты.
+        let mut engine = engine.lock().map_err(|_| io::ErrorKind::Other)?;
+        let signup = op == "start" && engine.needs_signup_slot(&verifier);
+        if signup {
+            let delay = limits
+                .lock()
+                .map_err(|_| io::ErrorKind::Other)?
+                .signup_delay(head.ip, Instant::now());
+            if let Some(seconds) = delay {
+                drop(engine);
+                return respond(
+                    conn,
+                    "429 Too Many Requests",
+                    r#"{"error":"С этого адреса уже создано 6 профилей за час. Попробуйте позже."}"#,
+                    Some(seconds),
+                );
+            }
+        }
+        let result = engine.execute(&verifier, op, &args);
+        if signup && result.is_ok() {
+            limits
+                .lock()
+                .map_err(|_| io::ErrorKind::Other)?
+                .record_signup(head.ip, Instant::now());
+        }
+        result
+    };
     match result {
         Ok(data)
             if op == "state"
@@ -327,6 +388,36 @@ mod tests {
         assert!(limits.admit_head(&post, now));
         assert_eq!(limits.clients.len(), 1);
         assert!(limits.admit_head(&preflight, now + Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn successful_signups_use_a_rolling_hour_and_do_not_limit_join_or_presence() {
+        let mut limits = Limits::default();
+        let ip = "192.0.2.10".parse().unwrap();
+        let mapped = "::ffff:192.0.2.10".parse().unwrap();
+        let now = Instant::now();
+        // Проверка без подтверждения создания профиля не расходует место.
+        for _ in 0..10 {
+            assert_eq!(limits.signup_delay(ip, now), None);
+        }
+        for i in 0..SIGNUPS_PER_HOUR {
+            let t = now + Duration::from_secs(i as u64);
+            assert_eq!(limits.signup_delay(ip, t), None);
+            limits.record_signup(mapped, t);
+        }
+        let later = now + Duration::from_secs(30);
+        assert_eq!(limits.signup_delay(ip, later), Some(3570));
+        assert!(limits.allow(mapped, "join_server", later));
+        assert!(limits.allow(ip, "state", later));
+        assert_eq!(
+            limits.signup_delay("192.0.2.11".parse().unwrap(), later),
+            None
+        );
+        assert_eq!(limits.signup_delay(mapped, now + HOUR), None);
+        limits.record_signup(ip, now + HOUR);
+        assert_eq!(limits.signup_delay(ip, now + HOUR), Some(1));
+        assert_eq!(limits.signup_delay(ip, now + HOUR + HOUR), None);
+        assert!(limits.signups.is_empty());
     }
 
     #[test]

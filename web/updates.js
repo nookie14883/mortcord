@@ -4,6 +4,7 @@ const releases='https://github.com/'+project+'/releases'
 const latest='https://api.github.com/repos/'+project+'/releases/latest'
 const interval=30*60_000
 const maxExe=16*1024*1024
+const deferredKey='mortcord.update.later'
 const valid=v=>typeof v==='string' && /^(?:0|[1-9]\d{0,5})(?:\.(?:0|[1-9]\d{0,5})){2}$/.test(v)
 export function newer(candidate,installed) {
   if(!valid(candidate)||!valid(installed)) return false
@@ -15,43 +16,49 @@ export function releaseInfo(json) {
   const version=typeof json?.tag_name==='string' && json.tag_name.slice(1)
   if(!valid(version) || json.tag_name!=='v'+version || json.draft!==false || json.prerelease!==false ||
      !Array.isArray(json.assets)) throw new Error('Нет готового релиза')
-  function asset(ext) {
-    const name='Mortcord-'+version+'-win-x64.'+ext
-    const matches=json.assets.filter(a=>a?.name===name)
-    const file=matches[0]
-    if(matches.length!==1 || file.state!=='uploaded' ||
-       file.browser_download_url!==releases+'/download/v'+version+'/'+name ||
-       typeof file.digest!=='string' || !/^sha256:[0-9a-f]{64}$/.test(file.digest)) return
-    return {name,hash:file.digest.slice(7),size:file.size}
-  }
-  const zip=asset('zip'), exe=asset('exe')
-  if(!zip) throw new Error('Сборка ещё не опубликована')
-  const info={version,name:zip.name,hash:zip.hash}
-  if(exe && Number.isSafeInteger(exe.size) && exe.size>0 && exe.size<=maxExe) info.exe=exe
-  return info
+  const name='Mortcord-'+version+'-win-x64.exe'
+  const matches=json.assets.filter(a=>a?.name===name)
+  const file=matches[0]
+  if(matches.length!==1 || file.state!=='uploaded' ||
+     file.browser_download_url!==releases+'/download/v'+version+'/'+name ||
+     typeof file.digest!=='string' || !/^sha256:[0-9a-f]{64}$/.test(file.digest) ||
+     !Number.isSafeInteger(file.size) || file.size<=0 || file.size>maxExe) throw new Error('Сборка ещё не опубликована')
+  return {version,hash:file.digest.slice(7),size:file.size}
 }
-export async function verifyZip(file,hash) {
-  if(file.size>64*1024*1024 || file.size===0) return false
-  const digest=await crypto.subtle.digest('SHA-256',await file.arrayBuffer())
-  return Array.from(new Uint8Array(digest),c=>c.toString(16).padStart(2,'0')).join('')===hash
-}
+
 export function releaseCenter(dialog,modal,blocked=()=>'') {
   const bar=document.getElementById('updateBar')
   const bridge=window.chrome?.webview
   const get=id=>dialog.querySelector('#'+id)
   const text=(node,value)=>{if(node.textContent!==value) node.textContent=value}
-  let installed,available,hidden,release,auto,checking=false,failed=false
+  const visible=id=>document.getElementById(id)?.getClientRects().length
+  let installed,available,offered,release,auto,checking=false,failed=false
   let next=0,retry=60_000,timer,poll
-  let native='unavailable',target,notice='',received=0,expected=0
-  const verified=()=>available && release?.version===available
+  let native='unavailable',notice='',received=0,build,approvedPanel
+  const verified=()=>available && release?.version===available && !failed
+  const busy=()=>native==='downloading' || native==='installing'
+  const matches=info=>info && build && build.version===info.version && build.hash===info.hash && build.size===info.size
   function announce(version) {
     if(!newer(version,available||installed)) return false
     available=version
-    bar.hidden=hidden===version
+    bar.hidden=false
+    if(build && build.version!==version) cancel()
     return true
   }
+  function later() {
+    if(!available) return
+    offered=available
+    try {localStorage.setItem(deferredKey,available)} catch {}
+  }
+  function offer() {
+    if(!auto || !verified() || checking || offered===available || document.hidden || dialog.open ||
+       visible('loading') || visible('welcome') || blocked()) return
+    show()
+  }
   function due() {
-    if(auto && !document.hidden && Date.now()>=next) check()
+    if(document.hidden) return
+    if(Date.now()>=next) check()
+    else offer()
   }
   async function check() {
     if(checking) return
@@ -62,21 +69,10 @@ export function releaseCenter(dialog,modal,blocked=()=>'') {
       const response=await fetch(latest,{credentials:'omit',cache:'no-store',redirect:'error',referrerPolicy:'no-referrer',signal:AbortSignal.timeout(8000)})
       if(!response.ok) throw new Error()
       const info=releaseInfo(JSON.parse(await readPayload(response,512*1024)))
-      if(target && native!=='installing' && (info.version!==target ||
-          info.exe?.hash!==release?.exe?.hash || info.exe?.size!==release?.exe?.size)) {
-        transition('idle')
-        send('cancel')
-      }
-      if(info.hash!==release?.hash || info.version!==release?.version) {
-        const input=get('zipInput')
-        if(input) {
-          input.value=''
-          get('zipResult').textContent=''
-        }
-      }
+      if(build && !matches(info)) cancel()
       release=info
       announce(info.version)
-      failed=!!available && !verified()
+      failed=!!available && info.version!==available
     } catch {failed=true}
     checking=false
     if(auto) {
@@ -85,123 +81,138 @@ export function releaseCenter(dialog,modal,blocked=()=>'') {
       next=Date.now()+delay
       timer=setTimeout(check,delay)
     }
+    if(failed && build) cancel()
+    if(native==='ready' && approvedPanel) install()
     draw()
+    offer()
   }
   function send(command) {
     try {bridge.postMessage('update:'+command)}
     catch {transition('unavailable')}
   }
+  function transition(state,message='') {
+    native=state
+    notice=message
+    if(!busy() && state!=='ready') build=approvedPanel=null
+    clearInterval(poll)
+    if(busy()) poll=setInterval(()=>send('status'),300)
+    draw()
+  }
+  function cancel() {
+    if(!build || native==='installing') return
+    transition('idle')
+    send('cancel')
+  }
   function receive({data}) {
     if(typeof data!=='string' || !data.startsWith('update:')) return
     if(data==='update:idle' || data==='update:unavailable') return transition(data.slice(7))
-    if(data.startsWith('update:error:')) {
-      notice=data.slice(13,300)||'Не удалось обновить Mortcord.'
-      return transition('error')
-    }
+    if(data.startsWith('update:error:')) return transition('error',data.slice(13,300)||'Не удалось обновить Mortcord.')
     const [,state,version,done,total,...extra]=data.split(':')
-    if(!newer(version,installed)) return
-    if(state==='downloading') {
-      if(extra.length || !/^\d{1,8}$/.test(done) || !/^\d{1,8}$/.test(total) ||
-         +total===0 || +total>maxExe || +done>+total) return
-      received=+done
-      expected=+total
-    } else if(!['ready','installing'].includes(state) || done!==undefined) return
-    transition(state,version)
-  }
-  function transition(state,version) {
-    if(version) announce(version)
-    if(state!=='error') notice=''
-    target=version
-    native=state
-    clearInterval(poll)
-    if(state==='downloading' || state==='installing') poll=setInterval(()=>send('status'),300)
-    draw()
-  }
-  function draw() {
-    const loading=native==='downloading',installing=native==='installing'
-    const ready=native==='ready' && target===available && verified() && !!release.exe
-    if(available) text(bar.querySelector('button'),'Mortcord '+available+
-      (ready?'  ·  Готов к установке':'  ·  Обновить'))
-    if(!dialog.open || !get('releasePanel')) return
-    text(get('releaseCurrent'),'Установлен Mortcord '+installed)
-    text(get('releaseStatus'),checking?'Проверяем GitHub…':
-      failed?'GitHub не ответил или сборка ещё не готова. Попробуйте позже.':
-      available?'Новая версия '+available+' для Windows x64':
-      release?'У вас актуальная версия.':'Проверить наличие новой версии на GitHub.')
-    get('checkRelease').disabled=checking
-    get('integrity').hidden=!release || !!available && !verified()
-    text(get('openRelease'),verified()?'Скачать ZIP':'Открыть GitHub')
-    const canDownload=verified() && release.exe && !ready && ['idle','error','ready'].includes(native)
-    get('downloadRelease').hidden=!canDownload
-    get('cancelRelease').hidden=!loading
-    get('installRelease').hidden=!ready && !installing
-    get('installRelease').disabled=installing
-    const progress=get('releaseProgress')
-    progress.hidden=!loading
-    if(loading) {
-      progress.max=expected
-      progress.value=received
+    // После перезагрузки страницы нет согласия на прежнюю загрузку.
+    if(native==='waiting' && newer(version,installed) && (state==='ready' || state==='downloading')) {
+      transition('idle')
+      return send('cancel')
     }
-    text(get('nativeStatus'),notice || (loading?'Загрузка '+target+' · '+Math.floor(progress.position*100)+'%':
-      installing?'Устанавливаем Mortcord '+target+'…':ready?'Mortcord '+target+' готов к установке.':
-      canDownload?'После загрузки вы сможете выбрать момент для перезапуска.':''))
-    get('nativeStatus').classList.toggle('invalid',!!notice)
+    if(!build || version!==build.version) return
+    if(state==='downloading') {
+      if(native!=='downloading' || extra.length || !/^\d{1,8}$/.test(done) ||
+         total!==String(build.size) || +done>build.size || +done<received) return
+      received=+done
+      draw()
+    } else if(state==='ready' && done===undefined) {
+      transition('ready')
+      if(failed || version!==available || !matches(release)) return cancel()
+      if(approvedPanel && !checking) install()
+    } else if(state==='installing' && done===undefined && native==='installing') draw()
+  }
+  function begin() {
+    if(!dialog.open || !verified() || checking || !['idle','error'].includes(native)) return
+    notice=blocked()
+    if(notice) return draw()
+    // Согласие относится к одной сборке и этому открытому окну.
+    approvedPanel=get('releasePanel')
+    build=release
+    received=0
+    transition('downloading')
+    send('download:'+build.version+':'+build.size+':'+build.hash)
+  }
+  function install() {
+    if(native!=='ready' || !verified() || checking || !matches(release)) return
+    const panel=approvedPanel
+    approvedPanel=null
+    if(!panel || !dialog.open || panel!==get('releasePanel')) return cancel()
+    notice=blocked()
+    if(notice) return draw()
+    transition('installing')
+    send('install:'+build.version)
+  }
+
+  function draw() {
+    if(available) text(bar.querySelector('button'),'Mortcord '+available+'  ·  Обновить')
+    if(!dialog.open || !get('releasePanel')) return
+    if(available) offered=available
+    const loading=native==='downloading',installing=native==='installing'
+    const ready=native==='ready' && matches(release)
+    const update=verified() && !busy() && native!=='unavailable'
+    const size=!verified()?'':release.size<1048576?'  ·  '+Math.ceil(release.size/1024)+' КБ':
+      '  ·  '+(release.size/1048576).toFixed(1).replace('.',',')+' МБ'
+    text(get('releaseTitle'),'Mortcord '+(available||installed))
+    text(get('releaseCurrent'),available?'Сейчас '+installed+size:'Windows x64')
+    const progress=get('releaseProgress')
+    progress.hidden=!busy()
+    if(busy()) {
+      progress.max=build.size
+      progress.value=installing?build.size:received
+    }
+    text(get('releaseStatus'),installing?'Подтвердите перезапуск в окне Windows.':
+      loading?(received===build.size?'Проверяем файл…':'Скачиваем обновление · '+Math.floor(progress.position*100)+'%'):
+      checking?'Проверяем GitHub…':
+      failed?'Не удалось получить обновление с GitHub. Повторите проверку позже.':
+      !release?'Проверьте, есть ли новая версия на GitHub.':
+      !available?'У вас последняя версия.':
+      native==='unavailable'?'Встроенная установка недоступна в этой сборке.':
+      ready?'Файл проверен. После подтверждения в Windows Mortcord перезапустится.':
+      'Скачаем и проверим обновление. После подтверждения в Windows Mortcord перезапустится.')
+    text(get('nativeStatus'),notice)
+    get('downloadRelease').hidden=!update || ready
+    get('downloadRelease').disabled=checking || native==='waiting'
+    get('installRelease').hidden=!update || !ready
+    get('installRelease').disabled=checking
+    get('cancelRelease').hidden=!loading
+    get('laterRelease').hidden=busy()
+    text(get('laterRelease'),update?'Позже':'Закрыть')
+    const check=get('checkRelease')
+    check.hidden=busy()
+    check.disabled=checking
+    check.className=update?'release-link':'primary'
+    text(check,update?'Проверить ещё раз':'Проверить')
   }
   function show() {
     modal('Обновления',`<section id="releasePanel">
-      <strong id="releaseCurrent"></strong>
+      <div class="release-summary">
+        <span aria-hidden="true"><img src="/mark.svg" alt=""></span>
+        <div><strong id="releaseTitle"></strong><small id="releaseCurrent"></small></div>
+      </div>
       <p role="status" id="releaseStatus"></p>
       <progress id="releaseProgress" aria-label="Загрузка обновления" value="0" hidden></progress>
-      <p role="status" id="nativeStatus"></p>
-      <button id="downloadRelease" class="primary" hidden>Скачать обновление</button>
-      <button id="cancelRelease" class="secondary" hidden>Отменить загрузку</button>
-      <button id="installRelease" class="primary" hidden>Установить и перезапустить</button>
+      <p id="nativeStatus" role="alert"></p>
       <div class="release-actions">
-        <button id="checkRelease" class="secondary">Проверить</button>
-        <button id="openRelease" class="secondary">Открыть GitHub</button>
+        <button id="laterRelease" class="secondary">Позже</button>
+        <button id="downloadRelease" class="primary" hidden>Обновить</button>
+        <button id="installRelease" class="primary" hidden>Установить</button>
+        <button id="cancelRelease" class="secondary" hidden>Отменить загрузку</button>
+        <button id="checkRelease">Проверить</button>
       </div>
-      <details id="integrity" hidden>
-        <summary>Установить вручную из ZIP</summary>
-        <p>Проверьте архив, закройте Mortcord и распакуйте ZIP в ту же папку, сохранив папку <b>data</b>.</p>
-        <label for="zipInput">Проверить скачанный ZIP</label>
-        <input type="file" id="zipInput" accept=".zip">
-        <p id="zipResult" role="status"></p>
-      </details>
-      <small>${auto?'Проверяем GitHub при запуске и каждые 30 минут. Установка только по вашему запросу.':'Проверка обращается к GitHub по нажатию.'}</small>
     </section>`)
+    const panel=get('releasePanel')
     get('checkRelease').onclick=check
-    get('downloadRelease').onclick=()=>{
-      if(get('downloadRelease').hidden || !verified() || !release.exe) return
-      const {size,hash}=release.exe
-      received=0
-      expected=size
-      transition('downloading',available)
-      send('download:'+available+':'+size+':'+hash)
-    }
-    get('cancelRelease').onclick=()=>{if(native==='downloading') send('cancel')}
-    get('installRelease').onclick=()=>{
-      if(native!=='ready' || target!==available || get('installRelease').hidden) return
-      notice=blocked()
-      if(notice) return draw()
-      transition('installing',target)
-      send('install:'+target)
-    }
-    get('openRelease').onclick=()=>{
-      if(bridge) bridge.postMessage(verified()?'download:'+available:'releases')
-      else window.open(verified()?releases+'/download/v'+available+'/'+release.name:releases+'/latest','_blank','noopener,noreferrer')
-    }
-    get('zipInput').onchange=async e=>{
-      const file=e.target.files[0], current=release
-      if(!file || !current) return
-      const result=get('zipResult')
-      result.textContent='Проверяем на этом компьютере…'
-      try {
-        const ok=await verifyZip(file,current.hash)
-        if(current.hash!==release?.hash || current.version!==release?.version || e.target.files[0]!==file) return
-        result.className=ok?'valid':'invalid'
-        result.textContent=ok?'SHA-256 совпадает с релизом '+current.version+'.':'Файл отличается от релиза. Не устанавливайте его.'
-      } catch {result.textContent='Не удалось прочитать файл.'}
-    }
+    get('downloadRelease').onclick=begin
+    get('cancelRelease').onclick=cancel
+    get('installRelease').onclick=()=>{approvedPanel=panel;install()}
+    get('laterRelease').onclick=()=>{later();dialog.close()}
+    dialog.addEventListener('close',()=>{
+      if(approvedPanel===panel) cancel()
+    },{once:true})
     draw()
     if(auto && bridge?.addEventListener) send('status')
   }
@@ -210,7 +221,11 @@ export function releaseCenter(dialog,modal,blocked=()=>'') {
       installed=version
       auto=enabled
       if(!auto) return
-      bridge?.addEventListener?.('message',receive)
+      try {offered=localStorage.getItem(deferredKey)} catch {}
+      if(bridge?.addEventListener) {
+        native='waiting'
+        bridge.addEventListener('message',receive)
+      }
       window.addEventListener('online',due)
       window.addEventListener('focus',due)
       document.addEventListener('visibilitychange',due)
@@ -223,6 +238,6 @@ export function releaseCenter(dialog,modal,blocked=()=>'') {
         if(auto) check()
       }
     },
-    dismiss(){hidden=available;bar.hidden=true},show
+    dismiss(){later();bar.hidden=true},show,offer
   }
 }

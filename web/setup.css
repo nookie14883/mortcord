@@ -12,7 +12,6 @@
 .start-content p {color:var(--soft);font-size:15px;margin-bottom:24px}
 #welcome form {max-width:360px;margin:0 auto 17px;text-align:left}
 #welcome label {display:block;font-weight:600;margin-bottom:7px}
-#inviteField {margin-top:14px}
 .version {margin:14px 0 0;color:var(--soft);font-size:13px}
 #welcome input,#welcome button {height:47px}
 #nameError:not(:empty),.dialog-error:not(:empty) {margin:10px 0;color:var(--danger)}
@@ -27,11 +26,17 @@
 .archive .row svg:last-child {margin-left:auto}
 .profile-id {font:13px Consolas,monospace;color:var(--muted);gap:8px;margin:6px 0 2px}
 .profile-id button {margin-left:auto}
-.invite-code {gap:5px}
+.invite-code {gap:8px}
+.invite-code input {min-width:0}
+.invite-code button,.chat-invite {gap:6px;padding:0 10px;height:38px;color:var(--accent);background:var(--active);font-size:13px;font-weight:600}
+.chat-invite {display:inline-flex;vertical-align:middle}
+.invite-code button:hover,.chat-invite:hover {background:var(--accent);color:var(--accent-ink)}
+.invites small {display:block;color:var(--muted);font-size:12px;line-height:1.45;margin:2px 0 16px}
+.invites .dialog-error:empty {display:none}
 .invites article {border-top:1px solid var(--line);padding:14px 0}
 .invites footer {display:flex;justify-content:space-between;align-items:center;gap:12px;margin:8px 0;color:var(--muted);font-size:13px}
 .invites input[readonly] {font:13px Consolas,monospace}
-.invites [data-action=newInvite] {margin:10px 0}
+.invites [data-action=newInvite] {margin:16px 0 10px;gap:8px}
 .danger,[data-action=leaveServer].option,[data-action=revoke] {color:var(--danger)}
 .primary.danger {background:var(--danger);color:var(--danger-ink)}
 .avatar-picker {margin-bottom:15px;flex-wrap:wrap}

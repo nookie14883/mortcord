@@ -13,12 +13,23 @@ function bytesOfKey(value) {
   return Uint8Array.from(value.match(/../g), pair=>parseInt(pair,16))
 }
 
-function parse(invite) {
-  if(typeof invite !== 'string' || !/^[0-9a-f]{32}\.[0-9a-f]{64}$/i.test(invite)) {
-    throw new Error('Введите полное приглашение вместе с ключом сервера.')
+const linkPrefix = 'mortcord://join/#'
+export function inviteLink(code) {
+  return linkPrefix+code
+}
+
+// Older clients shared the same payload without the URI prefix.
+export function parseInvite(value, network) {
+  if(typeof value==='string') {
+    const text=value.toLowerCase()
+    const payload=text.startsWith(linkPrefix)?text.slice(linkPrefix.length):text
+    const pattern=network?/^[0-9a-f]{32}\.[0-9a-f]{64}$/:/^[0-9a-f]{32}$/
+    if(pattern.test(payload)) {
+      const [code,key]=payload.split('.')
+      return {code,key}
+    }
   }
-  const [code,key] = invite.toLowerCase().split('.')
-  return {code,key}
+  throw new Error('Проверьте приглашение. Вставьте ссылку целиком.')
 }
 
 // mc1. + Base64(12 байт IV, шифртекст, 16 байт тега GCM).
@@ -176,9 +187,9 @@ export async function keyring(masterHex,storagePrefix) {
     create:id=>accept(id,hex(crypto.getRandomValues(new Uint8Array(32)))),
     invite(id,code) {
       if(typeof code !== 'string' || !/^[0-9a-f]{32}$/i.test(code)) throw new Error('Неверный код приглашения.')
-      return code.toLowerCase()+'.'+required(id).secret
+      return inviteLink(code.toLowerCase()+'.'+required(id).secret)
     },
-    parse, accept,
+    parse:value=>parseInvite(value,true), accept,
     async seal(server,channel,author,text) {
       // 2000 единиц UTF-16 из textarea занимают до 6000 байт UTF-8.
       if(typeof text !== 'string' || !text.trim() || text.length > 2000) {

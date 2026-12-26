@@ -1,7 +1,7 @@
 import {icon} from './icons.js'
 import {createVoice} from './voice.js'
 import {identity,randomHex,prepareAvatar} from './profile.js'
-import {keyring} from './sealed.js'
+import {keyring,inviteLink,parseInvite} from './sealed.js'
 import {checkState,readPayload} from './protocol.js'
 import {audioControls} from './audio.js'
 import {releaseCenter} from './updates.js'
@@ -31,6 +31,9 @@ let serverId = Number(localStorage.getItem(storage+'server'))
 let channelId = Number(localStorage.getItem(storage+'channel'))
 const updates=releaseCenter(dialog,modal,()=>{
   if(voice.channelId || voice.connecting) return 'Перед перезапуском выйдите из голосового канала.'
+  if(voice.mic.testing) return 'Завершите проверку микрофона перед обновлением.'
+  if(!$('#start').hidden && !$('#welcome').hidden && $('#nickname').value.trim()) return 'Сначала сохраните ник.'
+  if(busy) return 'Дождитесь сохранения изменений.'
   if(draft.value.trim() || [...drafts].some(([id,text])=>id!==channelId && text.trim())) {
     return 'В чате есть черновик. Отправьте или очистите его перед перезапуском.'
   }
@@ -204,7 +207,7 @@ function renderNav() {
   put('#servers',`<img class="mark" src="/mark.svg" alt="Mortcord"><span class="divider"></span>
     <div class="server-list">${state.servers.map(s=>`<button class="server-tile ${s.id===server.id?'current':''}" data-action="server" data-id="${s.id}" title="${escape(s.name)}" aria-label="${escape(s.name)}">
       ${serverImage(s.avatar)||initial(s.name)}</button>`).join('')}</div>
-    ${state.canCreateServer===false?'':btn('create','plus','Создать сервер')}${btn('join','compass','Войти по коду')}${btn('theme','palette','Оформление')}`)
+    ${state.canCreateServer===false?'':btn('create','plus','Создать сервер')}${btn('join','compass','Войти на сервер')}${btn('theme','palette','Оформление')}`)
   put('#server',`<div class="brand-row">${brand}${btn('theme','palette','Выбрать дизайн')}</div>
     <button class="cover" data-action="settings" title="Настройки сервера">
       ${serverImage(server.avatar)}<span class="cut">${escape(server.name)}</span>${icon('down',18)}</button>`)
@@ -217,6 +220,14 @@ function renderNav() {
     ${btn('people','people','Участники','','people-toggle')}${btn('theme','palette','Сменить тему')}</div>`)
   renderPeople()
   renderCall()
+}
+// Invite secrets stay in the message model. The button refers only to the message.
+const messageLinks=text=>text.split(network()
+  ? /(\bmortcord:\/\/join\/#[\da-f]{32}\.[\da-f]{64}\b)/gi
+  : /(\bmortcord:\/\/join\/#[\da-f]{32}\b(?!\.))/gi)
+function chatText(message) {
+  return messageLinks(message.text).map((part,i)=>i%2===0?escape(part):
+    `<button type="button" class="chat-invite" data-action="openInvite" data-id="${message.id}" data-part="${i}">${icon('invite',17)}Войти на сервер${icon('right',16)}</button>`).join('')
 }
 function renderMessages(jump=false) {
   const nearEnd = feed.scrollHeight-feed.scrollTop-feed.clientHeight<70
@@ -237,7 +248,7 @@ function renderMessages(jump=false) {
     return `${separator}<article data-message="${m.id}" class="message ${state.me===m.author?'own':''}">
       ${avatar(m.author)}<div class="copy">
         <div class="meta"><button data-action="member" data-id="${m.author}">${escape(users.get(m.author).name)}</button><time>${time}</time></div>
-        ${meta?fileCard(m,meta,escape):`<div class="text">${escape(m.text)}</div>`}
+        ${meta?fileCard(m,meta,escape):`<div class="text">${chatText(m)}</div>`}
         <div class="reactions">${reactions}${reactions?add:''}</div>
       </div>${reactions?'':add}</article>`
   }).join('')
@@ -270,18 +281,14 @@ function startScreen(welcome) {
     (welcome?'':`<button class="row" data-action="profile" aria-label="Мой профиль">
       ${avatar(state.me)}<span class="cut">${escape(users.get(state.me).name)}</span>${icon('settings',18)}</button>`))
   if(welcome) {
-    $('#inviteField').hidden=!state.requiresInvite
-    $('#firstInvite').required=Boolean(state.requiresInvite)
-    $('#welcomeHint').textContent=state.requiresInvite?
-      'Вход по приглашению. Ник можно поменять в профиле.':'Нужен только ник. Его можно поменять в профиле.'
     if(first) $('#nickname').focus()
     return
   }
   put('#home',`<h1>Привет, ${escape(users.get(state.me).name)}!</h1>
-    <p>${state.canCreateServer===false?'Войдите на сервер по приглашению.':'Создайте свой сервер или войдите по приглашению.'}</p>
+    <p>${state.canCreateServer===false?'Присоединитесь к друзьям по ссылке.':'Создайте свой сервер или присоединитесь к друзьям по ссылке.'}</p>
     <div class="start-actions">
       ${state.canCreateServer===false?'':`<button class="primary" data-action="create">${icon('plus')}Создать сервер</button>`}
-      <button class="secondary" data-action="join">${icon('compass')}Войти по коду</button>
+      <button class="secondary" data-action="join">${icon('compass')}Войти на сервер</button>
     </div>${archiveList()}`)
 }
 function render() {
@@ -305,6 +312,8 @@ function render() {
   if(start) return startScreen(onboarding)
   const next=state.servers.find(s=>s.id===serverId)||state.servers[0]
   const current=access(next,state.me)
+  const inviteChange=server?.id===next.id && dialog.open && $('.invites') &&
+    JSON.stringify(server.invites)!==JSON.stringify(next.invites)
   if(server?.id===next.id && dialog.open) {
     const permissionChanged=rights.member.role!==current.member.role ||
       ['invite','avatar','channels','private','kick','mute'].some(k=>rights.allowed(k)!==current.allowed(k))
@@ -313,6 +322,7 @@ function render() {
   }
   server=next
   rights=current
+  if(inviteChange && dialog.open && !$('.invites button:disabled')) invitations()
   const old=channel?.id
   channel=server.channels.find(c=>c.id===channelId&&c.kind==='text')||server.channels.find(c=>c.kind==='text')
   serverId=server.id
@@ -342,6 +352,7 @@ async function refresh() {
     if(state.me) voice.update(state.me,state.voice)
     else if(voice.session || voice.connecting) voice.leave(true)
     if(changed) render()
+    updates.offer()
   } catch {
     if(!offline) notify('Нет связи с Mortcord. Повторяем подключение…')
     offline=true
@@ -379,22 +390,34 @@ function toggleSearch() {
   } else search.focus()
 }
 const inviteButtons=new WeakMap()
+const joinInvites=new WeakMap()
 function invitations(fresh) {
+  const ttl=$('#inviteTTL')?.value??'604800'
+  const single=$('#singleInvite')?.checked??network()
   const codes=server.invites.slice().sort((a,b)=>(b.code===fresh)-(a.code===fresh)||b.expires-a.expires)
   modal('Приглашения',`<div class="invites">
-    <p>${ring?'Передайте код лично. В нём есть ключ переписки. Отзыв кода закрывает новый вход, уже полученный ключ останется у участника.':'Передайте код участнику. Пока он работает только на этом компьютере.'}</p>
-    <label class="privacy"><input type="checkbox" id="singleInvite" ${ring?'checked':''}>Только для одного человека</label>
-    <button class="primary" data-action="newInvite">${icon('plus')} Создать код на 7 дней</button>
+    <label for="inviteTTL">Срок действия ссылки</label>
+    <select id="inviteTTL">
+      <option value="3600">1 час</option>
+      <option value="86400">24 часа</option>
+      <option value="604800">7 дней</option>
+      <option value="2592000">30 дней</option>
+      <option value="0">Бессрочно</option>
+    </select>
+    <label class="privacy"><input type="checkbox" id="singleInvite" ${single?'checked':''}>Только для одного человека</label>
+    <button class="primary" data-action="newInvite">${icon('plus')}Создать ссылку</button>
     <p role="alert" class="dialog-error"></p>
+    <small>${ring?'В ссылке есть ключ переписки. Отправьте её лично. Отзыв закроет вход по ссылке, но уже полученный ключ останется у участника.':'Ссылки этой сборки работают только на этом компьютере.'}</small>
     ${codes.map(({code,expires,once})=>`<article>
       <div class="invite-code">
-        <input aria-label="Код приглашения" value="${escape(ring?code.slice(0,4)+' ···· ····':code)}" autocomplete="off" readonly>
-        <button class="icon" data-action="copy" aria-label="Скопировать код">${icon('copy')}</button>
+        <input aria-label="Ссылка на сервер" value="${escape(ring?'mortcord://join/#'+code.slice(0,4)+'…':inviteLink(code))}" autocomplete="off" readonly>
+        <button data-action="copy" title="Скопировать ссылку" aria-label="Скопировать ссылку">${icon('copy',17)}Копировать</button>
       </div>
-      <footer><span>${once?'Одноразовый · ':''}${expires?'До '+new Date(expires*1000).toLocaleString('ru-RU',{dateStyle:'short',timeStyle:'short'}):'Бессрочный'}</span>
+      <footer><span>${once?'На одного · ':''}${expires?'До '+new Date(expires*1000).toLocaleString('ru-RU',{dateStyle:'short',timeStyle:'short'}):'Бессрочно'}</span>
         <button data-action="revoke">Отозвать</button></footer>
     </article>`).join('')}
   </div>`)
+  $('#inviteTTL').value=ttl
   dialog.querySelectorAll('.invites article').forEach((row,i)=>{
     for(const button of row.querySelectorAll('button')) inviteButtons.set(button,codes[i].code)
   })
@@ -430,7 +453,7 @@ function avatarDialog(personal=false) {
 function leaveDialog() {
   const others=server.members.filter(m=>m.id!==state.me)
   const owner=rights.member.role==='owner'
-  let info='Чтобы вернуться, понадобится действующий код приглашения.'
+  let info='Чтобы вернуться, понадобится действующая ссылка-приглашение.'
   if(owner) info=others.length?'Передайте сервер другому участнику. Старые приглашения перестанут действовать.':
     'Вы здесь одни. Сервер попадёт в архив профиля. Его можно восстановить с перепиской. Приглашения перестанут действовать.'
   const successor=owner&&others.length?`<label>Новый владелец<select name="successor" required>
@@ -480,7 +503,7 @@ async function action(button) {
       modal(server.name,(rights.allowed('invite')?option('invite','invite','Приглашения'):'')+
         (rights.allowed('avatar')?option('avatar','image','Аватар сервера'):'')+
         (rights.allowed('channels')?option('channel','plus','Создать канал','text'):'')+option('roles','shield','Роли и права')+
-        (state.canCreateServer===false?'':option('create','plus','Создать сервер'))+option('join','compass','Войти по коду')+
+        (state.canCreateServer===false?'':option('create','plus','Создать сервер'))+option('join','compass','Войти на сервер')+
         option('leaveServer','logout','Покинуть сервер'))
       break
     case 'leaveServer': leaveDialog(); break
@@ -501,9 +524,18 @@ async function action(button) {
     case 'create':
       modal('Новый сервер', input('Название сервера','Например, Смена')+'<p>Сразу появятся текстовый канал #общий и голосовое Лобби.</p>','create','Создать сервер')
       break
+    case 'openInvite': {
+      const message=channel.messages.find(m=>m.id===n)
+      if(!message) return
+      const link=messageLinks(message.text)[Number(button.dataset.part)]
+      const invite=parseInvite(link,network())
+      modal('Войти на сервер?',`<p>Приглашение от ${escape(users.get(message.author).name)}. После вступления участники сервера увидят ваш ник и аватар.</p>`,'join','Войти')
+      joinInvites.set($('#edit'),invite)
+      break
+    }
     case 'join':
-      modal('Войти на сервер',input('Код приглашения','Код от владельца','',ring?97:64),'join','Войти')
-      if(ring) $('#edit input').type='password'
+      modal('Войти на сервер',input('Ссылка-приглашение','Вставьте ссылку от друга','',180),'join','Войти')
+      $('#edit input').type='password'
       break
     case 'channel':
       modal('Новый канал',`<div class="type">
@@ -518,7 +550,7 @@ async function action(button) {
         `<div class="profile-id">ID · ${profile.id.toUpperCase().match(/.{4}/g).join(' ')}
           <button type="button" class="icon" data-action="copyId" aria-label="Скопировать ID">${icon('copy',17)}</button></div>`,'profile')
       dialog.insertAdjacentHTML('beforeend',archiveList())
-      dialog.insertAdjacentHTML('beforeend',`<p class="version">Mortcord ${escape(client.version)} · ${ring?'Закрытый тест':'Локально'}</p>
+      dialog.insertAdjacentHTML('beforeend',`<p class="version">Mortcord ${escape(client.version)} · ${ring?'Бета':'Локально'}</p>
         ${option('audio','audio','Микрофон и звук')}${option('updates','download','Обновления')}`)
       break
     case 'audio': audio.show(); break
@@ -540,7 +572,8 @@ async function action(button) {
       try {
         if(create && ring) ring.invite(current,code)
         const command=create?($('#singleInvite').checked?'invite_once':'invite'):'revoke'
-        await api(command,current,code)
+        if(create) await api(command,current,code,$('#inviteTTL').value)
+        else await api(command,current,code)
         await refresh()
         if(dialog.open && $('.invites') && current===serverId) invitations(code)
       } catch(err) {
@@ -553,8 +586,8 @@ async function action(button) {
       const code=inviteButtons.get(button)
       if(!code || !rights.allowed('invite') || !server.invites.some(t=>t.code===code)) return invitations()
       // Собираем полное приглашение только в момент копирования.
-      const full=ring?ring.invite(server.id,code):code
-      try { await navigator.clipboard.writeText(full); button.innerHTML=icon('check') }
+      const full=ring?ring.invite(server.id,code):inviteLink(code)
+      try { await navigator.clipboard.writeText(full); button.innerHTML=icon('check',17)+'Скопировано' }
       catch {
         if(!button.isConnected || !dialog.open) return
         const field=button.parentElement.querySelector('input')
@@ -615,13 +648,19 @@ async function edit(form) {
     case 'create':
       result=await api('create_server',name)
       serverId=result.id
-      if(ring) await ring.create(serverId)
+      if(ring) {
+        await ring.create(serverId)
+        snapshot=null
+      }
       break
     case 'join': {
-      const invite=ring?ring.parse(name):{code:name}
+      const invite=joinInvites.get(form)??parseInvite(name,network())
       result=await api('join_server',invite.code)
       serverId=result.id
-      if(ring) await ring.accept(serverId,invite.key)
+      if(ring) {
+        await ring.accept(serverId,invite.key)
+        snapshot=null
+      }
       break
     }
     case 'userAvatar':
@@ -662,15 +701,14 @@ document.addEventListener('submit',async e=>{
       const nick=$('#nickname').value.trim()
       if(!nick) throw new Error('Введите ник')
       $('#nameError').textContent=''
-      if(state.requiresInvite) {
-        const invite=ring.parse($('#firstInvite').value.trim())
+      if(ring && !state.me) {
+        if(state.requiresInvite) throw new Error('Служба Mortcord ещё обновляется. Повторите вход чуть позже.')
         const account=await identity(storage,true)
         if(account.id!==profile.id || await sha256(account.token)!==profile.token)
           throw new Error('Профиль изменился. Откройте Mortcord заново.')
-        const joined=await api('start',nick,invite.code)
-        await ring.accept(joined.servers[0].id,invite.key)
-        $('#firstInvite').value=''
-      } else await api(state.me?'rename':'start',nick)
+      }
+      await api(state.me?'rename':'start',nick)
+      $('#nickname').value=''
       await refresh()
     }
     else if(form.id==='edit') await edit(form)

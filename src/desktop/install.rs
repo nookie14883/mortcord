@@ -10,8 +10,7 @@ use std::{
 };
 use windows_sys::{Win32::Storage::FileSystem::*, core::w};
 
-const WRITE_ERROR: &str =
-    "Не удалось заменить Mortcord.exe. Проверьте права на папку или распакуйте ZIP вручную.";
+const WRITE_ERROR: &str = "Не удалось обновить Mortcord. Проверьте доступ на запись в папку приложения и повторите попытку.";
 const INVALID: &str = "Не удалось проверить версию Mortcord.exe. Установка отменена.";
 const ROLLBACK: &str = "Не удалось восстановить EXE. Закройте приложение и верните прежний Mortcord.exe из файла .bak.";
 
