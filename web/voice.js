@@ -134,12 +134,13 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
   }, speaking => highlight(selfId, speaking));
   const voice = {
     mic: capture.mic,
-    channelId: null, connecting: false, muted: false, deafened: false,
+    channelId: null, connecting: false, muted: false, deafened: false, serverMuted: false,
     get session() { return session ?? null; },
     speaking: id => speakers.has(Number(id)),
     onSpeakingChange: null,
     join, leave, update,
     toggleMute() {
+      if (voice.serverMuted) return;
       voice.muted = !(voice.muted || voice.deafened);
       voice.deafened = false;
       syncAudio();
@@ -147,14 +148,16 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
     },
     toggleDeafen() {
       voice.deafened = !voice.deafened;
+      if (voice.deafened) voice.mic.test(false);
       syncAudio();
       if (session) playCue(capture.context, voice.deafened ? 'deafen' : 'undeafen');
     },
   };
 
   function syncAudio() {
-    capture.allow(!!session && !voice.muted && !voice.deafened);
-    for (const { audio } of peers.values()) audio.muted = voice.deafened;
+    // Keep the send track disabled up to the first matching server snapshot.
+    capture.allow(!!selfId && !voice.serverMuted && !voice.muted && !voice.deafened);
+    for (const peer of peers.values()) peer.audio.muted = voice.deafened || peer.serverMuted;
     syncMeters();
     onChange();
   }
@@ -169,7 +172,7 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
   function samplePeers() {
     const now = performance.now();
     for (const peer of peers.values()) {
-      if (!peer.meter) continue;
+      if (!peer.meter || peer.serverMuted) continue;
       if (peer.pc.connectionState !== 'connected' || peer.track.muted || peer.track.readyState !== 'live') {
         peer.until = 0;
       } else {
@@ -187,7 +190,7 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
   function syncMeters() {
     let active = false;
     for (const peer of peers.values()) {
-      if (peer.meter && !voice.deafened && !document.hidden) active = true;
+      if (peer.meter && !peer.serverMuted && !voice.deafened && !document.hidden) active = true;
       else {
         peer.until = 0;
         highlight(peer.id, false);
@@ -248,6 +251,7 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
     lastPeerCue = -Infinity;
     voice.channelId = null;
     voice.connecting = false;
+    voice.serverMuted = false;
   }
 
   function endSession(id) {
@@ -285,10 +289,13 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
       if (attempt !== generation || !processed) return;
       stream = processed;
       watchdog();
-      const joined = await api('voice_join', channelId);
+      const joined = await api('voice_join', channelId, 'v2');
       if (!validId(joined?.session)) throw new Error('Сервер не подтвердил голосовую сессию.');
       if (attempt !== generation) return endSession(joined.session);
       session = joined.session;
+      voice.serverMuted = joined.muted !== false;
+      // Joining as a listener never consents to opening the mic later.
+      if (voice.serverMuted) voice.muted = true;
       voice.channelId = channelId;
       voice.connecting = false;
       syncAudio();
@@ -344,12 +351,13 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
   function connect(member) {
     const pc = new RTCPeerConnection(options);
     const audio = new Audio();
-    const peer = { id:member.id, session:member.session, pc, audio };
+    const peer = { id:member.id, session:member.session, serverMuted:member.muted !== false, pc, audio };
     peer.timer = setTimeout(() => connectionError(peer), 25000);
     peers.set(peer.id, peer);
-    audio.muted = voice.deafened;
+    audio.muted = voice.deafened || peer.serverMuted;
     pc.ontrack = ({track}) => {
       if (track.kind !== 'audio' || peer.failed || peers.get(peer.id) !== peer) return;
+      track.enabled = !peer.serverMuted;
       audio.srcObject = new MediaStream([track]);
       audio.play().catch(() => connectionError(peer));
       peer.track = track;
@@ -406,7 +414,8 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
     const {members, signals} = state;
     const room = Array.isArray(members) && members.length <= 128
       ? members.filter(m => m?.channel === voice.channelId) : [];
-    if (!room.some(m => m.id === meId && m.session === session)
+    const self = room.find(m => m.id === meId && m.session === session);
+    if (!self
       || room.length > MAX_ROOM || !Array.isArray(signals) || signals.length >= MAX_ROOM
       || room.some(m => !validId(m.id) || !validId(m.session))
       || new Set(room.map(m => m.id)).size !== room.length
@@ -417,11 +426,23 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
       return;
     }
     watchdog();
-    selfId = meId;
+    if (!selfId || voice.serverMuted !== (self.muted !== false)) {
+      selfId = meId;
+      voice.serverMuted = self.muted !== false;
+      syncAudio();
+    }
     highlight(selfId, capture.mic.speaking);
     const others = room.filter(m => m.id !== meId);
     for (const [id, peer] of peers) {
-      if (!others.some(m => m.id === id && m.session === peer.session)) closePeer(id, true);
+      const member = others.find(m => m.id === id && m.session === peer.session);
+      if (!member) closePeer(id, true);
+      else if (peer.serverMuted !== (member.muted !== false)) {
+        // Enforce moderation here even when a sender ignores their own mute.
+        peer.serverMuted = member.muted !== false;
+        peer.audio.muted = voice.deafened || peer.serverMuted;
+        if (peer.track) peer.track.enabled = !peer.serverMuted;
+        syncMeters();
+      }
     }
     try {
       for (const member of others) {

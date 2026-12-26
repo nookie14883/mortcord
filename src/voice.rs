@@ -158,11 +158,25 @@ pub struct Voice {
 
 struct Peer {
     channel: u64,
+    v2: bool,
+    muted: bool,
     session: u64,
     last_seen: Instant,
     inbox: Vec<Signal>,
     // At most one offer and one answer per pair, even after draining the inbox.
     received: BTreeSet<u64>,
+}
+
+impl Peer {
+    // Старый клиент не знает о муте, поэтому такую пару нельзя соединять.
+    fn compatible(&self, other: &Self) -> bool {
+        (!self.muted || other.v2) && (!other.muted || self.v2)
+    }
+
+    fn forget(&mut self, user: u64) {
+        self.inbox.retain(|s| s.from != user);
+        self.received.remove(&user);
+    }
 }
 
 struct Signal {
@@ -206,52 +220,95 @@ impl Voice {
     pub fn leave(&mut self, user: u64) {
         if self.peers.remove(&user).is_some() {
             for peer in self.peers.values_mut() {
-                peer.inbox.retain(|s| s.from != user);
-                peer.received.remove(&user);
+                peer.forget(user);
             }
         }
     }
 
+    pub fn set_muted(&mut self, user: u64, muted: bool) {
+        let Some(peer) = self.peers.get_mut(&user) else {
+            return;
+        };
+        if peer.muted == muted {
+            return;
+        }
+        if muted && !peer.v2 {
+            self.leave(user);
+            return;
+        }
+        peer.muted = muted;
+        if muted {
+            // Отзываем старые сигналы в обе стороны. После снятия мута такая
+            // пара сможет заново обменяться SDP с теми же номерами сессий.
+            let channel = peer.channel;
+            let mut older = Vec::new();
+            for (&id, other) in &mut self.peers {
+                if other.channel == channel && !other.v2 {
+                    other.forget(user);
+                    older.push(id);
+                }
+            }
+            let peer = self.peers.get_mut(&user).unwrap();
+            for id in older {
+                peer.forget(id);
+            }
+        }
+    }
+
+    pub fn join(
+        &mut self,
+        user: u64,
+        channel: &str,
+        v2: bool,
+        muted: bool,
+    ) -> Result<String, String> {
+        if muted && !v2 {
+            return Err(
+                "Микрофон отключён на сервере. Обновите Mortcord для входа слушателем".into(),
+            );
+        }
+        let channel = id(channel)?;
+        if (!self.peers.contains_key(&user) && self.peers.len() >= MAX_ACTIVE)
+            || self
+                .peers
+                .iter()
+                .filter(|(id, p)| **id != user && p.channel == channel)
+                .count()
+                >= MAX_ROOM
+        {
+            return Err("Голосовой канал или сервер заполнен".into());
+        }
+        if !self.joins.contains_key(&user) && self.joins.len() >= 2 * MAX_ACTIVE {
+            return Err("Слишком много подключений, повторите позже".into());
+        }
+        let (_, count) = self
+            .joins
+            .entry(user)
+            .or_insert_with(|| (Instant::now(), 0));
+        if *count >= MAX_JOINS {
+            return Err("Слишком частая смена каналов, подождите 10 секунд".into());
+        }
+        *count += 1;
+        self.leave(user);
+        self.next_session += 1;
+        let session = self.next_session;
+        self.peers.insert(
+            user,
+            Peer {
+                channel,
+                v2,
+                muted,
+                session,
+                last_seen: Instant::now(),
+                inbox: Vec::new(),
+                received: BTreeSet::new(),
+            },
+        );
+        Ok(format!(r#"{{"session":{session},"muted":{muted}}}"#))
+    }
+
     pub fn execute(&mut self, user: u64, op: &str, args: &[&str]) -> Result<String, String> {
         match (op, args) {
-            ("voice_join", [channel]) => {
-                let channel = id(channel)?;
-                if (!self.peers.contains_key(&user) && self.peers.len() >= MAX_ACTIVE)
-                    || self
-                        .peers
-                        .iter()
-                        .filter(|(id, p)| **id != user && p.channel == channel)
-                        .count()
-                        >= MAX_ROOM
-                {
-                    return Err("Голосовой канал или сервер заполнен".into());
-                }
-                if !self.joins.contains_key(&user) && self.joins.len() >= 2 * MAX_ACTIVE {
-                    return Err("Слишком много подключений, повторите позже".into());
-                }
-                let (_, count) = self
-                    .joins
-                    .entry(user)
-                    .or_insert_with(|| (Instant::now(), 0));
-                if *count >= MAX_JOINS {
-                    return Err("Слишком частая смена каналов, подождите 10 секунд".into());
-                }
-                *count += 1;
-                self.leave(user);
-                self.next_session += 1;
-                let session = self.next_session;
-                self.peers.insert(
-                    user,
-                    Peer {
-                        channel,
-                        session,
-                        last_seen: Instant::now(),
-                        inbox: Vec::new(),
-                        received: BTreeSet::new(),
-                    },
-                );
-                Ok(format!(r#"{{"session":{session}}}"#))
-            }
             ("voice_leave", []) => {
                 self.leave(user);
                 Ok("{}".into())
@@ -279,8 +336,8 @@ impl Voice {
                     sender.received.contains(&to) && !sender.inbox.iter().any(|s| s.from == to);
                 let peer = self
                     .peers
-                    .get_mut(&to)
-                    .filter(|p| p.channel == channel)
+                    .get(&to)
+                    .filter(|p| p.channel == channel && sender.compatible(p))
                     .ok_or("Участник вышел из канала")?;
                 if peer.received.contains(&user)
                     || (session > peer.session && !got_offer)
@@ -288,6 +345,7 @@ impl Voice {
                 {
                     return Err(INVALID.into());
                 }
+                let peer = self.peers.get_mut(&to).unwrap();
                 peer.received.insert(user);
                 peer.inbox.push(Signal {
                     from: user,
@@ -301,14 +359,18 @@ impl Voice {
     }
 
     pub fn state(&mut self, user: u64, visible: &[u64], session: Option<u64>) -> String {
+        let viewer = self.peers.get(&user);
         let members = self
             .peers
             .iter()
-            .filter(|(_, p)| visible.contains(&p.channel))
+            .filter(|(_, p)| {
+                visible.contains(&p.channel)
+                    && viewer.is_none_or(|v| v.channel != p.channel || v.compatible(p))
+            })
             .map(|(id, p)| {
                 format!(
-                    r#"{{"id":{id},"channel":{},"session":{}}}"#,
-                    p.channel, p.session
+                    r#"{{"id":{id},"channel":{},"session":{},"muted":{}}}"#,
+                    p.channel, p.session, p.muted
                 )
             })
             .collect::<Vec<_>>()
@@ -359,9 +421,49 @@ mod tests {
 
     fn pair() -> Voice {
         let mut v = Voice::default();
-        v.execute(10, "voice_join", &["5"]).unwrap();
-        v.execute(20, "voice_join", &["5"]).unwrap();
+        v.join(10, "5", false, false).unwrap();
+        v.join(20, "5", false, false).unwrap();
         v
+    }
+
+    #[test]
+    fn listener_mute_isolates_only_old_peers_and_resets_their_signals() {
+        let mut v = Voice::default();
+        v.join(10, "5", false, false).unwrap();
+        assert_eq!(
+            v.join(20, "5", true, false).unwrap(),
+            r#"{"session":2,"muted":false}"#
+        );
+        v.join(30, "5", true, false).unwrap();
+        let offer = test_offer(1, 2);
+        let args = ["5", "20", &offer];
+        v.execute(10, "voice_signal", &args).unwrap();
+        v.execute(20, "voice_signal", &["5", "30", &test_offer(2, 3)])
+            .unwrap();
+        v.set_muted(20, true);
+        let legacy = v.state(10, &[5], Some(1));
+        assert!(!legacy.contains(r#""id":20"#) && legacy.contains(r#""id":30"#));
+        let listener = v.state(20, &[5], Some(2));
+        assert!(!listener.contains(r#""id":10"#) && !listener.contains("offer"));
+        let current = v.state(30, &[5], Some(3));
+        assert!(current.contains(r#""id":20,"channel":5,"session":2,"muted":true"#));
+        assert!(current.contains("offer"));
+        assert!(v.execute(10, "voice_signal", &args).is_err());
+        v.join(40, "5", false, false).unwrap();
+        assert!(
+            v.execute(20, "voice_signal", &["5", "40", &test_offer(2, 4)])
+                .is_err()
+        );
+        v.set_muted(20, false);
+        v.execute(10, "voice_signal", &args).unwrap();
+        assert!(v.state(20, &[5], Some(2)).contains("offer"));
+        v.set_muted(10, true);
+        assert!(v.active(10).is_none());
+        assert!(v.join(10, "5", false, true).is_err());
+        assert_eq!(
+            v.join(10, "5", true, true).unwrap(),
+            r#"{"session":5,"muted":true}"#
+        );
     }
 
     #[test]
@@ -386,10 +488,10 @@ mod tests {
         let launched = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
         let mut old = Voice::for_launch(launched);
         let mut new = Voice::for_launch(launched + Duration::from_secs(1));
-        old.execute(10, "voice_join", &["5"]).unwrap();
+        old.join(10, "5", false, false).unwrap();
         let previous = old.peers[&10].session.to_string();
-        new.execute(10, "voice_join", &["5"]).unwrap();
-        new.execute(20, "voice_join", &["5"]).unwrap();
+        new.join(10, "5", false, false).unwrap();
+        new.join(20, "5", false, false).unwrap();
         new.execute(10, "voice_leave", &[&previous]).unwrap();
         assert_eq!(new.active(10), Some(5));
         let (from, to) = (new.peers[&10].session, new.peers[&20].session);
@@ -402,7 +504,7 @@ mod tests {
     #[test]
     fn stale_tab_cannot_end_a_new_call_or_renew_it() {
         let mut v = pair();
-        v.execute(10, "voice_join", &["6"]).unwrap();
+        v.join(10, "6", false, false).unwrap();
         v.execute(10, "voice_leave", &["1"]).unwrap();
         assert_eq!(v.active(10), Some(6));
         v.peers.get_mut(&10).unwrap().last_seen -= TIMEOUT;
@@ -420,14 +522,14 @@ mod tests {
         let offer = test_offer(1, 2);
         let args = ["5", "20", offer.as_str()];
         v.execute(10, "voice_signal", &args).unwrap();
-        v.execute(10, "voice_join", &["6"]).unwrap();
+        v.join(10, "6", false, false).unwrap();
         assert!(v.execute(10, "voice_signal", &args).is_err());
         assert!(
             v.execute(10, "voice_signal", &["6", "20", "offer"])
                 .is_err()
         );
         assert!(!v.state(20, &[5], Some(2)).contains("offer"));
-        v.execute(10, "voice_join", &["5"]).unwrap();
+        v.join(10, "5", false, false).unwrap();
         assert!(v.execute(10, "voice_signal", &args).is_err());
         v.execute(20, "voice_signal", &["5", "10", &test_offer(2, 4)])
             .unwrap();
@@ -478,7 +580,7 @@ mod tests {
         }
         assert!(v.peers[&20].inbox.is_empty());
         for invalid in ["+5", "05", "0", "", "9007199254740992"] {
-            assert!(v.execute(10, "voice_join", &[invalid]).is_err());
+            assert!(v.join(10, invalid, false, false).is_err());
         }
     }
 
@@ -497,7 +599,7 @@ mod tests {
         v.execute(20, "voice_signal", &reply).unwrap();
         assert!(v.state(10, &[5], Some(1)).contains("answer"));
         assert!(v.execute(20, "voice_signal", &reply).is_err());
-        v.execute(20, "voice_join", &["5"]).unwrap();
+        v.join(20, "5", false, false).unwrap();
         assert!(v.execute(10, "voice_signal", &send).is_err());
         v.execute(10, "voice_signal", &["5", "20", &test_offer(1, 3)])
             .unwrap();
@@ -507,17 +609,17 @@ mod tests {
     fn join_limits_preserve_the_existing_session() {
         let mut v = Voice::default();
         for n in 1..=MAX_ROOM as u64 {
-            v.execute(n, "voice_join", &["5"]).unwrap();
+            v.join(n, "5", false, false).unwrap();
         }
-        v.execute(42, "voice_join", &["6"]).unwrap();
-        assert!(v.execute(42, "voice_join", &["5"]).is_err());
+        v.join(42, "6", false, false).unwrap();
+        assert!(v.join(42, "5", false, false).is_err());
         assert_eq!(v.active(42), Some(6));
         for _ in 1..MAX_JOINS {
-            v.execute(42, "voice_join", &["6"]).unwrap();
+            v.join(42, "6", false, false).unwrap();
         }
-        assert!(v.execute(42, "voice_join", &["6"]).is_err());
+        assert!(v.join(42, "6", false, false).is_err());
         v.joins.get_mut(&42).unwrap().0 -= WINDOW;
         v.expire();
-        v.execute(42, "voice_join", &["6"]).unwrap();
+        v.join(42, "6", false, false).unwrap();
     }
 }

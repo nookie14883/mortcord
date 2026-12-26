@@ -16,11 +16,11 @@ assert.equal(path.dirname(target), root)
 assert.equal(path.dirname(exe), path.join(target, 'debug'))
 const host = 'http://127.0.0.1:4141'
 const api = 'http://127.0.0.1:47831/mortcord/v1'
-const version = '0.4.0'
+const version = '0.5.0'
 const hash = text => createHash('sha256').update(text, 'ascii').digest('hex')
 const random = size => randomBytes(size).toString('hex')
 const assets = new Set(['index.html', 'app.js', 'profile.js', 'icons.js', 'voice.js', 'sealed.js','mic.js','audio.js','settings.css','updates.js',
-  'style.css', 'setup.css', 'mark.svg', 'files.js', 'horizon.svg'])
+  'style.css', 'setup.css', 'roles.js', 'roles.css', 'mark.svg', 'files.js', 'horizon.svg'])
 const errors = []
 const requests = []
 let stage = 'Запуск тестового API'
@@ -236,6 +236,27 @@ async function scenario(browser, owner, member) {
   await click(b,'voice')
   await b.waitForFunction(()=>window.checkedMic===true)
   assert.equal(await b.locator('#dialog').isVisible(),false)
+  stage = 'Роли, ограничения и отключение в сетевом API'
+  const ownerId=joined.members.find(m=>m.role==='owner').id
+  const voiceId=joined.channels.find(c=>c.kind==='voice').id
+  const {id:editor}=await call(owner,200,'role_save',joined.id,'','Смотритель','write,voice,mute,avatar')
+  await call(owner,200,'role',joined.id,state.me,editor)
+  const fresh=(await call(member,200,'state')).servers[0]
+  assert.ok(fresh.roles.find(r=>r.id===editor).permissions.includes('avatar'))
+  assert.equal(fresh.members.find(m=>m.id===ownerId).canMute,false)
+  await call(member,400,'mute',joined.id,ownerId,'text','1')
+  await call(member,400,'role_save',joined.id,editor,'Смотритель','kick')
+  await call(owner,200,'mute',joined.id,state.me,'voice','1')
+  await call(member,400,'voice_join',voiceId)
+  const listening=await call(member,200,'voice_join',voiceId,'v2')
+  assert.equal(listening.muted,true)
+  await call(owner,200,'mute',joined.id,state.me,'voice','0')
+  const room=await call(member,200,'state',listening.session)
+  assert.equal(room.voice.members.find(m=>m.id===state.me).muted,false)
+  await call(owner,200,'disconnect',joined.id,state.me)
+  assert.ok(!(await call(member,200,'state')).voice.members.some(m=>m.id===state.me))
+  await call(owner,200,'role',joined.id,state.me,'member')
+  await call(owner,200,'role_delete',joined.id,editor)
   assert.deepEqual(errors,[])
   return [...secrets,code]
 }
@@ -279,7 +300,7 @@ async function main() {
   stage = 'Защищённый журнал'
   const saved = fs.readFileSync(journal,'utf8')
   assert.ok(saved.length>0 && !secrets.some(value=>saved.includes(value)))
-  console.log('OK: закрытая бета, два профиля, приглашение, права, шифротекст, перезагрузка и журнал')
+  console.log('OK: закрытая бета, приглашение, шифрование, журнал, вложения, роли и голосовой мут')
 }
 
 // Не выводим тела запросов и значения полей приглашения даже при сбое Playwright.

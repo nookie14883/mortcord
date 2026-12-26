@@ -13,6 +13,7 @@ if (typeof registerProcessor === 'function') {
           this.delay.fill(0);
           this.position = this.hold = this.volume = this.power = 0;
           this.count = this.energy = this.speakingUntil = 0;
+          this.written = 0;
         }
         // The native hotkey reports regularly. Expire it on the audio thread
         // as well, even if the hidden window has stopped running JS timers.
@@ -40,8 +41,9 @@ if (typeof registerProcessor === 'function') {
       const level = Math.min(0, 10 * Math.log10(Math.max(1e-10, this.power)));
       if (level >= p.threshold - (this.hold ? 3 : 0)) this.hold = sampleRate * 0.24;
       else this.hold = Math.max(0, this.hold - n);
-      const open = !p.testing && (!p.automatic || this.hold > 0);
-      const target = open ? p.gain : 0;
+      const gate = !p.automatic || this.hold > 0;
+      const open = !p.testing && gate;
+      const target = gate ? p.gain : 0;
       const rate = target > this.volume ? this.attack : this.release;
       let energy = 0;
       for (let i = 0; i < n; i++) {
@@ -52,8 +54,18 @@ if (typeof registerProcessor === 'function') {
           this.position = (this.position + 1) % this.delay.length;
         }
         this.volume += (target - this.volume) * rate;
-        output[i] = Math.max(-1, Math.min(1, value * this.volume));
+        const sample = Math.max(-1, Math.min(1, value * this.volume));
+        // A test uses exactly the call's processing, but its samples only
+        // enter this private buffer. The WebRTC output stays silent.
+        if (p.clip && this.written < p.clip.length) p.clip[this.written++] = sample;
+        output[i] = p.testing ? 0 : sample;
         energy += output[i] * output[i];
+      }
+      if (p.clip && this.written === p.clip.length) {
+        p.enabled = false;
+        this.port.postMessage({epoch:p.epoch, clip:p.clip}, [p.clip.buffer]);
+        p.clip = null;
+        return true;
       }
       if (!open && this.volume < 0.0001) this.volume = 0;
       this.count += n;
@@ -71,6 +83,7 @@ if (typeof registerProcessor === 'function') {
 }
 
 export const SPEECH_POWER = 10 ** (-48 / 10); // mean square, -48 dBFS
+const TEST_SECONDS = 3;
 
 const defaults = {
   mode:'voice', threshold:-45, gain:100, noise:true, echo:true, agc:false,
@@ -78,7 +91,9 @@ const defaults = {
 };
 const hardware = ['deviceId','noise','echo','agc'];
 const changed = (a,b) => hardware.some(key => a[key] !== b[key]);
-const stopTracks = stream => stream?.getTracks().forEach(track => track.stop());
+const stopTracks = stream => stream?.getTracks().forEach(track => {
+  if (track.readyState !== 'ended') track.stop();
+});
 
 function normalize(current, patch) {
   const next = {...current};
@@ -103,6 +118,7 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}) {
   try { saved = JSON.parse(localStorage.getItem(storageKey)); } catch {}
   let settings = normalize(defaults, saved);
   let active, held = false, allowed = false, level = -100, transmitting = false, speaking = false;
+  let testWarning = '';
 
   function speech(value) {
     if (speaking === value) return;
@@ -118,8 +134,10 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}) {
     const c = active;
     if (!c?.raw) return;
     const track = c.raw.getAudioTracks()[0];
-    track.enabled = !c.switching && settings.gain > 0
-      && (c.testing || (allowed && (settings.mode !== 'ptt' || held)));
+    const testing = !!c.phase;
+    if (testing) c.output.stream.getAudioTracks()[0].enabled = false;
+    track.enabled = !c.switching && !c.resumeTimer && settings.gain > 0
+      && (testing ? c.phase === 'recording' : allowed && (settings.mode !== 'ptt' || held));
     const enabled = track.enabled && !track.muted;
     if (reset) {
       level = -100;
@@ -129,16 +147,18 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}) {
     }
     // Hard mute both the physical input and WebRTC output without waiting for
     // the audio thread. Reset history before accepting any new microphone data.
-    c.output.stream.getAudioTracks()[0].enabled = enabled && !c.testing;
+    c.output.stream.getAudioTracks()[0].enabled = enabled && !testing;
+    const clip = enabled && testing ? new Float32Array(c.context.sampleRate * TEST_SECONDS) : null;
     c.node.port.postMessage({
-      enabled, reset, epoch:c.epoch, testing:c.testing, automatic:settings.mode === 'voice',
+      enabled, reset, epoch:c.epoch, testing, clip, automatic:settings.mode === 'voice',
       native:held && settings.global && !document.hasFocus(),
       gain:settings.gain / 100, threshold:settings.threshold,
-    });
+    }, clip ? [clip.buffer] : []);
   }
 
   function press(down) {
-    const next = down === true && allowed && settings.mode === 'ptt' && settings.gain > 0 && !active?.switching;
+    const next = down === true && allowed && settings.mode === 'ptt' && settings.gain > 0
+      && !active?.switching && !active?.phase;
     if (held !== next) {
       held = next;
       sync();
@@ -148,7 +168,9 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}) {
   function allow(value) {
     if (!value) held = false;
     allowed = value;
-    sync();
+    // Moderation can change mid-test. Never interrupt the private route to
+    // switch back to a live call until recording and playback have finished.
+    if (!active?.phase) sync();
   }
 
   function stop(tail) {
@@ -158,6 +180,7 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}) {
     level = -100;
     speech(false);
     if (!c) return;
+    clearPreview(c);
     stopTracks(c.output?.stream);
     stopTracks(c.raw);
     c.source?.disconnect();
@@ -207,7 +230,8 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}) {
       track.onmute = track.onunmute = () => {
         if (c === active && c.raw === raw) sync();
       };
-      sync();
+      if (c.standalone) record(c);
+      else sync();
     } catch (error) {
       stopTracks(raw);
       if (!current()) return;
@@ -225,6 +249,8 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}) {
   }
 
   async function configure(patch) {
+    cancelTest();
+    testWarning = '';
     const previous = settings;
     settings = normalize(settings,patch);
     persist();
@@ -240,7 +266,7 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}) {
       throw new Error('Для микрофона нужны Web Audio и доступ через localhost или HTTPS.');
     }
     const context = new AudioContext({latencyHint:'interactive'});
-    const c = active = {context, testing, request:0, epoch:0};
+    const c = active = {context, standalone:testing, phase:testing ? 'starting' : '', request:0, epoch:0};
     try {
       await Promise.all([context.resume(), context.audioWorklet.addModule(import.meta.url)]);
       if (active !== c) return;
@@ -254,6 +280,7 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}) {
       c.node.port.onmessage = ({data}) => {
         if (active !== c || c.epoch !== data.epoch) return;
         if (data.expired) return press(false);
+        if (data.clip) return playTest(c, data.clip);
         level = data.level;
         transmitting = data.open;
         speech(data.speaking);
@@ -268,14 +295,88 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}) {
     }
   }
 
-  async function test(enable) {
-    if (!enable) {
-      if (active?.testing) stop();
-    } else if (busy()) {
-      throw new Error('Отключитесь от голосового канала перед проверкой микрофона.');
-    } else if (!active?.testing) {
-      await start(true);
+  function clearPreview(c) {
+    clearTimeout(c.watchdog);
+    clearTimeout(c.resumeTimer);
+    c.resumeTimer = null;
+    c.phase = '';
+    if (c.player) {
+      c.player.onended = null;
+      c.player.stop();
+      c.player.disconnect();
+      c.player = null;
     }
+  }
+
+  function cancelTest() {
+    const c = active;
+    if (!c?.phase) return;
+    if (c.standalone) return stop();
+    clearPreview(c);
+    // Drop queued input and let the local playback tail die before returning
+    // to the call. Only the existing permission and mute/PTT state can reopen it.
+    c.resumeTimer = setTimeout(() => {
+      c.resumeTimer = null;
+      if (active === c && !c.phase) sync();
+    }, 250 + (c.context.outputLatency || 0) * 1000);
+    sync();
+  }
+
+  function record(c) {
+    clearPreview(c);
+    held = false;
+    c.phase = 'recording';
+    c.started = c.context.currentTime;
+    c.watchdog = setTimeout(() => {
+      if (active === c && c.phase === 'recording') {
+        testWarning = 'Нет сигнала. Проверьте устройство.';
+        cancelTest();
+      }
+    }, (TEST_SECONDS + 2) * 1000);
+    sync();
+  }
+
+  function playTest(c, clip) {
+    if (c.phase !== 'recording') return;
+    clearTimeout(c.watchdog);
+    c.phase = 'playing';
+    sync();
+    if (c.standalone) stopTracks(c.raw);
+    if (!clip.some(value => Math.abs(value) > 0.0003)) {
+      testWarning = 'Не слышно голоса. Проверьте усиление и порог.';
+      return cancelTest();
+    }
+    try {
+      const ctx = c.context;
+      const buffer = ctx.createBuffer(1,clip.length,ctx.sampleRate);
+      const fade = ctx.sampleRate * 0.006;
+      for (let i=0; i<clip.length; i++) {
+        clip[i] *= 0.55 * Math.min(1, i / fade, (clip.length-1-i) / fade);
+      }
+      buffer.copyToChannel(clip,0);
+      const player = ctx.createBufferSource();
+      player.buffer = buffer;
+      player.connect(ctx.destination);
+      player.onended = () => { if (c.player === player) cancelTest(); };
+      c.started = ctx.currentTime;
+      player.start();
+      c.player = player;
+    } catch {
+      testWarning = 'Не удалось воспроизвести пробную фразу.';
+      cancelTest();
+    }
+  }
+
+  async function test(enable) {
+    if (!enable) return cancelTest();
+    if (active?.phase) return;
+    testWarning = '';
+    if (!settings.gain) throw new Error('Для проверки увеличьте усиление выше 0 %.');
+    if (active?.switching || (busy() && !active?.raw)) {
+      throw new Error('Дождитесь подключения микрофона.');
+    }
+    if (active?.raw) record(active);
+    else await start(true);
   }
 
   async function devices() {
@@ -284,11 +385,11 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}) {
       .map((d,i) => ({deviceId:d.deviceId, label:d.label || 'Микрофон ' + (i+1)}));
   }
 
-  window.addEventListener('blur', () => press(false));
+  window.addEventListener('blur', () => { press(false); cancelTest(); });
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
       press(false);
-      if (active?.testing) stop();
+      cancelTest();
     }
   });
   window.addEventListener('pagehide',stop);
@@ -299,6 +400,12 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}) {
     get level() { return level; },
     get transmitting() { return transmitting; },
     get speaking() { return speaking; },
-    get testing() { return !!active?.testing; },
+    get testing() { return !!active?.phase; },
+    get testPhase() { return active?.phase || ''; },
+    get testWarning() { return testWarning; },
+    get testProgress() {
+      if (!active?.phase || active.started === undefined) return 0;
+      return Math.min(1, (active.context.currentTime - active.started) / TEST_SECONDS);
+    },
   }};
 }

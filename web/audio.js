@@ -18,7 +18,9 @@ export function audioControls(voice,dialog,modal,notify,network=()=>false) {
   let revision=0
   const byId=id=>document.getElementById(id)
   const panel=()=>byId('micPanel')
-  const active=()=>voice.channelId && mic.settings.mode==='ptt' && !voice.muted && !voice.deafened && !dialog.open
+  const testBlocked=()=>voice.connecting || Boolean(voice.channelId && voice.deafened)
+  const active=()=>voice.channelId && mic.settings.mode==='ptt' && !voice.muted && !voice.deafened
+    && !voice.serverMuted && !mic.testing && !dialog.open
   function register(next) {
     if(next===registered) return
     registered=next
@@ -44,8 +46,9 @@ export function audioControls(voice,dialog,modal,notify,network=()=>false) {
     const row=byId('transmission')
     if(!row) return
     const s=mic.settings
-    const muted=voice.muted||voice.deafened
-    const label=muted?'Микрофон выключен':mic.transmitting?'Передача голоса':
+    const muted=voice.muted||voice.deafened||voice.serverMuted
+    const label=voice.serverMuted?'Микрофон отключён на сервере':mic.testing?'Проверка · звук только у вас':
+      muted?'Микрофон выключен':mic.transmitting?'Передача голоса':
       s.mode==='ptt'?'Удерживайте '+keyLabel(s.key):s.mode==='voice'?'Активация голосом':'Микрофон включён'
     if(row.textContent!==label) row.textContent=label
     row.classList.toggle('speaking',!muted && mic.speaking)
@@ -138,10 +141,26 @@ export function audioControls(voice,dialog,modal,notify,network=()=>false) {
       byId('read'+id).textContent=val+(id==='Gain'?' %':' дБ')
     }
     byId('micDevice').value=s.deviceId
+    preview(el)
+  }
+  function preview(el) {
     const test=byId('micTest')
-    test.hidden=Boolean(voice.channelId || voice.connecting)
+    const phase=mic.testPhase
+    el.dataset.phase=phase
+    test.disabled=testBlocked()
     test.setAttribute('aria-pressed',String(mic.testing))
     test.textContent=mic.testing?'Остановить':'Проверить'
+    byId('micDevice').disabled=mic.testing
+    byId('micOptions').disabled=mic.testing
+    byId('micReset').disabled=mic.testing
+    byId('micProgress').hidden=phase!=='playing'
+    byId('micMeter').hidden=phase==='playing'
+    const hint=byId('micHint')
+    hint.classList.toggle('invalid',!!mic.testWarning)
+    hint.textContent=mic.testWarning || (voice.channelId && voice.deafened?'Включите звук в звонке, чтобы прослушать пробную фразу.':
+      phase==='recording'?'Скажите пару слов. Только вы услышите запись.':
+      phase==='playing'?'Звук только у вас. Запись не сохраняется.':
+      'Проба на 3 секунды с прослушиванием.'+(voice.channelId?' На это время передача в канал приостановится.':' Запись не сохраняется.'))
   }
   async function apply(patch) {
     error('')
@@ -151,14 +170,23 @@ export function audioControls(voice,dialog,modal,notify,network=()=>false) {
     if(change===revision) {draw();sync()}
   }
   function meter(el) {
-    if(!el.isConnected || !dialog.open) return
+    if(!el.isConnected || !dialog.open) {
+      if(!panel() && mic.testing) mic.test(false)
+      return
+    }
+    if(el.dataset.phase!==mic.testPhase || byId('micTest').disabled!==testBlocked()) preview(el)
     const level=Number.isFinite(mic.level)?Math.max(-100,Math.min(mic.level,0)):-100
     byId('micMeter').value=level
-    const label=mic.testing?'Тест · звук остаётся на ПК':!voice.channelId?'Микрофон не активен':
+    const phase=mic.testPhase
+    const left=Math.ceil((1-mic.testProgress)*3)
+    if(phase==='playing') byId('micProgress').value=mic.testProgress
+    const label=phase==='starting'?'Подключение…':phase==='recording'?'Запись · '+left+' с':
+      phase==='playing'?'Прослушивание':!voice.channelId?'Микрофон не активен':
+      voice.serverMuted?'Микрофон отключён на сервере':
       voice.deafened||voice.muted?'Микрофон выключен':mic.transmitting?'Передача голоса':
       mic.settings.mode==='ptt'?'Рация на паузе':'Ожидание голоса'
     if(byId('micStatus').textContent!==label) byId('micStatus').textContent=label
-    byId('micLevel').textContent=level<=-99?'−∞ дБ':Math.round(level)+' дБ'
+    byId('micLevel').textContent=phase==='playing'?left+' с':level<=-99?'−∞ дБ':Math.round(level)+' дБ'
     requestAnimationFrame(()=>meter(el))
   }
   function show() {
@@ -169,8 +197,11 @@ export function audioControls(voice,dialog,modal,notify,network=()=>false) {
       <div class="mic-monitor"><div class="mic-readout">
           <div><span id="micStatus"></span><span id="micLevel"></span></div>
           <meter id="micMeter" aria-label="Уровень микрофона" min="-100" max="0" value="-100"></meter>
-        </div><button id="micTest" class="secondary" type="button">Проверить</button>
+          <progress id="micProgress" aria-label="Прослушивание" max="1" value="0" hidden></progress>
+        </div><button id="micTest" class="secondary" type="button" aria-describedby="micHint">Проверить</button>
       </div>
+      <small id="micHint" aria-live="polite"></small>
+      <fieldset id="micOptions" aria-label="Настройки передачи">
       <div class="mic-modes" role="group" aria-label="Активация микрофона">
         <button data-mode="voice">${icon('audio',17)}По голосу</button>
         <button data-mode="ptt">Рация</button>
@@ -186,6 +217,7 @@ export function audioControls(voice,dialog,modal,notify,network=()=>false) {
       </section>
       ${range('Gain','Усиление',0,200)}
       <div class="mic-filters">${toggle('Noise','Подавление шума')}${toggle('Echo','Устранение эха')}${toggle('Agc','Автогромкость')}</div>
+      </fieldset>
       ${network()?'<small>В звонке звук идёт напрямую. Ваш IP виден собеседникам и Google STUN.</small>':''}
       <div id="micError" role="alert"></div>
       <footer><button id="micReset">Сбросить</button><button class="primary" data-action="close">Готово</button></footer>
@@ -200,13 +232,14 @@ export function audioControls(voice,dialog,modal,notify,network=()=>false) {
       if(button.id==='micReset') await apply({mode:'voice',gain:100,threshold:-45,key:'F8',noise:true,echo:true,agc:false,deviceId:'',global:false})
       if(button.id==='micTest') {
         error('')
-        button.disabled=true
         try {
-          await mic.test(!mic.testing)
-          if(!el.isConnected || !dialog.open) { await mic.test(false);return }
+          const change=mic.test(!mic.testing)
+          draw()
+          await change
+          if(!el.isConnected || !dialog.open) return
           await devices()
         } catch(e) {if(el.isConnected && dialog.open) error(e.message)}
-        finally {button.disabled=false;draw()}
+        finally {if(el.isConnected && dialog.open) draw()}
       }
     })
     el.addEventListener('input',e=>{

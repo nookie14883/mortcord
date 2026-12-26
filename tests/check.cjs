@@ -55,6 +55,7 @@ async function test(script, args=[]) {
 
 async function run(){
   await test('ui.cjs',process.argv.includes('--preview')?['--preview']:[])
+  await test('roles.cjs')
   await test('voice.cjs')
 }
 run().catch(e=>{console.error(e.message);process.exitCode=1})

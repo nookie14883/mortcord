@@ -1,4 +1,9 @@
-use crate::{files::Store, quote, voice::Voice};
+use crate::{
+    files::Store,
+    quote,
+    roles::{Permission as P, Role, Roles},
+    voice::Voice,
+};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     fs::File,
@@ -39,6 +44,7 @@ impl Beta {
     fn admit(&mut self, user: u64, op: &str) -> Result<(), String> {
         let class = match op {
             "role" => "role",
+            "role_save" | "role_delete" | "kick" | "mute" | "disconnect" => "moderation",
             "avatar" | "user_avatar" => "avatar",
             _ => "other",
         };
@@ -53,6 +59,7 @@ impl Beta {
         let count = writes.iter().filter(|(_, key)| *key == class).count();
         if writes.len() >= 60
             || (class == "role" && count >= 10)
+            || (class == "moderation" && count >= 20)
             || (class == "avatar" && count >= 3)
         {
             return Err("Слишком много изменений. Повторите через минуту".into());
@@ -62,27 +69,10 @@ impl Beta {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Role {
-    Owner,
-    Admin,
-    Member,
-    Guest,
-}
-
-impl Role {
-    fn manages(self) -> bool {
-        matches!(self, Self::Owner | Self::Admin)
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::Owner => "owner",
-            Self::Admin => "admin",
-            Self::Member => "member",
-            Self::Guest => "guest",
-        }
-    }
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Mutes {
+    voice: bool,
+    text: bool,
 }
 
 struct User {
@@ -113,6 +103,8 @@ struct Server {
     archived_for: Option<u64>,
     left_guests: BTreeSet<u64>,
     members: BTreeMap<u64, Role>,
+    roles: Roles,
+    mutes: BTreeMap<u64, Mutes>,
     channels: Vec<Channel>,
 }
 
@@ -126,12 +118,42 @@ impl Server {
             archived_for: None,
             left_guests: BTreeSet::new(),
             members: BTreeMap::from([(owner, Role::Owner)]),
+            roles: Roles::default(),
+            mutes: BTreeMap::new(),
             channels,
         }
     }
 
     fn owned_by(&self, user: u64) -> bool {
         self.members.get(&user) == Some(&Role::Owner)
+    }
+
+    fn has(&self, user: u64, permission: P) -> bool {
+        self.members
+            .get(&user)
+            .is_some_and(|&role| self.roles.allows(role, permission))
+    }
+
+    fn muted(&self, user: u64) -> Mutes {
+        self.mutes.get(&user).copied().unwrap_or_default()
+    }
+
+    fn can_act(&self, actor: u64, target: u64, permission: P) -> bool {
+        self.members
+            .get(&actor)
+            .zip(self.members.get(&target))
+            .is_some_and(|(&a, &b)| a.above(b) && self.roles.allows(a, permission))
+    }
+
+    fn depart(&mut self, user: u64) {
+        // Повторный вход не должен возвращать привилегии или снимать запреты.
+        // Муты хранятся отдельно, в том числе для вышедших профилей.
+        if !self.has(user, P::Write) || !self.has(user, P::Voice) {
+            self.left_guests.insert(user);
+        }
+        self.invites
+            .retain(|_, invite| invite.claimed != Some(user));
+        self.members.remove(&user);
     }
 
     fn active_invites(&self, now: u64) -> impl Iterator<Item = (&String, &Invite)> {
@@ -220,8 +242,8 @@ impl Channel {
         }
     }
 
-    fn visible(&self, role: Role) -> bool {
-        !self.private || role.manages()
+    fn visible(&self, private_access: bool) -> bool {
+        !self.private || private_access
     }
 
     fn json(&self, me: u64, skip: usize) -> String {
@@ -576,9 +598,37 @@ impl Engine {
                 Ok(self.state(me, session, time))
             }
             ("voice_leave", [] | [_]) => self.voice.execute(me, op, args),
-            ("voice_join", [channel]) | ("voice_signal", [channel, _, _]) => {
+            ("voice_join", [channel] | [channel, "v2"]) => {
+                let (i, _) = self.allowed(me, id(channel)?, true)?;
+                self.voice.join(
+                    me,
+                    channel,
+                    args.len() == 2,
+                    self.servers[i].muted(me).voice,
+                )
+            }
+            ("voice_signal", [channel, _, _]) => {
                 self.allowed(me, id(channel)?, true)?;
                 self.voice.execute(me, op, args)
+            }
+            ("disconnect", [server, target]) => {
+                if let Some(beta) = &mut self.beta {
+                    beta.admit(me, op)?;
+                }
+                let server = id(server)?;
+                let target = id(target)?;
+                let channel = self.voice.active(target).ok_or(DENIED)?;
+                if !self.servers.iter().any(|s| {
+                    s.id == server
+                        && s.can_act(me, target, P::Kick)
+                        && s.channels
+                            .iter()
+                            .any(|c| c.voice && c.id == channel && c.visible(s.has(me, P::Private)))
+                }) {
+                    return Err(DENIED.into());
+                }
+                self.voice.leave(target);
+                Ok("{}".into())
             }
             ("file_put" | "file_get", [raw, rest @ ..]) => {
                 let channel = id(raw)?;
@@ -586,10 +636,11 @@ impl Engine {
                     self.allowed(me, channel, false)?;
                 } else if !self.servers.iter().any(|server| {
                     server.members.get(&me).is_some_and(|&role| {
-                        server
-                            .channels
-                            .iter()
-                            .any(|c| c.id == channel && !c.voice && c.visible(role))
+                        server.channels.iter().any(|c| {
+                            c.id == channel
+                                && !c.voice
+                                && c.visible(server.roles.allows(role, P::Private))
+                        })
                     })
                 }) {
                     return Err(DENIED.into());
@@ -619,14 +670,18 @@ impl Engine {
             let Some(&role) = server.members.get(&user) else {
                 continue;
             };
-            if role == Role::Guest {
+            if !server
+                .roles
+                .allows(role, if voice { P::Voice } else { P::Write })
+                || (!voice && server.muted(user).text)
+            {
                 continue;
             }
-            if let Some(j) = server
-                .channels
-                .iter()
-                .position(|c| c.id == channel && c.voice == voice && c.visible(role))
-            {
+            if let Some(j) = server.channels.iter().position(|c| {
+                c.id == channel
+                    && c.voice == voice
+                    && c.visible(server.roles.allows(role, P::Private))
+            }) {
                 return Ok((i, j));
             }
         }
@@ -634,10 +689,14 @@ impl Engine {
     }
 
     fn check_voice(&mut self, user: u64) {
-        if let Some(channel) = self.voice.active(user)
-            && self.allowed(user, channel, true).is_err()
-        {
-            self.voice.leave(user);
+        let Some(channel) = self.voice.active(user) else {
+            return;
+        };
+        match self.allowed(user, channel, true) {
+            Ok((i, _)) => self
+                .voice
+                .set_muted(user, self.servers[i].muted(user).voice),
+            Err(_) => self.voice.leave(user),
         }
     }
 
@@ -838,7 +897,7 @@ impl Engine {
                 let server = self
                     .servers
                     .iter_mut()
-                    .find(|s| s.id == server_id && s.owned_by(me))
+                    .find(|s| s.id == server_id && s.has(me, P::Invite))
                     .ok_or(DENIED)?;
                 let code = code.to_ascii_lowercase();
                 if e.op != "revoke" {
@@ -872,7 +931,7 @@ impl Engine {
                 let server = self
                     .servers
                     .iter_mut()
-                    .find(|s| s.id == server_id && s.owned_by(me))
+                    .find(|s| s.id == server_id && s.has(me, P::Avatar))
                     .ok_or(DENIED)?;
                 if !value.is_empty() && !valid_avatar(value) {
                     return Err("Некорректное изображение сервера".into());
@@ -906,13 +965,15 @@ impl Engine {
                     .find(|s| s.id == server_id)
                     .ok_or(DENIED)?;
                 let role = *server.members.get(&me).ok_or(DENIED)?;
-                if role == Role::Owner && server.members.len() > 1 {
+                let new_owner = if role == Role::Owner && server.members.len() > 1 {
                     let target = id(successor).map_err(|_| "Выберите нового владельца")?;
                     if target == me || !server.members.contains_key(&target) {
                         return Err("Выберите другого участника".into());
                     }
                     self.journal.append(&e)?;
                     server.members.insert(target, Role::Owner);
+                    server.mutes.remove(&target);
+                    Some(target)
                 } else {
                     if !successor.is_empty() {
                         return Err(INVALID.into());
@@ -920,19 +981,17 @@ impl Engine {
                     self.journal.append(&e)?;
                     if role == Role::Owner {
                         server.archived_for = Some(me);
-                    } else if role == Role::Guest {
-                        server.left_guests.insert(me);
                     }
-                }
+                    None
+                };
                 if role == Role::Owner {
                     server.invites.clear();
-                } else {
-                    server
-                        .invites
-                        .retain(|_, invite| invite.claimed != Some(me));
                 }
-                server.members.remove(&me);
+                server.depart(me);
                 self.check_voice(me);
+                if let Some(target) = new_owner {
+                    self.check_voice(target);
+                }
             }
             ("restore", [server]) => {
                 let server_id = id(server)?;
@@ -951,7 +1010,7 @@ impl Engine {
                 let server = self
                     .servers
                     .iter_mut()
-                    .find(|s| s.id == server && s.members.get(&me).is_some_and(|r| r.manages()))
+                    .find(|s| s.id == server && s.has(me, P::Channels))
                     .ok_or(DENIED)?;
                 if self.beta.is_some() && server.channels.len() >= BETA_CHANNELS {
                     return Err("На сервере уже 24 канала".into());
@@ -967,6 +1026,9 @@ impl Engine {
                     "0" => false,
                     _ => return Err(INVALID.into()),
                 };
+                if private && !server.has(me, P::Private) {
+                    return Err(DENIED.into());
+                }
                 if server
                     .channels
                     .iter()
@@ -1034,51 +1096,134 @@ impl Engine {
                     }
                 }
             }
+            ("role_save", [server, role, title, permissions]) => {
+                let server = id(server)?;
+                let server = self
+                    .servers
+                    .iter_mut()
+                    .find(|s| s.id == server && s.owned_by(me))
+                    .ok_or(DENIED)?;
+                let (updated, role) = server.roles.edited(role, name(title, 32)?, permissions)?;
+                if updated != server.roles {
+                    self.journal.append(&e)?;
+                    server.roles = updated;
+                    let affected = server
+                        .members
+                        .iter()
+                        .filter_map(|(&user, &r)| (role == r).then_some(user))
+                        .collect::<Vec<_>>();
+                    for user in affected {
+                        self.check_voice(user);
+                    }
+                }
+                return Ok(format!(r#"{{"id":"{}"}}"#, role.id()));
+            }
+            ("role_delete", [server, role]) => {
+                let server = id(server)?;
+                let server = self
+                    .servers
+                    .iter_mut()
+                    .find(|s| s.id == server && s.owned_by(me))
+                    .ok_or(DENIED)?;
+                let role = server
+                    .roles
+                    .parse(role)
+                    .filter(|r| r.custom())
+                    .ok_or("Нельзя удалить эту роль")?;
+                if server.members.values().any(|&r| r == role) {
+                    return Err("Сначала переназначьте роль участникам".into());
+                }
+                self.journal.append(&e)?;
+                server.roles.remove(role);
+            }
             ("role", [server, target, role]) => {
                 let server = id(server)?;
                 let target = id(target)?;
                 let server = self
                     .servers
                     .iter_mut()
-                    .find(|s| s.id == server && s.owned_by(me))
+                    .find(|s| s.id == server)
                     .ok_or(DENIED)?;
+                let actor = *server.members.get(&me).ok_or(DENIED)?;
                 let member = server.members.get_mut(&target).ok_or(DENIED)?;
-                if *member == Role::Owner {
+                let role = server.roles.parse(role).ok_or(INVALID)?;
+                if !actor.can_assign(*member) || !actor.can_assign(role) {
                     return Err(DENIED.into());
                 }
-                let role = match *role {
-                    "admin" => Role::Admin,
-                    "member" => Role::Member,
-                    "guest" => Role::Guest,
+                if *member != role {
+                    self.journal.append(&e)?;
+                    *member = role;
+                    self.check_voice(target);
+                }
+            }
+            ("kick", [server, target]) => {
+                let server = id(server)?;
+                let target = id(target)?;
+                let server = self
+                    .servers
+                    .iter_mut()
+                    .find(|s| s.id == server && s.can_act(me, target, P::Kick))
+                    .ok_or(DENIED)?;
+                self.journal.append(&e)?;
+                server.depart(target);
+                self.check_voice(target);
+            }
+            ("mute", [server, target, kind, value]) => {
+                let server = id(server)?;
+                let target = id(target)?;
+                let server = self
+                    .servers
+                    .iter_mut()
+                    .find(|s| s.id == server && s.can_act(me, target, P::Mute))
+                    .ok_or(DENIED)?;
+                let mut mutes = server.muted(target);
+                let current = match *kind {
+                    "voice" => &mut mutes.voice,
+                    "text" => &mut mutes.text,
                     _ => return Err(INVALID.into()),
                 };
-                if *member == role {
-                    return Ok("{}".into());
+                let muted = match *value {
+                    "1" => true,
+                    "0" => false,
+                    _ => return Err(INVALID.into()),
+                };
+                if *current != muted {
+                    *current = muted;
+                    self.journal.append(&e)?;
+                    if mutes == Mutes::default() {
+                        server.mutes.remove(&target);
+                    } else {
+                        server.mutes.insert(target, mutes);
+                    }
+                    self.check_voice(target);
                 }
-                self.journal.append(&e)?;
-                *member = role;
-                self.check_voice(target);
             }
             _ => return Err(INVALID.into()),
         }
         Ok("{}".into())
     }
 
-    // Считаем объём до сериализации. В пределах квот беты 256 КиБ покрывают
-    // метаданные (24 × 24 канала, участники и коды), 128 КиБ — сигналы голоса.
+    // Считаем объём до сериализации. 128 КиБ покрывают голос, 24 КиБ — профили
+    // без аватаров и архив. Метаданные каналов, ролей и участников считаем отдельно.
     // В строке mc1 нет экранирования, до 320 байт добавляют ID, поля и 4 реакции.
     fn beta_history(&self, me: u64) -> (HashMap<u64, usize>, BTreeSet<u64>) {
-        let mut budget = BETA_STATE_BYTES - 384 * 1024;
+        let mut budget = BETA_STATE_BYTES - 152 * 1024;
         let mut members = BTreeSet::new();
         let mut channels = Vec::new();
         for server in &self.servers {
             let Some(&role) = server.members.get(&me) else {
                 continue;
             };
-            budget = budget.saturating_sub(server.avatar.as_ref().map_or(0, String::len));
+            let metadata = 512
+                + server.roles.json_budget()
+                + server.members.len() * 140
+                + server.channels.len() * 288
+                + server.invites.len().min(MAX_INVITES) * 96;
+            budget =
+                budget.saturating_sub(metadata + server.avatar.as_ref().map_or(0, String::len));
             members.extend(server.members.keys().copied());
             for c in &server.channels {
-                if c.visible(role) && !c.messages.is_empty() {
+                if c.visible(server.roles.allows(role, P::Private)) && !c.messages.is_empty() {
                     channels.push((c, 0usize));
                 }
             }
@@ -1135,7 +1280,7 @@ impl Engine {
             let Some(&role) = s.members.get(&me) else {
                 continue;
             };
-            let invites = if role == Role::Owner {
+            let invites = if s.roles.allows(role, P::Invite) {
                 s.active_invites(now)
                     .map(|(code, invite)| {
                         let once = if invite.once { r#","once":true"# } else { "" };
@@ -1158,17 +1303,19 @@ impl Engine {
             let members = s
                 .members
                 .iter()
-                .map(|(&id, role)| {
+                .map(|(&id, &member)| {
                     shared.insert(id);
                     known.insert(id);
-                    format!(r#"{{"id":{id},"role":"{}"}}"#, role.name())
+                    let muted = s.muted(id);
+                    format!(r#"{{"id":{id},"role":"{}","voiceMuted":{},"textMuted":{},"canKick":{},"canMute":{},"canAssign":{}}}"#,
+                        member.id(), muted.voice, muted.text, s.can_act(me,id,P::Kick), s.can_act(me,id,P::Mute), role.can_assign(member))
                 })
                 .collect::<Vec<_>>()
                 .join(",");
             let channels = s
                 .channels
                 .iter()
-                .filter(|c| c.visible(role))
+                .filter(|c| c.visible(s.roles.allows(role, P::Private)))
                 .map(|c| {
                     if c.voice {
                         visible.push(c.id);
@@ -1183,8 +1330,8 @@ impl Engine {
                 })
                 .collect::<Vec<_>>()
                 .join(",");
-            servers.push(format!(r#"{{"id":{},"name":{},"avatar":{avatar},"invites":[{invites}],"members":[{members}],"channels":[{channels}]}}"#,
-                s.id, quote(&s.name)));
+            servers.push(format!(r#"{{"id":{},"name":{},"avatar":{avatar},"invites":[{invites}],"roles":[{}],"members":[{members}],"channels":[{channels}]}}"#,
+                s.id, quote(&s.name),s.roles.json(role)));
         }
         let users = known
             .into_iter()
@@ -1485,6 +1632,81 @@ mod tests {
         assert_eq!(state.matches("mc1.new.").count(), BETA_SERVERS);
         assert!(state.matches("mc1.old.").count() < BETA_SERVERS);
         assert!(e.servers.iter().all(|s| s.channels[0].messages.len() == 2));
+        // Заполняем справочники по максимуму, проверяем резерв для сигналов WebRTC.
+        for n in 1..BETA_MEMBERS {
+            e.execute(&format!("{n:064x}"), "start", &[&"🦀".repeat(32), CODE])
+                .unwrap();
+        }
+        for server in &mut e.servers {
+            server.name = "🦀".repeat(48);
+            server.invites.clear();
+            for i in 0..12 {
+                let title = format!("{}{:02}", "🦀".repeat(30), i);
+                server.roles = server
+                    .roles
+                    .edited(
+                        "",
+                        &title,
+                        "write,voice,private,channels,avatar,kick,mute,invite",
+                    )
+                    .unwrap()
+                    .0;
+            }
+            for i in 0..MAX_INVITES {
+                server.invites.insert(
+                    format!("{i:032x}"),
+                    Invite {
+                        expires: u64::MAX,
+                        once: true,
+                        claimed: None,
+                    },
+                );
+            }
+            for n in 1..BETA_MEMBERS {
+                server
+                    .members
+                    .insert(FIRST_USER + n as u64, Role::Custom(12));
+            }
+        }
+        let state = e.execute(A, "state", &[]).unwrap();
+        assert!(state.len() + 128 * 1024 <= BETA_STATE_BYTES);
+        assert!(state.contains("mc1.new."));
+    }
+
+    #[test]
+    fn moderation_caps_and_failed_writes_do_not_mutate_members_or_calls() {
+        let mut e = beta();
+        e.execute(B, "start", &["Тим", CODE]).unwrap();
+        e.execute(B, "voice_join", &["9"]).unwrap();
+        for _ in 0..20 {
+            e.execute(A, "mute", &["2", "8", "text", "0"]).unwrap();
+        }
+        assert!(
+            e.execute(A, "disconnect", &["2", "8"])
+                .unwrap_err()
+                .contains("минуту")
+        );
+        assert_eq!(e.voice.active(8), Some(9));
+        let path = temp_journal("full-moderation");
+        e.beta.as_mut().unwrap().writes.clear();
+        e.journal.file = Some(File::options().append(true).open(&path).unwrap());
+        e.journal.remaining = Some(0);
+        assert_eq!(e.execute(A, "kick", &["2", "8"]).unwrap_err(), BETA_FULL);
+        assert_eq!(
+            e.execute(A, "mute", &["2", "8", "voice", "1"]).unwrap_err(),
+            BETA_FULL
+        );
+        assert_eq!(
+            e.execute(A, "role_save", &["2", "", "Новая", "write"])
+                .unwrap_err(),
+            BETA_FULL
+        );
+        assert_eq!(e.voice.active(8), Some(9));
+        assert!(e.servers[0].roles.parse("r1").is_none());
+        assert_eq!(e.servers[0].members[&8], Role::Member);
+        assert!(e.servers[0].mutes.is_empty());
+        drop(e);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -1605,6 +1827,224 @@ mod tests {
     }
 
     #[test]
+    fn custom_role_edits_apply_immediately_to_channels_and_survive_restart() {
+        let path = temp_journal("custom-roles");
+        {
+            let mut e = Engine::open(&path).unwrap();
+            e.execute(A, "start", &["Лина"]).unwrap();
+            e.execute(B, "start", &["Тим"]).unwrap();
+            e.execute(A, "create_server", &["Команда"]).unwrap();
+            e.execute(A, "invite", &["2", CODE]).unwrap();
+            e.execute(B, "join_server", &[CODE]).unwrap();
+            let permissions = "channels,private,write,voice,avatar,invite";
+            let create = ["2", "", "Архитектор", permissions];
+            assert!(e.execute(B, "role_save", &create).is_err());
+            assert!(
+                e.execute(A, "role_save", &["2", "", &"я".repeat(33), ""])
+                    .is_err()
+            );
+            assert_eq!(
+                e.execute(A, "role_save", &create).unwrap(),
+                r#"{"id":"r1"}"#
+            );
+            e.execute(A, "role", &["2", "8", "r1"]).unwrap();
+            assert!(e.execute(A, "role_delete", &["2", "r1"]).is_err());
+            assert!(
+                e.execute(B, "role_save", &["2", "r1", "Изменена", ""])
+                    .is_err()
+            );
+            assert!(e.execute(B, "role", &["2", "8", "admin"]).is_err());
+            assert!(e.execute(B, "state", &[]).unwrap().contains(CODE));
+            e.execute(B, "avatar", &["2", "/9j/2Q=="]).unwrap();
+            e.execute(B, "create_channel", &["2", "text", "штаб", "1"])
+                .unwrap();
+            e.execute(B, "send", &["10", "тайна"]).unwrap();
+            e.execute(B, "create_channel", &["2", "voice", "Совет", "1"])
+                .unwrap();
+            e.execute(B, "voice_join", &["11", "v2"]).unwrap();
+            e.execute(
+                A,
+                "role_save",
+                &["2", "r1", "Редактор", "channels,write,voice"],
+            )
+            .unwrap();
+            assert_eq!(e.voice.active(8), None);
+            let state = e.execute(B, "state", &[]).unwrap();
+            assert!(state.contains("Редактор") && !state.contains(CODE));
+            assert!(!state.contains("Совет") && !state.contains("тайна"));
+            assert!(e.execute(B, "voice_join", &["11", "v2"]).is_err());
+            assert!(e.execute(B, "send", &["10", "нет"]).is_err());
+            assert!(e.execute(B, "avatar", &["2", ""]).is_err());
+            assert!(e.execute(B, "revoke", &["2", CODE]).is_err());
+            assert!(
+                e.execute(B, "create_channel", &["2", "voice", "Закрытый", "1"])
+                    .is_err()
+            );
+            e.execute(B, "create_channel", &["2", "voice", "Открытый", "0"])
+                .unwrap();
+            e.execute(B, "voice_join", &["12", "v2"]).unwrap();
+            e.execute(A, "role_save", &["2", "r1", "Редактор", "write"])
+                .unwrap();
+            assert_eq!(e.voice.active(8), None);
+        }
+        {
+            let mut e = Engine::open(&path).unwrap();
+            assert_eq!(e.servers[0].members[&8], Role::Custom(1));
+            assert!(e.execute(B, "voice_join", &["9", "v2"]).is_err());
+            e.execute(B, "send", &["8", "открытый"]).unwrap();
+            e.execute(B, "leave", &["2", ""]).unwrap();
+            e.execute(A, "role_delete", &["2", "r1"]).unwrap();
+            e.execute(B, "join_server", &[CODE]).unwrap();
+            assert_eq!(e.servers[0].members[&8], Role::Guest);
+            assert!(e.execute(A, "role", &["2", "8", "r1"]).is_err());
+        }
+        assert!(
+            Engine::open(&path).unwrap().servers[0]
+                .roles
+                .parse("r1")
+                .is_none()
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn admin_and_moderator_actions_follow_the_same_hierarchy_as_state() {
+        let mut e = setup();
+        let d = &"d".repeat(64);
+        for token in [C, d] {
+            e.execute(token, "start", &["Ещё участник"]).unwrap();
+            e.execute(token, "join_server", &[CODE]).unwrap();
+        }
+        e.execute(A, "role", &["2", "8", "admin"]).unwrap();
+        e.execute(A, "role", &["2", "9", "admin"]).unwrap();
+        for target in ["7", "8", "9"] {
+            assert!(e.execute(B, "kick", &["2", target]).is_err());
+            assert!(e.execute(B, "mute", &["2", target, "voice", "1"]).is_err());
+            assert!(e.execute(B, "role", &["2", target, "member"]).is_err());
+        }
+        assert!(e.execute(B, "role", &["2", "10", "admin"]).is_err());
+        assert!(
+            e.execute(B, "role_save", &["2", "", "Помощник", "kick"])
+                .is_err()
+        );
+        e.execute(A, "role_save", &["2", "", "Помощник", "kick"])
+            .unwrap();
+        e.execute(A, "role", &["2", "9", "member"]).unwrap();
+        e.execute(B, "role", &["2", "9", "moderator"]).unwrap();
+        let state = e.execute(C, "state", &[]).unwrap();
+        assert!(state.contains(r#""id":10,"role":"member","voiceMuted":false,"textMuted":false,"canKick":true,"canMute":true,"canAssign":false"#));
+        assert!(!state.contains(CODE));
+        assert!(e.execute(C, "role", &["2", "10", "guest"]).is_err());
+        assert!(e.execute(C, "mute", &["2", "8", "text", "1"]).is_err());
+        e.execute(C, "mute", &["2", "10", "text", "1"]).unwrap();
+        e.execute(B, "role", &["2", "10", "r1"]).unwrap();
+        assert!(e.execute(C, "kick", &["2", "10"]).is_err());
+        assert!(e.execute(d, "kick", &["2", "9"]).is_err());
+        e.execute(B, "role", &["2", "9", "member"]).unwrap();
+        assert!(e.execute(d, "mute", &["2", "9", "text", "1"]).is_err());
+        e.execute(d, "kick", &["2", "9"]).unwrap();
+        assert!(!e.servers[0].members.contains_key(&9));
+        e.execute(B, "kick", &["2", "10"]).unwrap();
+        assert!(!e.servers[0].members.contains_key(&10));
+        assert!(e.execute(B, "role_delete", &["2", "r1"]).is_err());
+    }
+
+    #[test]
+    fn mutes_and_disconnect_are_scoped_to_the_server_and_owner_is_never_muted() {
+        let mut e = setup();
+        e.execute(B, "create_server", &["Личный"]).unwrap();
+        e.execute(B, "voice_join", &["11", "v2"]).unwrap();
+        assert!(e.execute(A, "disconnect", &["2", "8"]).is_err());
+        e.execute(A, "mute", &["2", "8", "voice", "1"]).unwrap();
+        e.execute(A, "mute", &["2", "8", "text", "1"]).unwrap();
+        assert!(
+            e.execute(B, "state", &[])
+                .unwrap()
+                .contains(r#""channel":11,"session":1,"muted":false"#)
+        );
+        e.execute(B, "send", &["10", "Личный чат"]).unwrap();
+        assert!(e.execute(B, "voice_join", &["9"]).is_err());
+        assert_eq!(e.voice.active(8), Some(11));
+        let join = e.execute(B, "voice_join", &["9", "v2"]).unwrap();
+        assert!(join.contains(r#""muted":true"#));
+        e.execute(A, "disconnect", &["2", "8"]).unwrap();
+        assert_eq!(e.voice.active(8), None);
+        e.execute(B, "voice_join", &["9", "v2"]).unwrap();
+        e.execute(A, "leave", &["2", "8"]).unwrap();
+        assert_eq!(e.servers[0].members[&8], Role::Owner);
+        assert!(e.servers[0].mutes.is_empty());
+        assert!(
+            e.execute(B, "state", &[])
+                .unwrap()
+                .contains(r#""channel":9,"session":3,"muted":false"#)
+        );
+        e.execute(B, "send", &["8", "Доступен"]).unwrap();
+        assert!(e.execute(B, "mute", &["2", "8", "voice", "1"]).is_err());
+        assert!(e.execute(A, "kick", &["2", "8"]).is_err());
+    }
+
+    #[test]
+    fn beta_replays_mutes_kick_and_rejoin_without_restoring_a_live_call() {
+        let path = temp_journal("beta-moderation");
+        {
+            let mut e = Engine::open_beta(&path, A).unwrap();
+            e.execute(A, "start", &["Лина"]).unwrap();
+            e.execute(A, "create_server", &["Команда"]).unwrap();
+            e.execute(A, "invite", &["2", CODE]).unwrap();
+            e.execute(B, "start", &["Тим", CODE]).unwrap();
+            e.execute(C, "start", &["Дина", CODE]).unwrap();
+            e.execute(A, "role_save", &["2", "", "Дежурный", "mute,kick"])
+                .unwrap();
+            e.execute(A, "role", &["2", "9", "r1"]).unwrap();
+            e.execute(B, "voice_join", &["9"]).unwrap();
+            e.execute(C, "mute", &["2", "8", "voice", "1"]).unwrap();
+            assert_eq!(e.voice.active(8), None);
+            e.execute(B, "send", &["8", FRAME]).unwrap();
+            e.execute(C, "mute", &["2", "8", "text", "1"]).unwrap();
+            assert!(e.execute(B, "send", &["8", FRAME]).is_err());
+            assert!(e.execute(B, "react", &["8", "6", "🔥"]).is_err());
+            let before = e.journal.remaining;
+            e.execute(C, "mute", &["2", "8", "text", "1"]).unwrap();
+            e.execute(A, "role_save", &["2", "r1", "Дежурный", "kick,mute"])
+                .unwrap();
+            assert_eq!(e.journal.remaining, before);
+            e.execute(B, "voice_join", &["9", "v2"]).unwrap();
+            e.execute(C, "kick", &["2", "8"]).unwrap();
+            assert_eq!(e.voice.active(8), None);
+            assert!(!e.execute(B, "state", &[]).unwrap().contains(FRAME));
+            e.execute(B, "join_server", &[CODE]).unwrap();
+            e.execute(B, "leave", &["2", ""]).unwrap();
+            e.execute(B, "join_server", &[CODE]).unwrap();
+            e.execute(B, "voice_join", &["9", "v2"]).unwrap();
+        }
+        {
+            let mut e = Engine::open_beta(&path, A).unwrap();
+            assert!(e.voice.active(8).is_none());
+            assert!(
+                e.execute(B, "state", &[])
+                    .unwrap()
+                    .contains(r#""id":8,"role":"member","voiceMuted":true,"textMuted":true"#)
+            );
+            assert!(e.execute(B, "send", &["8", FRAME]).is_err());
+            assert!(e.execute(B, "voice_join", &["9"]).is_err());
+            assert!(
+                e.execute(B, "voice_join", &["9", "v2"])
+                    .unwrap()
+                    .contains(r#""muted":true"#)
+            );
+            e.execute(C, "mute", &["2", "8", "text", "0"]).unwrap();
+            e.execute(B, "react", &["8", "6", "🔥"]).unwrap();
+            e.execute(C, "mute", &["2", "8", "voice", "0"]).unwrap();
+            assert!(
+                e.execute(B, "state", &[])
+                    .unwrap()
+                    .contains(r#""muted":false"#)
+            );
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn changing_roles_revokes_private_access_and_disconnects_voice() {
         let mut e = setup();
         e.execute(A, "create_channel", &["2", "text", "штаб", "1"])
@@ -1617,8 +2057,10 @@ mod tests {
         assert!(e.execute(B, "role", &["2", "7", "guest"]).is_err());
         assert!(e.execute(A, "role", &["2", "7", "admin"]).is_err());
         assert!(e.execute(A, "role", &["2", "8", "owner"]).is_err());
-        assert!(e.execute(B, "revoke", &["2", CODE]).is_err());
-        assert!(e.execute(B, "invite", &["2", &"a".repeat(32)]).is_err());
+        assert!(e.execute(B, "state", &[]).unwrap().contains(CODE));
+        e.execute(B, "revoke", &["2", CODE]).unwrap();
+        e.execute(B, "invite", &["2", &"a".repeat(32)]).unwrap();
+        e.execute(B, "avatar", &["2", "/9j/2Q=="]).unwrap();
         assert!(!e.execute(B, "state", &[]).unwrap().contains(CODE));
         e.execute(B, "send", &["10", "скрыто"]).unwrap();
         e.execute(B, "create_channel", &private).unwrap();
@@ -1812,6 +2254,19 @@ mod tests {
             assert!(e.execute(B, "file_get", &closed).is_err());
             assert!(e.execute(A, "file_get", &["10", &public, "0"]).is_err());
             assert!(e.execute(A, "file_get", &get).unwrap().contains(chunk));
+            e.execute(A, "role_save", &["2", "", "Доступ", "private,write"])
+                .unwrap();
+            e.execute(A, "role", &["2", "8", "r1"]).unwrap();
+            assert!(e.execute(B, "file_get", &closed).is_ok());
+            e.execute(A, "mute", &["2", "8", "text", "1"]).unwrap();
+            assert!(e.execute(B, "file_get", &closed).is_ok());
+            let upload = ["10", &"3".repeat(32), "0", "1", chunk];
+            assert!(e.execute(B, "file_put", &upload).is_err());
+            e.execute(A, "mute", &["2", "8", "text", "0"]).unwrap();
+            e.execute(B, "file_put", &upload).unwrap();
+            e.execute(A, "role_save", &["2", "r1", "Доступ", "write"])
+                .unwrap();
+            assert!(e.execute(B, "file_get", &closed).is_err());
             e.execute(A, "role", &["2", "8", "admin"]).unwrap();
             assert!(e.execute(B, "file_get", &closed).is_ok());
             e.execute(A, "role", &["2", "8", "guest"]).unwrap();
@@ -1833,7 +2288,7 @@ mod tests {
     }
 
     #[test]
-    fn only_owners_can_set_or_clear_a_bounded_jpeg_avatar() {
+    fn server_avatar_requires_permission_and_a_bounded_jpeg() {
         let mut e = setup();
         for jpeg in ["/9j/2Q==", "/9j//9k=", "/9j/AP/Z"] {
             e.execute(A, "avatar", &["2", jpeg]).unwrap();

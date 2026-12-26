@@ -8,6 +8,7 @@ mod engine;
 mod files;
 mod http;
 mod privacy;
+mod roles;
 #[cfg(windows)]
 mod service;
 mod voice;

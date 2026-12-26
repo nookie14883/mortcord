@@ -1,5 +1,11 @@
 // Original stroke icons on a 24×24 grid.
 const paths = {
+  chat:'M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H9l-6 4ZM7 8h10M7 12h6',
+  chatOff:'M2 2l20 20M7 3h12a2 2 0 0 1 2 2v10M3 7v14l6-4h8',
+  pencil:'M4 16 16.5 3.5a2.8 2.8 0 0 1 4 4L8 20l-5 1ZM14 6l4 4',
+  removeUser:'M8.5 12a4.5 4.5 0 1 0 0-9 4.5 4.5 0 1 0 0 9ZM2 21v-1a6 6 0 0 1 6-6h1a6 6 0 0 1 6 6v1M16 11h6',
+  back:'M20 12H4m7-7-7 7 7 7',
+  trash:'M3 6h18M9 6V3h6v3m-10 0 1 14a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1L19 6M10 10v7m4-7v7',
   attach:'M20 11 11 20a6 6 0 0 1-8-9l9-9a4 4 0 0 1 6 6L9 17a2 2 0 0 1-3-3l8-8',
   file:'M14 2H5v20h14V7l-5-5v5h5M8 12h8M8 16h6',
   audio:'M3 10v4m4-8v12M12 3v18m5-13v8m4-6v4',

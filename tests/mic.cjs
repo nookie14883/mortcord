@@ -27,6 +27,16 @@ async function main() {
       const local = URL.createObjectURL(await (await fetch('/mic.js')).blob())
       const {createMic} = await import(local)
       const context = new AudioContext()
+      window.playbacks = []
+      const start = AudioBufferSourceNode.prototype.start
+      AudioBufferSourceNode.prototype.start = function (...args) {
+        window.playbackContext = this.context
+        const samples = this.buffer.getChannelData(0)
+        const playback = {duration:this.buffer.duration, peak:samples.reduce((m,n) => Math.max(m,Math.abs(n)),0)}
+        this.addEventListener('ended', () => { playback.done=true })
+        playbacks.push(playback)
+        return start.apply(this,args)
+      }
       const tone = context.createOscillator(), gain = context.createGain()
       gain.gain.value = 0.1
       tone.connect(gain)
@@ -44,9 +54,14 @@ async function main() {
       Object.assign(window,{ctl, mic:ctl.mic, context, create, gain})
       await ctl.mic.test(true)
     })
-    const wait = predicate => page.waitForFunction(predicate,null,{timeout:4000})
+    const wait = predicate => page.waitForFunction(predicate,null,{timeout:6500}).catch(error=>{
+      throw new Error(predicate.toString()+' — '+error.message)
+    })
     await wait(() => mic.testing && mic.level > -30 && !mic.transmitting && !mic.speaking)
-    await page.evaluate(() => mic.test(false))
+    await wait(() => mic.testPhase==='playing' && raw.readyState==='ended')
+    assert.ok(await page.evaluate(() => playbacks[0].duration===3 && playbacks[0].peak>0.05 && playbacks[0].peak<0.06))
+    await page.evaluate(() => window.dispatchEvent(new Event('blur')))
+    await wait(() => !mic.testing && playbackContext.state==='closed')
     assert.equal(await page.evaluate(() => raw.readyState),'ended')
     await page.evaluate(async () => {
       const output = await ctl.start()
@@ -63,6 +78,9 @@ async function main() {
     await wait(() => mic.transmitting && mic.speaking && amplitude() > 0.08)
     await page.evaluate(() => mic.configure({threshold:-15}))
     await wait(() => !mic.transmitting && !mic.speaking && amplitude() < 0.001)
+    await page.evaluate(() => mic.test(true))
+    await wait(() => !mic.testing && !!mic.testWarning)
+    assert.equal(await page.evaluate(() => playbacks.length),1)
     await page.evaluate(() => mic.configure({mode:'ptt',gain:200,key:'KeyZ'}))
     await wait(() => !raw.enabled && !sent.enabled)
     await page.evaluate(() => mic.press(true))
@@ -97,6 +115,17 @@ async function main() {
     await wait(() => !raw.enabled && !sent.enabled)
     await page.evaluate(() => mic.configure({gain:50,deviceId:'second'}))
     await wait(() => mic.transmitting && mic.speaking && amplitude() > 0.04 && amplitude() < 0.065)
+    await page.evaluate(() => mic.test(true))
+    await wait(() => !sent.enabled && !mic.transmitting && !mic.speaking && amplitude() < 0.001)
+    await wait(() => mic.testPhase==='playing' && !raw.enabled && !sent.enabled)
+    assert.ok(await page.evaluate(() => playbacks[1].peak>0.025 && playbacks[1].peak<0.03))
+    await wait(() => playbacks[1].done && !mic.testing && sent.enabled && mic.transmitting)
+    await page.evaluate(async () => { ctl.allow(false); await mic.test(true) })
+    await wait(() => mic.testPhase==='recording' && mic.level > -40 && !sent.enabled)
+    await page.evaluate(() => mic.test(false))
+    await page.waitForTimeout(500)
+    assert.equal(await page.evaluate(() => !raw.enabled && !sent.enabled && !mic.transmitting),true)
+    await page.evaluate(() => ctl.allow(true))
     await page.evaluate(() => { gain.gain.value = 0 })
     await wait(() => mic.transmitting && !mic.speaking && amplitude() < 0.001)
     await page.evaluate(() => { gain.gain.value = 0.1 })
@@ -118,7 +147,7 @@ async function main() {
       await context.close()
     })
     assert.equal(await page.evaluate(() => !mic.testing && raw.readyState === 'ended' && sent.readyState === 'ended'),true)
-    console.log('OK: индикатор, порог, усиление, рация, сброс, смена устройства, отмена доступа')
+    console.log('OK: пробная фраза, приватность, восстановление мута, порог, усиление, рация, смена устройства и отмена')
   } finally { await browser.close() }
 }
 main().catch(error => { console.error(error.message); process.exitCode = 1 })

@@ -5,11 +5,11 @@ import {keyring} from './sealed.js'
 import {audioControls} from './audio.js'
 import {releaseCenter} from './updates.js'
 import {attachment,fileCard,fileControls} from './files.js'
+import {access,roleControls,roleName} from './roles.js'
 
 const $ = s => document.querySelector(s)
 const escape = s => String(s).replaceAll('&', '&amp;').replaceAll('<', '&lt;')
   .replaceAll('>', '&gt;').replaceAll('"', '&quot;')
-const roles = {owner:'Владелец', admin:'Админ', member:'Участник', guest:'Гость'}
 const themes = {polaris:'Полярис', white:'Белое'}
 const defaultTheme = document.documentElement.dataset.theme
 const params = new URLSearchParams(location.search)
@@ -26,9 +26,13 @@ const draft = $('#composer textarea')
 const search = $('#search input')
 const drafts = new Map()
 const previous = new Map()
-let state, server, channel, role, users, timer, busy, offline
+let state, server, channel, rights, users, timer, busy, offline
 let serverId = Number(localStorage.getItem(storage+'server'))
 let channelId = Number(localStorage.getItem(storage+'channel'))
+const roles=roleControls({dialog,modal,avatar,escape,api,refresh,notify,
+  context:()=>({server,users,me:rights?.member,
+    inVoice:id=>state.voice.members.some(p=>p.id===id && server.channels.some(c=>c.id===p.channel))})
+})
 const files=fileControls({api,modal,dialog,notify,network,current:()=>channel?.id,
   async send(id,value) {
     const text=ring?await ring.seal(serverId,id,state.me,value):value
@@ -124,24 +128,27 @@ function paintAvatars(root) {
 const initial=name=>escape(Array.from(name)[0].toUpperCase())
 const serverImage=img=>img?`<img alt="" src="data:image/jpeg;base64,${escape(img)}">`:''
 const title = (name, count) => `<h3>${name} <span>${count}</span></h3>`
-const manager = () => role==='owner' || role==='admin'
 const mobile = () => matchMedia('(max-width: 760px)').matches
 const peoplePanel = () => matchMedia('(max-width: 1070px)').matches
-const visibleRoles = id => server.members.find(m => m.id===id)?.role
 
 function renderChannels(kind) {
   const text = kind==='text'
+  const locked=!text && !rights.allowed('voice')
+  const listenOnly=!text && !locked && rights.member.voiceMuted
   const group = server.channels.filter(c=>c.kind===kind)
   return `<section class="group"><div class="group-head"><h3>${text?'Текстовые':'Голосовые'}</h3>
-    ${manager()?btn('channel','plus',text?'Создать текстовый канал':'Создать голосовой канал',kind):''}</div>
+    ${rights.allowed('channels')?btn('channel','plus',text?'Создать текстовый канал':'Создать голосовой канал',kind):''}</div>
     ${group.map(c=>{
       const selected=text ? c.id===channel.id : c.id===voice.channelId
       const symbol = !text?'volume':c.name==='анонсы'?'announcement':'hash'
       const inCall = state.voice.members.filter(p=>p.channel===c.id)
-      return `<button class="row channel ${selected?'selected':''}" data-id="${c.id}" data-action="${text?'open':'voice'}" aria-current="${selected}" title="${escape(c.name)}">
-        ${icon(symbol)}<span class="cut">${escape(c.name)}</span>${c.private?icon('lock',15):''}
+      const hint=locked?'Недоступно для вашей роли':listenOnly?'Только прослушивание':c.name
+      return `<button class="row channel ${selected?'selected':''}" data-id="${c.id}" data-action="${text?'open':'voice'}" aria-current="${selected}" title="${escape(hint)}"
+        ${locked?'aria-disabled="true"':''} ${listenOnly?'data-listen-only="true"':''}>
+        ${icon(listenOnly?'muted':symbol)}<span class="cut">${escape(c.name)}</span>${c.private||locked?icon('lock',15):''}
         ${inCall.length?`<small>${inCall.length}</small>`:''}</button>
-        ${inCall.map(p=>`<div class="listener">${avatar(p.id)}<span class="cut">${escape(users.get(p.id).name)}</span></div>`).join('')}`
+        ${inCall.map(p=>`<button class="listener" data-action="member" data-id="${p.id}">${avatar(p.id)}
+          <span class="cut">${escape(users.get(p.id).name)}</span>${p.muted?icon('muted',15):''}</button>`).join('')}`
     }).join('')}</section>`
 }
 function renderCall() {
@@ -151,7 +158,8 @@ function renderCall() {
   put('#call',active?`<div class="call-name">${icon('volume',18)}<strong class="cut">${voice.connecting?'Подключение…':escape(room.name)}</strong>
     ${btn('leave','phone','Отключиться','','end')}</div>
     ${room?`<div class="transmission" id="transmission"></div><div class="controls">
-    ${btn('mute',voice.muted||voice.deafened?'muted':'mic',voice.muted||voice.deafened?'Включить микрофон':'Отключить микрофон','',voice.muted||voice.deafened?'off':'')}
+    ${voice.serverMuted?`<button class="icon off" disabled title="Микрофон отключён на сервере" aria-label="Микрофон отключён на сервере">${icon('muted')}</button>`:
+      btn('mute',voice.muted||voice.deafened?'muted':'mic',voice.muted||voice.deafened?'Включить микрофон':'Отключить микрофон','',voice.muted||voice.deafened?'off':'')}
     ${btn('deafen','headphones',voice.deafened?'Включить звук':'Отключить звук','',voice.deafened?'off':'')}</div>`:''}`:'')
   audio.sync()
 }
@@ -161,14 +169,17 @@ function renderPeople() {
     const people = list.filter(m=>users.get(m.id).online===online)
     if(!people.length) return ''
     return `<section class="group ${online?'':'away'}">${title(online?'В сети':'Не в сети',people.length)}
-      ${people.map(({id,role:r})=>`<button class="row member" data-action="member" data-id="${id}">
-        ${avatar(id,true)}<span class="cut">${escape(users.get(id).name)}</span>
-        ${r==='owner'?`<span class="crown" title="Владелец">${icon('crown',16)}</span>`:r==='member'?'':`<small class="badge ${r}">${roles[r]}</small>`}
+      ${people.map(({id,role:r,voiceMuted,textMuted})=>`<button class="row member" data-action="member" data-id="${id}" title="${escape(users.get(id).name)} · ${escape(roleName(server,r))}">
+        ${avatar(id,true)}<span class="member-name"><span class="cut">${escape(users.get(id).name)}</span>
+          ${r.startsWith('r')?`<small class="cut">${escape(roleName(server,r))}</small>`:''}</span>
+        ${voiceMuted?`<span class="restriction" title="Голос отключён">${icon('muted',15)}</span>`:''}
+        ${textMuted?`<span class="restriction" title="Чат отключён">${icon('chatOff',15)}</span>`:''}
+        ${r==='owner'?`<span class="crown" title="Владелец">${icon('crown',16)}</span>`:r==='member'||r.startsWith('r')?'':`<small class="badge cut ${escape(r)}">${escape(roleName(server,r))}</small>`}
       </button>`).join('')}</section>`
   }).join('')
   put('#people',`<div class="people-title"><strong>Участники</strong><span class="counter">${list.length}</span>
     ${peoplePanel()?btn('dismiss','close','Закрыть участников'):btn('roles','shield','Роли и права')}</div>
-    ${parts}<div class="people-actions">${role==='owner'?`<button class="row" data-action="invite">${icon('invite')}Пригласить</button>`:''}
+    ${parts}<div class="people-actions">${rights.allowed('invite')?`<button class="row" data-action="invite">${icon('invite')}Пригласить</button>`:''}
     ${peoplePanel()?`<button class="row" data-action="roles">${icon('shield')}Роли и права</button>`:''}</div>`)
 }
 function renderNav() {
@@ -204,8 +215,8 @@ function renderMessages(jump=false) {
     day=label
     const time=clock.format(date)
     const meta=attachment(m.text)
-    const reactions=(m.reactions||[]).map(r=>`<button data-action="react" data-id="${m.id}" data-emoji="${escape(r.emoji)}" class="reaction ${r.mine?'mine':''}" aria-pressed="${r.mine}">${escape(r.emoji)} <span>${r.count}</span></button>`).join('')
-    const add=role!=='guest' ? btn('addReaction','react','Добавить реакцию',m.id,'react-add'):''
+    const reactions=(m.reactions||[]).map(r=>`<button data-action="react" data-id="${m.id}" data-emoji="${escape(r.emoji)}" class="reaction ${r.mine?'mine':''}" aria-pressed="${r.mine}" ${rights.write?'':'disabled'}>${escape(r.emoji)} <span>${r.count}</span></button>`).join('')
+    const add=rights.write ? btn('addReaction','react','Добавить реакцию',m.id,'react-add'):''
     return `${separator}<article data-message="${m.id}" class="message ${state.me===m.author?'own':''}">
       ${avatar(m.author)}<div class="copy">
         <div class="meta"><button data-action="member" data-id="${m.author}">${escape(users.get(m.author).name)}</button><time>${time}</time></div>
@@ -213,17 +224,18 @@ function renderMessages(jump=false) {
         <div class="reactions">${reactions}${reactions?add:''}</div>
       </div>${reactions?'':add}</article>`
   }).join('')
-  const invite=!filter && role==='owner' && !channel.private && server.members.length===1
+  const invite=!filter && rights.allowed('invite') && !channel.private && server.members.length===1
   const changed=put('#messages',html || `<div class="empty">${icon(filter?'search':'hash',40)}<b>${filter?'Ничего не найдено':escape(channel.name)}</b>${filter?'Попробуйте другой запрос':'В этом канале пока нет сообщений'}
     ${invite?`<button class="primary" data-action="invite">${icon('invite')} Пригласить друзей</button>`:''}</div>`)
   if(jump || (changed && nearEnd && !filter)) feed.scrollTop=feed.scrollHeight
   if(jump) feed.classList.add('arrive')
   else if(changed && !filter && (!lastId || messages.at(-1)?.id>Number(lastId)))
     $('#messages article:last-child')?.classList.add('arrive')
-  const readonly=role==='guest'
+  const readonly=!rights.write
   $('#composer').hidden=readonly
   $('#readonly').hidden=!readonly
-  $('#readonly').textContent='Гостям доступно только чтение'
+  $('#readonly').textContent=rights.member.textMuted?'Отправка сообщений отключена на сервере':'Ваша роль может только читать чат'
+  if(readonly) $('#emoji').hidden=true
   draft.placeholder='Написать в #'+channel.name
 }
 function archiveList() {
@@ -270,12 +282,20 @@ function render() {
     if(dialog.open) dialog.close()
     for(const id of ['#messages','#people','#channels','#call','#profile','#servers','#server','#top']) put(id,'')
     draft.value=''
-    channel=server=null
+    channel=server=rights=null
     $('#app').className=''
   }
   if(start) return startScreen(onboarding)
-  server=state.servers.find(s=>s.id===serverId)||state.servers[0]
-  role=visibleRoles(state.me)
+  const next=state.servers.find(s=>s.id===serverId)||state.servers[0]
+  const current=access(next,state.me)
+  if(server?.id===next.id && dialog.open) {
+    const permissionChanged=rights.member.role!==current.member.role ||
+      ['invite','avatar','channels','private','kick','mute'].some(k=>rights.allowed(k)!==current.allowed(k))
+    if(permissionChanged && !dialog.querySelector('#micPanel, #releasePanel')) dialog.close()
+    if(!current.write && dialog.querySelector('.choices,.file-view button.primary:not([hidden])')) dialog.close()
+  }
+  server=next
+  rights=current
   const old=channel?.id
   channel=server.channels.find(c=>c.id===channelId&&c.kind==='text')||server.channels.find(c=>c.kind==='text')
   serverId=server.id
@@ -293,6 +313,7 @@ function render() {
   }
   renderNav()
   renderMessages(old!==channelId)
+  roles.sync()
 }
 async function refresh() {
   try {
@@ -332,17 +353,6 @@ function modal(heading, content, form='', submit='Сохранить') {
   dialog.querySelector('[autofocus]')?.focus()
 }
 const option = (action,glyph,text,id='') => `<button class="row option" data-action="${action}" data-id="${id}">${icon(glyph)}${text}${icon('right',16)}</button>`
-function showMember(id) {
-  const r=visibleRoles(id)
-  const info=`<div class="person">${avatar(id,true)}<strong>${escape(users.get(id).name)}</strong></div>`
-  if (!r) return modal('Профиль',info+'<p>Покинул сервер</p>')
-  if (role==='owner' && r!=='owner') {
-    modal('Роль на сервере',info+`<label>Роль<select name="role">
-      ${['admin','member','guest'].map(k=>`<option value="${k}" ${k===r?'selected':''}>${roles[k]}</option>`).join('')}
-      </select></label><p>Админ создаёт каналы и видит закрытые. Участник может писать и говорить в открытых. Гость может только читать открытые чаты.</p>`,'role')
-    $('#edit').dataset.user=id
-  } else modal('Профиль',info+`<p>${roles[r]} · ${escape(server.name)}</p>`+option('roles','shield','Роли и права'))
-}
 function toggleSearch() {
   $('#search').hidden=!$('#search').hidden
   if($('#search').hidden) {
@@ -399,7 +409,7 @@ function avatarDialog(personal=false) {
 }
 function leaveDialog() {
   const others=server.members.filter(m=>m.id!==state.me)
-  const owner=role==='owner'
+  const owner=rights.member.role==='owner'
   let info='Чтобы вернуться, понадобится действующий код приглашения.'
   if(owner) info=others.length?'Передайте сервер другому участнику. Старые приглашения перестанут действовать.':
     'Вы здесь одни. Сервер попадёт в архив профиля. Его можно восстановить с перепиской. Приглашения перестанут действовать.'
@@ -447,8 +457,9 @@ async function action(button) {
       break
     case 'close': dialog.close(); break
     case 'settings':
-      modal(server.name,(role==='owner'?option('invite','invite','Приглашения')+option('avatar','image','Аватар сервера'):'')+
-        (manager()?option('channel','plus','Создать канал','text'):'')+option('roles','shield','Роли и права')+
+      modal(server.name,(rights.allowed('invite')?option('invite','invite','Приглашения'):'')+
+        (rights.allowed('avatar')?option('avatar','image','Аватар сервера'):'')+
+        (rights.allowed('channels')?option('channel','plus','Создать канал','text'):'')+option('roles','shield','Роли и права')+
         (state.canCreateServer===false?'':option('create','plus','Создать сервер'))+option('join','compass','Войти по коду')+
         option('leaveServer','logout','Покинуть сервер'))
       break
@@ -476,7 +487,7 @@ async function action(button) {
         <label><input type="radio" name="kind" value="text" ${id==='text'?'checked':''}>${icon('hash')} Текстовый</label>
         <label><input type="radio" name="kind" value="voice" ${id==='voice'?'checked':''}>${icon('volume')} Голосовой</label>
         </div>`+input('Название канала',id==='text'?'идеи':'Комната')+`
-        <label class="privacy"><input type="checkbox" name="private"> Только владельцу и админам</label>`,'channel','Создать канал')
+        ${rights.allowed('private')?'<label class="privacy"><input type="checkbox" name="private"> Только ролям с доступом к закрытым каналам</label>':''}`,'channel','Создать канал')
       break
     case 'profile':
       modal('Мой профиль',`<button type="button" class="row option" data-action="userAvatar">${avatar(state.me)}Изменить аватар${icon('right',16)}</button>`+
@@ -494,7 +505,7 @@ async function action(button) {
       await navigator.clipboard.writeText(profile.id.toUpperCase())
       button.innerHTML=icon('check',17)
       break
-    case 'member': showMember(n); break
+    case 'member': roles.member(n); break
     case 'invite': invitations(); break
     case 'newInvite':
     case 'revoke': {
@@ -518,12 +529,15 @@ async function action(button) {
       try { await navigator.clipboard.writeText(button.dataset.code); button.innerHTML=icon('check') }
       catch { button.parentElement.querySelector('input').select() }
       break
-    case 'roles':
-      modal('Роли и права',`<p>Владелец назначает роли и приглашает участников. Админы создают каналы и видят закрытые. Участники общаются в открытых каналах, гости только читают.</p>
-        ${server.members.map(m=>`<button class="row option" data-action="member" data-id="${m.id}">${avatar(m.id)}
-          <span class="cut">${escape(users.get(m.id).name)}</span><small>${roles[m.role]}</small></button>`).join('')}`)
-      break
-    case 'attach': if(role!=='guest') $('#attachment').click(); break
+    case 'roles': roles.list(); break
+    case 'newRole': roles.editor(); break
+    case 'editRole': roles.editor(id); break
+    case 'deleteRole': roles.confirm('roleDelete',id); break
+    case 'kick': roles.confirm('kick',id); break
+    case 'muteText':
+    case 'muteVoice':
+    case 'disconnect': await roles.moderate(button); break
+    case 'attach': if(rights.write) $('#attachment').click(); break
     case 'file': {
       const m=channel.messages.find(item=>item.id===n)
       if(m) await files.open(m)
@@ -539,13 +553,13 @@ async function action(button) {
         `<button data-action="react" data-id="${n}" data-emoji="${e}">${e}</button>`).join('')+'</div>')
       break
     case 'react':
-      if(role==='guest') return notify('У гостя нет права оставлять реакции')
+      if(!rights.write) return notify('Реакции недоступны')
       dialog.close()
       await api('react',channelId,n,emoji)
       await refresh()
       break
     case 'voice':
-      if(role==='guest') return notify('Гостям доступно только чтение')
+      if(!rights.allowed('voice')) return notify('Голосовые каналы недоступны для вашей роли')
       await voice.join(n)
       await refresh()
       break
@@ -592,7 +606,10 @@ async function edit(form) {
       if(data.get('kind')==='text') channelId=result.id
       else notify('Голосовой канал создан')
       break
-    case 'role': await api('role',serverId,form.dataset.user,data.get('role')); break
+    case 'role':
+    case 'roleSave':
+    case 'roleDelete':
+    case 'kick': return roles.submit(form,data)
     case 'profile': await api('rename',name); break
   }
   dialog.close()
@@ -622,7 +639,7 @@ document.addEventListener('submit',async e=>{
       await refresh()
     }
     else if(form.id==='edit') await edit(form)
-    else if(form.id==='composer' && draft.value.trim() && state) {
+    else if(form.id==='composer' && draft.value.trim() && rights?.write) {
       const current=channelId
       const value=draft.value
       const text=ring?await ring.seal(serverId,current,state.me,value.trim()):value.trim()
@@ -671,19 +688,19 @@ search.addEventListener('input',()=>renderMessages(false))
 const clock=new Intl.DateTimeFormat('ru-RU',{hour:'2-digit',minute:'2-digit'})
 feed.addEventListener('animationend',e=>e.target.classList.remove('arrive'))
 $('#attachment').onchange=e=>{
-  if(role!=='guest') files.upload(e.target.files[0])
+  if(rights?.write) files.upload(e.target.files[0])
   e.target.value=''
 }
 draft.addEventListener('paste',e=>{
   if(!e.clipboardData.files.length) return
   e.preventDefault()
-  if(role!=='guest') files.upload(e.clipboardData.files[0])
+  if(rights?.write) files.upload(e.clipboardData.files[0])
 })
 for(const name of ['dragover','drop']) document.addEventListener(name,e=>{
   if(!e.dataTransfer.types.includes('Files')) return
   if(e.target.matches('input[type=file]')) return
   e.preventDefault()
-  if(name==='drop' && server && role!=='guest' && e.target.closest('main')) files.upload(e.dataTransfer.files[0])
+  if(name==='drop' && server && rights?.write && e.target.closest('main')) files.upload(e.dataTransfer.files[0])
 })
 window.addEventListener('resize',()=>{
   if(!mobile()) $('#app').classList.remove('nav-open')
