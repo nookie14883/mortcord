@@ -1,27 +1,54 @@
-#loading {display:grid;place-items:center;min-height:100dvh;color:var(--soft);text-align:center;padding:24px}
+#loading {display:grid;place-items:center;min-height:100dvh;color:var(--soft);text-align:center;padding:24px;overflow-wrap:anywhere}
+#loading img {display:block;margin:0 auto 15px}
+#loading section {max-width:38ch;min-width:0}
 #start {display:flex;flex-direction:column;min-height:100dvh}
 .start-header,#start-tools,.profile-id,.invite-code,.avatar-picker {display:flex;align-items:center;gap:12px}
-.start-header {justify-content:space-between;padding:18px clamp(16px,3vw,54px)}
-.start-header .brand {display:flex;font-size:24px}
-.start-header .brand img {display:block;width:35px}
-#start-tools .row {max-width:180px}
+.start-header {justify-content:space-between;padding:16px clamp(16px,3vw,54px)}
+.start-header .brand {font-size:25px;gap:8px}
+.start-header .brand img {width:36px;height:36px}
+[data-theme=white] :is(#loading,.start-header .brand) img {filter:saturate(1.7) brightness(.74)}
+#start-tools {gap:6px;min-width:0}
+#start-tools .row {max-width:180px;min-width:0;gap:9px;padding:4px 8px}
 #start-tools .avatar {width:32px}
-.start-content {width:min(500px,92vw);margin:auto;padding:12px 0 clamp(35px,10vh,115px);text-align:center}
-.panorama {height:clamp(112px,20vh,188px);background:url(/horizon.svg) center 65%/cover;border-radius:20px;margin-bottom:26px}
-.start-content h1 {margin:0 0 7px;font:750 clamp(25px,3vw,32px)/1.2 var(--display);letter-spacing:-.7px;overflow-wrap:anywhere}
-.start-content p {color:var(--soft);font-size:15px;margin-bottom:24px}
-#welcome form {max-width:360px;margin:0 auto 17px;text-align:left}
-#welcome label {display:block;font-weight:600;margin-bottom:7px}
-.version {margin:14px 0 0;color:var(--soft);font-size:13px}
-#welcome input,#welcome button {height:47px}
-#nameError:not(:empty),.dialog-error:not(:empty) {margin:10px 0;color:var(--danger)}
-#nameError:empty {margin-bottom:16px}
+.start-content {width:min(540px,100% - 40px);margin:auto;padding:12px 0 clamp(32px,9dvh,100px);text-align:center}
+.panorama {height:clamp(104px,23dvh,206px);position:relative;overflow:hidden;background:var(--active);border-radius:22px;margin-bottom:clamp(20px,3.5dvh,32px)}
+.panorama::before {content:"";position:absolute;inset:0;background:url(/horizon.svg) center 55%/cover}
+.start-content h1 {margin:0;font:750 clamp(27px,3.2vw,36px)/1.17 var(--display);letter-spacing:-.035em;overflow-wrap:anywhere;text-wrap:balance}
+#welcome form {display:grid;max-width:364px;margin:24px auto 15px;text-align:left}
+#welcome .nickname-label {display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:7px}
+#welcome label {font-weight:600}
 #welcome small {font-size:13px;color:var(--muted)}
+#welcome input,#welcome button {height:48px}
+#welcome input {font-size:16px;padding-inline:15px;caret-color:var(--accent)}
+#welcome input:focus-visible {outline-offset:2px}
+#welcome button {position:relative}
+#welcome kbd {position:absolute;right:14px;font-size:12px;border-color:color-mix(in srgb,currentColor 36%,transparent)}
+#nameError:empty {height:16px}
+#home h1 bdi {color:var(--accent)}
+#home>p {color:var(--soft);margin:10px 0 24px;text-wrap:balance}
 .start-actions {display:flex;gap:12px;flex-wrap:wrap}
-.start-actions button {flex:1 1 190px}
+.start-actions button {flex:1 1 176px;min-height:48px;padding-inline:12px}
+.start-actions button:only-child {max-width:364px;margin:auto}
+#home .archive {margin-top:24px;border-top:1px solid var(--line);padding:18px 0;text-align:left}
+@media(prefers-reduced-motion:no-preference) {
+  @keyframes start-mark {from{opacity:.5;transform:scale(.88)}}
+  @keyframes start-horizon {from{transform:scale(1.055);opacity:.85}}
+  @keyframes start-meteor {
+    from {opacity:0;transform:translate(65%,-16px) rotate(-23deg)}
+    28% {opacity:.85}
+    to {opacity:0;transform:translate(-80%,18px) rotate(-23deg)}
+  }
+  #loading img {animation:start-mark .34s ease-out}
+  .panorama::before {animation:start-horizon 1s cubic-bezier(.22,.72,.24,1)}
+  .panorama::after {content:"";position:absolute;left:62%;top:19%;width:13%;height:2px;opacity:0;background:linear-gradient(90deg,#ffefd8,transparent);animation:start-meteor .74s .15s ease-out}
+  .start-actions svg {transition:transform .24s ease-out}
+  .start-actions [data-action=join]:hover svg {transform:rotate(22deg)}
+  .start-actions [data-action=create]:hover svg {transform:scale(1.14)}
+}
+.version {margin:14px 0 0;color:var(--soft);font-size:13px}
+#nameError:not(:empty),.dialog-error:not(:empty) {margin:10px 0;color:var(--danger)}
 .secondary {font-weight:600;color:var(--fg);height:44px;background:var(--field);border:1px solid var(--line);padding:0 15px}
 .secondary:hover {color:var(--accent);border-color:var(--accent)}
-#home .archive {margin-top:24px;border-top:1px solid var(--line);padding:18px 0;text-align:left}
 .archive h3 {padding:0 10px 6px}
 .archive .row svg:last-child {margin-left:auto}
 .profile-id {font:13px Consolas,monospace;color:var(--muted);gap:8px;margin:6px 0 2px}
@@ -50,11 +77,25 @@
 .empty button {padding:0 15px;max-width:fit-content;margin:6px auto}
 #dialog button:disabled {opacity:.55;cursor:progress}
 @media(max-width:520px) {
-  .start-content {padding-inline:7px}
-  .start-header .brand {font-size:20px}
-  #start-tools {gap:4px}
-  #start-tools .row {padding:4px}
+  .start-header {padding:12px;gap:8px}
+  .start-header .brand {font-size:21px;gap:6px}
+  .start-header .brand img {width:30px;height:30px}
+  #start #start-tools .row {width:36px;min-height:36px;justify-content:center;padding:0}
   #start-tools .cut {display:none}
+  .panorama {max-height:36vw;border-radius:16px}
+  .start-actions {gap:8px}
+  .start-actions button {flex-basis:160px;padding-inline:6px;gap:6px;font-size:14px}
   .profile-id {font-size:12px;gap:4px}
   .avatar-picker {gap:5px}
+}
+@media(max-height:540px) {
+  .start-header {padding-block:7px}
+  .start-content {max-width:400px;padding-block:6px 16px}
+  .panorama {height:clamp(62px,21dvh,108px);margin-bottom:15px}
+  .panorama::before {background-position:center 48%}
+  .start-content h1 {font-size:26px}
+  #welcome form {margin-block:14px 10px}
+  #welcome input,#welcome button {height:44px}
+  #nameError:empty {height:12px}
+  #home>p {margin-block:7px 16px}
 }

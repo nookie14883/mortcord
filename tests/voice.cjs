@@ -183,6 +183,7 @@ async function checkTransmission(sender,receiver) {
   await silent(receiver,'Голос ниже порога пропущен')
   await Promise.all([speaking(sender,false),speaking(receiver,false)])
   await sender.evaluate(()=>{ window.amplitude.value = .15 })
+  await speaking(sender,true)
   await audible(receiver,'Голос выше порога не открыл передачу')
   await audioPanel(sender)
   assert.equal(await sender.locator('#micTest').isVisible(),true)

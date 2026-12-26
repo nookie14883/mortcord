@@ -15,7 +15,7 @@ export function audioControls(voice,dialog,modal,notify,network=()=>false) {
   const mic=voice.mic
   const native=window.chrome?.webview
   let capturing=false, localDown=false, nativeDown=false, registered='', timeout, display
-  let revision=0
+  let revision=0, displayInterval=0
   const byId=id=>document.getElementById(id)
   const panel=()=>byId('micPanel')
   const testBlocked=()=>voice.connecting || Boolean(voice.channelId && voice.deafened)
@@ -60,11 +60,25 @@ export function audioControls(voice,dialog,modal,notify,network=()=>false) {
     const {key,global}=mic.settings
     if(!active()) release()
     else register(global && backgroundKey.test(key) && !document.hasFocus()?key:'')
-    if(!voice.channelId) {
-      clearInterval(display)
-      display=null
-    } else if(!display) display=setInterval(status,100)
-    status()
+    updateDisplay()
+  }
+  function schedule(interval) {
+    if(interval===displayInterval) return
+    clearInterval(display)
+    displayInterval=interval
+    if(interval) display=setInterval(updateDisplay,interval)
+  }
+  function updateDisplay() {
+    if(document.hidden) return schedule(0)
+    const el=dialog.open && panel()
+    if(!el && mic.testing) mic.test(false)
+    const live=voice.channelId && !voice.muted && !voice.deafened && !voice.serverMuted &&
+      mic.settings.gain && (mic.settings.mode!=='ptt' || localDown || nativeDown)
+    if(voice.channelId) status()
+    if(el) meter(el)
+    // AudioWorklet выдаёт уровень до 30 раз/с независимо от частоты экрана.
+    // Вне настроек нужен лишь статус звонка, а при простое достаточно событий.
+    schedule(el && (live || mic.testing) ? 34 : live ? 100 : 0)
   }
   function status() {
     const row=byId('transmission')
@@ -75,7 +89,8 @@ export function audioControls(voice,dialog,modal,notify,network=()=>false) {
       muted?'Микрофон выключен':mic.transmitting?'Передача голоса':
       s.mode==='ptt'?'Удерживайте '+keyLabel(s.key):s.mode==='voice'?'Активация голосом':'Микрофон включён'
     if(row.textContent!==label) row.textContent=label
-    row.classList.toggle('speaking',!muted && mic.speaking)
+    const speaking=!muted && mic.speaking
+    if(row.classList.contains('speaking')!==speaking) row.classList.toggle('speaking',speaking)
   }
   // In background only Windows reports the state of the selected non-text key.
   // Expire a stale press if the host stops reporting while the window is hidden.
@@ -86,13 +101,14 @@ export function audioControls(voice,dialog,modal,notify,network=()=>false) {
     } else if(e.data==='ptt:down' && registered && active() && !document.hasFocus()) {
       nativeDown=true
       mic.press(true)
+      if(!displayInterval) updateDisplay()
       clearTimeout(timeout)
       timeout=setTimeout(()=>{nativeDown=false;if(!localDown) mic.press(false)},650)
     }
   })
   window.addEventListener('blur',()=>{release();setTimeout(sync,0)})
   window.addEventListener('focus',()=>{release();sync()})
-  window.addEventListener('pagehide',release)
+  window.addEventListener('pagehide',()=>{release();schedule(0)})
   document.addEventListener('visibilitychange',()=>{release();sync();draw()})
   function handleButton(e,code,down) {
     if(!code) return
@@ -115,7 +131,7 @@ export function audioControls(voice,dialog,modal,notify,network=()=>false) {
     if(!active() || code!==mic.settings.key || e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return
     if(!backgroundKey.test(code) && e.target.closest?.('input,textarea,select,[contenteditable=true]')) return
     e.preventDefault()
-    if(!e.repeat && !localDown) {localDown=true;mic.press(true)}
+    if(!e.repeat && !localDown) {localDown=true;mic.press(true);updateDisplay()}
   }
   for(const down of [true,false]) {
     window.addEventListener(down?'keydown':'keyup',e=>handleButton(e,e.code,down),true)
@@ -148,7 +164,7 @@ export function audioControls(voice,dialog,modal,notify,network=()=>false) {
   }
   function draw() {
     const el=panel()
-    if(!el) return
+    if(!el || !dialog.open || document.hidden) return
     const s=mic.settings
     for(const button of el.querySelectorAll('[data-mode]')) button.setAttribute('aria-pressed',String(s.mode===button.dataset.mode))
     byId('voiceGate').hidden=s.mode!=='voice'
@@ -168,6 +184,7 @@ export function audioControls(voice,dialog,modal,notify,network=()=>false) {
     byId('micCues').value=voice.sounds.volume
     byId('readCues').textContent=voice.sounds.volume+' %'
     preview(el)
+    updateDisplay()
   }
   function preview(el) {
     const test=byId('micTest')
@@ -198,24 +215,29 @@ export function audioControls(voice,dialog,modal,notify,network=()=>false) {
     if(change===revision) {draw();sync()}
   }
   function meter(el) {
-    if(!el.isConnected || !dialog.open) {
-      if(!panel() && mic.testing) mic.test(false)
-      return
-    }
     if(el.dataset.phase!==mic.testPhase || byId('micTest').disabled!==testBlocked()) preview(el)
-    const level=Number.isFinite(mic.level)?Math.max(-100,Math.min(mic.level,0)):-100
-    byId('micMeter').value=level
     const phase=mic.testPhase
-    const left=Math.ceil((1-mic.testProgress)*3)
-    if(phase==='playing') byId('micProgress').value=mic.testProgress
+    const progress=phase?mic.testProgress:0
+    const left=Math.ceil((1-progress)*3)
+    let readout
+    if(phase==='playing') {
+      const bar=byId('micProgress')
+      if(bar.value!==progress) bar.value=progress
+      readout=left+' с'
+    } else {
+      const meter=byId('micMeter'), value=mic.level
+      const level=Number.isFinite(value)?Math.max(-100,Math.min(value,0)):-100
+      if(meter.value!==level) meter.value=level
+      readout=level<=-99?'−∞ дБ':Math.round(level)+' дБ'
+    }
     const label=phase==='starting'?'Подключение…':phase==='recording'?'Запись · '+left+' с':
       phase==='playing'?'Прослушивание':!voice.channelId?'Микрофон не активен':
       voice.serverMuted?'Микрофон отключён на сервере':
       voice.deafened||voice.muted?'Микрофон выключен':mic.transmitting?'Передача голоса':
       mic.settings.mode==='ptt'?'Рация на паузе':'Ожидание голоса'
-    if(byId('micStatus').textContent!==label) byId('micStatus').textContent=label
-    byId('micLevel').textContent=phase==='playing'?left+' с':level<=-99?'−∞ дБ':Math.round(level)+' дБ'
-    requestAnimationFrame(()=>meter(el))
+    const status=byId('micStatus'), level=byId('micLevel')
+    if(status.textContent!==label) status.textContent=label
+    if(level.textContent!==readout) level.textContent=readout
   }
   function show() {
     capturing=false
@@ -294,7 +316,6 @@ export function audioControls(voice,dialog,modal,notify,network=()=>false) {
     })
     draw()
     devices()
-    meter(el)
     navigator.mediaDevices?.addEventListener('devicechange',devices)
   }
   dialog.addEventListener('close',()=>{

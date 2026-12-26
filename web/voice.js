@@ -83,13 +83,14 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
   const peers = new Map();
   const speakers = new Set();
   const samples = new Float32Array(2048);
+  const speechEnergy = samples.length * SPEECH_POWER;
   let stream, session, timeout, options, selfId, meterTimer, generation = 0;
   let lastPeerCue = -Infinity;
   const sounds = createSounds(storagePrefix);
   const capture = createMic(storagePrefix, () => voice.connecting || voice.channelId !== null, message => {
     leave();
     onError(message);
-  }, speaking => highlight(selfId, speaking));
+  }, localSpeech);
   const voice = {
     sounds,
     mic: capture.mic,
@@ -128,6 +129,10 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
     queueMicrotask(() => voice.onSpeakingChange?.(id, active));
   }
 
+  function localSpeech(speaking) {
+    highlight(selfId, speaking && !document.hidden);
+  }
+
   function samplePeers() {
     const now = performance.now();
     for (const peer of peers.values()) {
@@ -137,8 +142,15 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
       } else {
         peer.meter.getFloatTimeDomainData(samples);
         let energy = 0;
-        for (let i = 0; i < samples.length; i++) energy += samples[i] * samples[i];
-        if (energy / samples.length >= SPEECH_POWER) peer.until = now + 180;
+        // Squares cannot reduce the sum. Once above the threshold, the
+        // rest of this window cannot change the speaking indicator.
+        for (let i = 0; i < samples.length; i++) {
+          energy += samples[i] * samples[i];
+          if (energy >= speechEnergy) {
+            peer.until = now + 180;
+            break;
+          }
+        }
       }
       highlight(peer.id, now < peer.until);
     }
@@ -148,8 +160,9 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
   // the loudspeakers or the local capture output, so playback stays single-path.
   function syncMeters() {
     let active = false;
+    const visible = !voice.deafened && !document.hidden;
     for (const peer of peers.values()) {
-      if (peer.meter && !peer.serverMuted && !voice.deafened && !document.hidden) active = true;
+      if (visible && peer.meter && !peer.serverMuted && peer.pc.connectionState === 'connected') active = true;
       else {
         peer.until = 0;
         highlight(peer.id, false);
@@ -339,6 +352,7 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
         peer.timer = setTimeout(() => connectionError(peer), 10000);
       }
       if (pc.connectionState === 'failed') connectionError(peer);
+      else syncMeters();
     };
     pc.addTrack(stream.getAudioTracks()[0], stream);
     // The earlier session always offers. This avoids simultaneous negotiation.
@@ -390,7 +404,7 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
       voice.serverMuted = self.muted !== false;
       syncAudio();
     }
-    highlight(selfId, capture.mic.speaking);
+    localSpeech(capture.mic.speaking);
     const others = room.filter(m => m.id !== meId);
     for (const [id, peer] of peers) {
       const member = others.find(m => m.id === id && m.session === peer.session);
@@ -415,7 +429,10 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
     for (const signal of signals) receive(signal);
   }
 
-  document.addEventListener('visibilitychange', syncMeters);
+  document.addEventListener('visibilitychange', () => {
+    localSpeech(capture.mic.speaking);
+    syncMeters();
+  });
   window.addEventListener('pagehide', () => leave(true));
   return voice;
 }

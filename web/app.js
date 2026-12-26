@@ -5,7 +5,8 @@ import {keyring,inviteLink,parseInvite} from './sealed.js'
 import {checkState,readPayload} from './protocol.js'
 import {audioControls} from './audio.js'
 import {releaseCenter} from './updates.js'
-import {attachment,fileCard,fileControls,thumbnail} from './files.js'
+import {fileControls,thumbnail} from './files.js'
+import {createTimeline,messageLinks} from './timeline.js'
 import {access,roleControls,roleName} from './roles.js'
 
 const $ = s => document.querySelector(s)
@@ -24,6 +25,10 @@ const audio=audioControls(voice,dialog,modal,notify,network)
 const feed = $('#feed')
 const draft = $('#composer textarea')
 const search = $('#search input')
+const timeline=createTimeline({feed,latest:$('#latest'),results:$('#results'),escape,avatar,btn,paintAvatars,network})
+const emojiButton=$('#composer [data-action=emoji]')
+const sendButton=$('#composer .send')
+const remaining=$('#remaining')
 const drafts = new Map()
 const previous = new Map()
 let state, server, channel, rights, users, timer, busy, offline
@@ -117,15 +122,13 @@ function put(id,html) {
   if(old===html) return false
   previous.set(id,html)
   const root=$(id)
-  if(id==='#messages' && old && html.startsWith(old)) {
-    const tail=document.createElement('template')
-    tail.innerHTML=html.slice(old.length)
-    paintAvatars(tail.content)
-    root.append(tail.content)
-    return true
-  }
+  const active=root.contains(document.activeElement)?document.activeElement.dataset:null
   root.innerHTML=html
   paintAvatars(root)
+  if(active?.action) {
+    const same=[...root.querySelectorAll('button')].find(b=>b.dataset.action===active.action && b.dataset.id===active.id)
+    same?.focus({preventScroll:true})
+  }
   return true
 }
 function btn(action, glyph, label, id='', extra='') {
@@ -134,7 +137,7 @@ function btn(action, glyph, label, id='', extra='') {
 function avatar(id, dot=false) {
   const u = users.get(id)
   const face = u.avatar?'<img alt="" decoding="async">':`<b>${initial(u.name)}</b>`
-  return `<span class="avatar" data-user-id="${id}">${face}${dot?`<i class="${u.online?'online':''}"></i>`:''}</span>`
+  return `<span class="avatar tone-${id===state.me?0:1+id%5}" data-user-id="${id}">${face}${dot?`<i class="${u.online?'online':''}"></i>`:''}</span>`
 }
 // Держим миниатюру один раз на пользователя, не копируем base64 в HTML всей истории.
 function paintAvatars(root) {
@@ -151,6 +154,23 @@ const title = (name, count) => `<h3>${name} <span>${count}</span></h3>`
 const mobile = () => matchMedia('(max-width: 760px)').matches
 const peoplePanel = () => matchMedia('(max-width: 1070px)').matches
 
+// Keep keyboard focus in the visible pane while a narrow window shows a drawer.
+function drawer(name='') {
+  const app=$('#app')
+  const wasNav=app.classList.contains('nav-open')
+  const wasPeople=app.classList.contains('members-open')
+  const nav=name==='menu', people=name==='people'
+  if(!wasNav && !wasPeople && !name) return
+  app.classList.toggle('nav-open',nav)
+  app.classList.toggle('members-open',people)
+  $('main').inert=nav||people
+  $('#servers').inert=$('#sidebar').inert=people
+  $('#people').inert=nav
+  const focus=nav?'.channel.selected':people?'#people [data-action=dismiss]':
+    wasNav?'#top [data-action=menu]':'#top [data-action=people]'
+  $(focus)?.focus({preventScroll:true})
+}
+
 function renderChannels(kind) {
   const text = kind==='text'
   const locked=!text && !rights.allowed('voice')
@@ -162,10 +182,12 @@ function renderChannels(kind) {
       const selected=text ? c.id===channel.id : c.id===voice.channelId
       const symbol = !text?'volume':c.name==='анонсы'?'announcement':'hash'
       const inCall = state.voice.members.filter(p=>p.channel===c.id)
-      const hint=locked?'Недоступно для вашей роли':listenOnly?'Только прослушивание':c.name
+      const saved=text && !selected && drafts.get(c.id)?.trim()
+      const hint=locked?'Недоступно для вашей роли':listenOnly?'Только прослушивание':c.name+(saved?' · Черновик':'')
       return `<button class="row channel ${selected?'selected':''}" data-id="${c.id}" data-action="${text?'open':'voice'}" aria-current="${selected}" title="${escape(hint)}"
         ${locked?'aria-disabled="true"':''} ${listenOnly?'data-listen-only="true"':''}>
-        ${icon(listenOnly?'muted':symbol)}<span class="cut">${escape(c.name)}</span>${c.private||locked?icon('lock',15):''}
+        ${icon(listenOnly?'muted':symbol)}<span class="cut">${escape(c.name)}</span>
+        ${saved?`<span class="draft" role="img" aria-label="Черновик">${icon('pencil',15)}</span>`:''}${c.private||locked?icon('lock',15):''}
         ${inCall.length?`<small>${inCall.length}</small>`:''}</button>
         ${inCall.map(p=>`<button class="listener" data-action="member" data-id="${p.id}">${avatar(p.id)}
           <span class="cut">${escape(users.get(p.id).name)}</span>${p.muted?icon('muted',15):''}</button>`).join('')}`
@@ -173,7 +195,8 @@ function renderChannels(kind) {
 }
 function renderCall() {
   if(!state?.me) return audio.sync()
-  const room = state.servers.flatMap(s=>s.channels).find(c=>c.id===voice.channelId)
+  const room = voice.channelId && state.servers.find(s=>s.channels.some(c=>c.id===voice.channelId))
+    ?.channels.find(c=>c.id===voice.channelId)
   const active = voice.connecting || room
   put('#call',active?`<div class="call-name">${icon('volume',18)}<strong class="cut">${voice.connecting?'Подключение…':escape(room.name)}</strong>
     ${btn('leave','phone','Отключиться','','end')}</div>
@@ -209,7 +232,7 @@ function renderNav() {
       ${serverImage(s.avatar)||initial(s.name)}</button>`).join('')}</div>
     ${state.canCreateServer===false?'':btn('create','plus','Создать сервер')}${btn('join','compass','Войти на сервер')}${btn('theme','palette','Оформление')}`)
   put('#server',`<div class="brand-row">${brand}${btn('theme','palette','Выбрать дизайн')}</div>
-    <button class="cover" data-action="settings" title="Настройки сервера">
+    <button class="cover" data-action="settings" title="${escape(server.name)} · Настройки сервера">
       ${serverImage(server.avatar)}<span class="cut">${escape(server.name)}</span>${icon('down',18)}</button>`)
   put('#channels',renderChannels('text')+renderChannels('voice'))
   put('#profile',`<button class="row" data-action="profile" title="Настройки профиля">
@@ -221,50 +244,26 @@ function renderNav() {
   renderPeople()
   renderCall()
 }
-// Invite secrets stay in the message model. The button refers only to the message.
-const messageLinks=text=>text.split(network()
-  ? /(\bmortcord:\/\/join\/#[\da-f]{32}\.[\da-f]{64}\b)/gi
-  : /(\bmortcord:\/\/join\/#[\da-f]{32}\b(?!\.))/gi)
-function chatText(message) {
-  return messageLinks(message.text).map((part,i)=>i%2===0?escape(part):
-    `<button type="button" class="chat-invite" data-action="openInvite" data-id="${message.id}" data-part="${i}">${icon('invite',17)}Войти на сервер${icon('right',16)}</button>`).join('')
-}
 function renderMessages(jump=false) {
-  const nearEnd = feed.scrollHeight-feed.scrollTop-feed.clientHeight<70
-  const filter = search.value.toLowerCase().trim()
-  const messages = channel.messages.filter(m=>!filter || (attachment(m.text)?.name??m.text).toLowerCase().includes(filter))
-  const today=new Date().toDateString()
-  const lastId=$('#messages article:last-child')?.dataset.message
-  let day = ''
-  const html = messages.map(m=>{
-    const date=new Date(m.time*1000)
-    const label=date.toDateString()===today?'Сегодня':date.toLocaleDateString('ru-RU')
-    const separator=day===label?'':`<div class="day">${label}</div>`
-    day=label
-    const time=clock.format(date)
-    const meta=attachment(m.text)
-    const reactions=(m.reactions||[]).map(r=>`<button data-action="react" data-id="${m.id}" data-emoji="${escape(r.emoji)}" class="reaction ${r.mine?'mine':''}" aria-pressed="${r.mine}" ${rights.write?'':'disabled'}>${escape(r.emoji)} <span>${r.count}</span></button>`).join('')
-    const add=rights.write ? btn('addReaction','react','Добавить реакцию',m.id,'react-add'):''
-    return `${separator}<article data-message="${m.id}" class="message ${state.me===m.author?'own':''}">
-      ${avatar(m.author)}<div class="copy">
-        <div class="meta"><button data-action="member" data-id="${m.author}">${escape(users.get(m.author).name)}</button><time>${time}</time></div>
-        ${meta?fileCard(m,meta,escape):`<div class="text">${chatText(m)}</div>`}
-        <div class="reactions">${reactions}${reactions?add:''}</div>
-      </div>${reactions?'':add}</article>`
-  }).join('')
-  const invite=!filter && rights.allowed('invite') && !channel.private && server.members.length===1
-  const changed=put('#messages',html || `<div class="empty">${icon(filter?'search':'hash',40)}<b>${filter?'Ничего не найдено':escape(channel.name)}</b>${filter?'Попробуйте другой запрос':'В этом канале пока нет сообщений'}
-    ${invite?`<button class="primary" data-action="invite">${icon('invite')} Пригласить друзей</button>`:''}</div>`)
-  if(jump || (changed && nearEnd && !filter)) feed.scrollTop=feed.scrollHeight
-  if(jump) feed.classList.add('arrive')
-  else if(changed && !filter && (!lastId || messages.at(-1)?.id>Number(lastId)))
-    $('#messages article:last-child')?.classList.add('arrive')
   const readonly=!rights.write
   $('#composer').hidden=readonly
   $('#readonly').hidden=!readonly
   $('#readonly').textContent=rights.member.textMuted?'Отправка сообщений отключена на сервере':'Ваша роль может только читать чат'
-  if(readonly) $('#emoji').hidden=true
+  if(readonly || jump) showEmoji(false)
   draft.placeholder='Написать в #'+channel.name
+  if(jump) syncDraft()
+  timeline.render({channel,users,me:state.me,rights,server,query:search.value.trim(),jump})
+}
+function syncDraft() {
+  const left=draft.maxLength-draft.value.length
+  sendButton.disabled=!draft.value.trim()
+  remaining.hidden=left>100
+  if(left<=100) remaining.textContent=left
+}
+function showEmoji(open) {
+  $('#emoji').hidden=!open
+  emojiButton.setAttribute('aria-expanded',String(open))
+  if(open && emojiButton.matches(':focus-visible')) $('#emoji button').focus()
 }
 function archiveList() {
   if(!state.archived?.length) return ''
@@ -273,23 +272,25 @@ function archiveList() {
       ${icon('restore')}<span class="cut">${escape(s.name)}</span> · Вернуть</button>`).join('')}</section>`
 }
 function startScreen(welcome) {
-  const first=$('#welcome').hidden
+  const wasWelcome=!$('#welcome').hidden
   $('#welcome').hidden=!welcome
   $('#home').hidden=welcome
   document.title='Mortcord'
   put('#start-tools',btn('updates','download','Обновления')+btn('audio','audio','Микрофон и звук')+btn('theme','palette','Оформление')+
-    (welcome?'':`<button class="row" data-action="profile" aria-label="Мой профиль">
+    (welcome?'':`<button class="row" data-action="profile" aria-label="Мой профиль" title="Мой профиль">
       ${avatar(state.me)}<span class="cut">${escape(users.get(state.me).name)}</span>${icon('settings',18)}</button>`))
   if(welcome) {
-    if(first) $('#nickname').focus()
+    if(!wasWelcome && !dialog.open) $('#nickname').focus()
     return
   }
-  put('#home',`<h1>Привет, ${escape(users.get(state.me).name)}!</h1>
-    <p>${state.canCreateServer===false?'Присоединитесь к друзьям по ссылке.':'Создайте свой сервер или присоединитесь к друзьям по ссылке.'}</p>
+  const canCreate=state.canCreateServer!==false
+  put('#home',`<h1>Привет, <bdi>${escape(users.get(state.me).name)}</bdi>!</h1>
+    <p>Для входа на сервер понадобится ссылка от друга.</p>
     <div class="start-actions">
-      ${state.canCreateServer===false?'':`<button class="primary" data-action="create">${icon('plus')}Создать сервер</button>`}
-      <button class="secondary" data-action="join">${icon('compass')}Войти на сервер</button>
+      ${canCreate?`<button class="primary" data-action="create">${icon('plus')}Создать сервер</button>`:''}
+      <button class="${canCreate?'secondary':'primary'}" data-action="join">${icon('compass')}Войти на сервер</button>
     </div>${archiveList()}`)
+  if(wasWelcome && !dialog.open) $('#home .start-actions button').focus({preventScroll:true})
 }
 function render() {
   if(!state) return
@@ -304,9 +305,11 @@ function render() {
   if(server && !state.servers?.some(s=>s.id===server.id)) {
     for(const c of server.channels) drafts.delete(c.id)
     if(dialog.open) dialog.close()
-    for(const id of ['#messages','#people','#channels','#call','#profile','#servers','#server','#top']) put(id,'')
+    timeline.clear()
+    for(const id of ['#people','#channels','#call','#profile','#servers','#server','#top']) put(id,'')
     draft.value=''
     channel=server=rights=null
+    drawer()
     $('#app').className=''
   }
   if(start) return startScreen(onboarding)
@@ -329,11 +332,13 @@ function render() {
   channelId=channel.id
   if(old!==channelId) {
     if(dialog.querySelector('.file-view')) dialog.close()
-    if(old) drafts.set(old,draft.value)
+    if(old && draft.value.trim()) drafts.set(old,draft.value)
+    else drafts.delete(old)
     draft.value=drafts.get(channelId)||''
+    drafts.delete(channelId)
     search.value=''
     $('#search').hidden=true
-    $('#emoji').hidden=true
+    showEmoji(false)
     document.title='#'+channel.name+' · '+server.name+' · Mortcord'
     localStorage.setItem(storage+'server',serverId)
     localStorage.setItem(storage+'channel',channelId)
@@ -372,12 +377,15 @@ const input = (label, placeholder='', value='', max=48) => `<label>${label}
   <input name="name" required autocomplete="off" maxlength="${max}" placeholder="${placeholder}" value="${escape(value)}" autofocus></label>`
 function modal(heading, content, form='', submit='Сохранить') {
   audio.release()
-  dialog.className=''
+  const previousTitle=dialog.querySelector('h2')?.textContent
+  dialog.className=dialog.open && previousTitle!==heading?'changing':''
   dialog.innerHTML=`<header><h2>${escape(heading)}</h2>${btn('close','close','Закрыть')}</header>
     ${form?`<form id="edit" data-type="${form}">${content}
     <p id="error" role="alert"></p><button class="primary" type="submit">${submit}</button></form>`:content}`
   paintAvatars(dialog)
   if(!dialog.open) dialog.showModal()
+  dialog.scrollTop=0
+  if(!dialog.contains(document.activeElement)) dialog.querySelector('[autofocus],button')?.focus({preventScroll:true})
   dialog.querySelector('[autofocus]')?.focus()
 }
 const option = (action,glyph,text,id='') => `<button class="row option" data-action="${action}" data-id="${id}">${icon(glyph)}${text}${icon('right',16)}</button>`
@@ -387,7 +395,10 @@ function toggleSearch() {
     search.value=''
     renderMessages(true)
     draft.focus()
-  } else search.focus()
+  } else {
+    showEmoji(false)
+    search.focus()
+  }
 }
 const inviteButtons=new WeakMap()
 const joinInvites=new WeakMap()
@@ -466,9 +477,12 @@ async function action(button) {
   const {action:a,id,emoji}=button.dataset
   const n=Number(id)
   switch(a) {
-    case 'menu': $('#app').classList.add('nav-open'); break
-    case 'people': $('#app').classList.toggle(peoplePanel()?'members-open':'members-hidden'); break
-    case 'dismiss': $('#app').classList.remove('members-open','nav-open'); break
+    case 'menu': drawer('menu'); break
+    case 'people':
+      if(peoplePanel()) drawer('people')
+      else $('#app').classList.toggle('members-hidden')
+      break
+    case 'dismiss': drawer(); break
     case 'search': toggleSearch(); break
     case 'server':
       serverId=n
@@ -476,15 +490,16 @@ async function action(button) {
       break
     case 'open':
       channelId=n
-      $('#app').classList.remove('nav-open')
+      drawer()
       render()
       if(!mobile()) draft.focus()
       break
     case 'theme':
-      modal('Оформление',Object.entries(themes).map(([k,name])=>
-        `<button class="row option" data-action="setTheme" data-id="${k}" aria-pressed="${theme===k}">
-          <i class="swatch ${k}"></i>${name}${k===defaultTheme?'<small>Основная</small>':''}${theme===k?icon('check'):''}
-        </button>`).join(''))
+      modal('Оформление','<div class="themes">'+Object.entries(themes).map(([k,name])=>
+        `<button data-action="setTheme" data-id="${k}" aria-pressed="${theme===k}">
+          <span class="swatch ${k}" aria-hidden="true"><i></i><i></i></span>
+          <b>${name}</b>${theme===k?icon('check',18):''}
+        </button>`).join('')+'</div>')
       break
     case 'setTheme':
       theme=id
@@ -494,7 +509,7 @@ async function action(button) {
         params.delete('theme')
         history.replaceState(null,'','/'+(params.size?'?'+params:''))
       }
-      $('#app').className=''
+      drawer()
       dialog.close()
       render()
       break
@@ -527,7 +542,7 @@ async function action(button) {
     case 'openInvite': {
       const message=channel.messages.find(m=>m.id===n)
       if(!message) return
-      const link=messageLinks(message.text)[Number(button.dataset.part)]
+      const link=messageLinks(message.text,network())[Number(button.dataset.part)]
       const invite=parseInvite(link,network())
       modal('Войти на сервер?',`<p>Приглашение от ${escape(users.get(message.author).name)}. После вступления участники сервера увидят ваш ник и аватар.</p>`,'join','Войти')
       joinInvites.set($('#edit'),invite)
@@ -611,9 +626,12 @@ async function action(button) {
       if(m) await files.open(m)
       break
     }
-    case 'emoji': $('#emoji').hidden=!$('#emoji').hidden; break
+    case 'emoji': showEmoji($('#emoji').hidden); break
     case 'insert':
+      if(draft.value.length-(draft.selectionEnd-draft.selectionStart)+emoji.length>draft.maxLength)
+        return notify('В сообщении может быть до 2000 символов')
       draft.setRangeText(emoji,draft.selectionStart,draft.selectionEnd,'end')
+      syncDraft()
       draft.focus()
       break
     case 'addReaction':
@@ -688,7 +706,7 @@ async function edit(form) {
   }
   dialog.close()
   await refresh()
-  if(type==='create'||type==='join') $('#app').classList.remove('nav-open')
+  if(type==='create'||type==='join') drawer()
 }
 
 document.addEventListener('submit',async e=>{
@@ -717,7 +735,7 @@ document.addEventListener('submit',async e=>{
       const value=draft.value
       const text=ring?await ring.seal(serverId,current,state.me,value.trim()):value.trim()
       await api('send',current,text)
-      if(current===channelId && draft.value===value) draft.value=''
+      if(current===channelId && draft.value===value) {draft.value='';syncDraft()}
       else if(drafts.get(current)===value) drafts.delete(current)
       if(!$('#search').hidden) toggleSearch()
       await refresh()
@@ -732,7 +750,7 @@ document.addEventListener('submit',async e=>{
 })
 document.addEventListener('click',e=>{
   const button=e.target.closest('button[data-action]')
-  if(button?.dataset.action!=='emoji') $('#emoji').hidden=true
+  if(button?.dataset.action!=='emoji' && !$('#emoji').hidden) showEmoji(false)
   if(button && (state||['updates','dismissUpdate','close'].includes(button.dataset.action))) action(button).catch(err=>notify(err.message))
   if(e.target===dialog) {
     const r=dialog.getBoundingClientRect()
@@ -741,11 +759,11 @@ document.addEventListener('click',e=>{
 })
 document.addEventListener('keydown',e=>{
   if(!server || dialog.open) return
-  if((e.ctrlKey||e.metaKey)&&e.code==='KeyK') {e.preventDefault();toggleSearch()}
+  if((e.ctrlKey||e.metaKey)&&e.code==='KeyK') {e.preventDefault();drawer();toggleSearch()}
   if(e.key==='Escape') {
-    $('#app').classList.remove('nav-open','members-open')
+    if(!$('#emoji').hidden) {showEmoji(false);draft.focus();return}
+    if($('main').inert) {drawer();return}
     if(!$('#search').hidden) toggleSearch()
-    $('#emoji').hidden=true
   }
   if(e.target===draft && e.key==='Enter' && !e.shiftKey && !e.isComposing) {
     e.preventDefault()
@@ -758,7 +776,10 @@ document.addEventListener('keydown',e=>{
   }
 })
 search.addEventListener('input',()=>renderMessages(false))
-const clock=new Intl.DateTimeFormat('ru-RU',{hour:'2-digit',minute:'2-digit'})
+draft.addEventListener('input',syncDraft)
+$('#latest').insertAdjacentHTML('beforeend',icon('down',17))
+$('#search span').innerHTML=icon('search',18)
+$('#search button').innerHTML=icon('close',18)
 feed.addEventListener('animationend',e=>e.target.classList.remove('arrive'))
 $('#attachment').onchange=e=>{
   if(rights?.write) files.upload(e.target.files[0])
@@ -776,13 +797,12 @@ for(const name of ['dragover','drop']) document.addEventListener(name,e=>{
   if(name==='drop' && server && rights?.write && e.target.closest('main')) files.upload(e.dataTransfer.files[0])
 })
 window.addEventListener('resize',()=>{
-  if(!mobile()) $('#app').classList.remove('nav-open')
-  if(!peoplePanel()) $('#app').classList.remove('members-open')
+  if(!mobile() && $('.nav-open') || !peoplePanel() && $('.members-open')) drawer()
   if(server) renderPeople()
 })
-$('#composer [data-action=emoji]').innerHTML=icon('smile',23)
+emojiButton.innerHTML=icon('smile',23)
 $('#composer [data-action=attach]').innerHTML=icon('attach',21)
-$('.send').innerHTML=icon('send',21)
+sendButton.innerHTML=icon('send',21)
 $('#emoji').innerHTML=['🙂','😂','😍','🤔','👋','👀','👍','🔥','💜','🤝','🎉','🚀'].map(e=>
   `<button data-action="insert" data-emoji="${e}">${e}</button>`).join('')
 dialog.addEventListener('close',()=>{if(!dialog.open) dialog.replaceChildren()})

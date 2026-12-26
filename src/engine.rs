@@ -6,6 +6,7 @@ use crate::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    fmt::Write as _,
     fs::File,
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::Path,
@@ -229,31 +230,33 @@ struct Message {
     id: u64,
     author: u64,
     time: u64,
-    text: String,
+    // Неизменяемый текст храним в одном экземпляре, сразу в формате JSON.
+    text_json: Box<str>,
     reactions: BTreeMap<&'static str, BTreeSet<u64>>,
 }
 
 impl Message {
-    fn json(&self, me: u64) -> String {
-        let reactions = EMOJI
-            .iter()
-            .filter_map(|emoji| {
-                let voters = self.reactions.get(emoji)?;
-                Some(format!(
-                    r#"{{"emoji":"{emoji}","count":{},"mine":{}}}"#,
+    fn write_json(&self, out: &mut String, me: u64) {
+        write!(
+            out,
+            r#"{{"id":{},"author":{},"text":{},"time":{},"reactions":["#,
+            self.id, self.author, self.text_json, self.time
+        )
+        .unwrap();
+        let mut separator = "";
+        for emoji in EMOJI {
+            if let Some(voters) = self.reactions.get(emoji) {
+                write!(
+                    out,
+                    r#"{separator}{{"emoji":"{emoji}","count":{},"mine":{}}}"#,
                     voters.len(),
                     voters.contains(&me)
-                ))
-            })
-            .collect::<Vec<_>>()
-            .join(",");
-        format!(
-            r#"{{"id":{},"author":{},"text":{},"time":{},"reactions":[{reactions}]}}"#,
-            self.id,
-            self.author,
-            quote(&self.text),
-            self.time
-        )
+                )
+                .unwrap();
+                separator = ",";
+            }
+        }
+        out.push_str("]}");
     }
 }
 
@@ -272,22 +275,23 @@ impl Channel {
         !self.private || private_access
     }
 
-    fn json(&self, me: u64, skip: usize) -> String {
-        let messages = self
-            .messages
-            .iter()
-            .skip(skip)
-            .map(|m| m.json(me))
-            .collect::<Vec<_>>()
-            .join(",");
-        format!(
-            r#"{{"id":{},"name":{},"kind":"{}","private":{},"messages":[{}]}}"#,
+    fn write_json(&self, out: &mut String, me: u64, skip: usize) {
+        write!(
+            out,
+            r#"{{"id":{},"name":{},"kind":"{}","private":{},"messages":["#,
             self.id,
             quote(&self.name),
             if self.voice { "voice" } else { "text" },
-            self.private,
-            messages
+            self.private
         )
+        .unwrap();
+        for (index, message) in self.messages.iter().skip(skip).enumerate() {
+            if index != 0 {
+                out.push(',');
+            }
+            message.write_json(out, me);
+        }
+        out.push_str("]}");
     }
 }
 
@@ -1195,7 +1199,7 @@ impl Engine {
                 messages.push_back(Message {
                     id: self.next_message,
                     author: me,
-                    text: text.into(),
+                    text_json: quote(text).into_boxed_str(),
                     time: e.time,
                     reactions: BTreeMap::new(),
                 });
@@ -1331,7 +1335,8 @@ impl Engine {
 
     // Считаем объём до сериализации. 128 КиБ покрывают голос, 24 КиБ — профили
     // без аватаров и архив. Метаданные каналов, ролей и участников считаем отдельно.
-    // В строке mc1 нет экранирования, до 320 байт добавляют ID, поля и 4 реакции.
+    // В строке mc1 нет экранирования. Из 320 байт на поля и 4 реакции
+    // две кавычки уже учтены в text_json.
     fn beta_history(&self, me: u64) -> (HashMap<u64, usize>, BTreeSet<u64>) {
         let mut budget = BETA_STATE_BYTES - 152 * 1024;
         let mut members = BTreeSet::new();
@@ -1375,7 +1380,7 @@ impl Engine {
                     continue;
                 }
                 let next = &c.messages[c.messages.len() - depth - 1];
-                if let Some(left) = budget.checked_sub(next.text.len() + 320) {
+                if let Some(left) = budget.checked_sub(next.text_json.len() + 318) {
                     budget = left;
                     *kept += 1;
                     progress = true;
@@ -1397,7 +1402,7 @@ impl Engine {
         let mut known = BTreeSet::from([me]);
         let mut shared = BTreeSet::from([me]);
         let mut visible = Vec::new();
-        let mut servers = Vec::new();
+        let mut servers = String::new();
         let mut archived = Vec::new();
         for s in &self.servers {
             if s.archived_for == Some(me) {
@@ -1438,26 +1443,34 @@ impl Engine {
                 })
                 .collect::<Vec<_>>()
                 .join(",");
-            let channels = s
-                .channels
-                .iter()
-                .filter(|c| c.visible(s.roles.allows(role, P::Private)))
-                .map(|c| {
-                    if c.voice {
-                        visible.push(c.id);
-                    }
-                    let skip = history
-                        .as_ref()
-                        .and_then(|(h, _)| h.get(&c.id))
-                        .copied()
-                        .unwrap_or(0);
-                    known.extend(c.messages.iter().skip(skip).map(|m| m.author));
-                    c.json(me, skip)
-                })
-                .collect::<Vec<_>>()
-                .join(",");
-            servers.push(format!(r#"{{"id":{},"name":{},"avatar":{avatar},"invites":[{invites}],"roles":[{}],"members":[{members}],"channels":[{channels}]}}"#,
-                s.id, quote(&s.name),s.roles.json(role)));
+            if !servers.is_empty() {
+                servers.push(',');
+            }
+            write!(
+                servers,
+                r#"{{"id":{},"name":{},"avatar":{avatar},"invites":[{invites}],"roles":[{}],"members":[{members}],"channels":["#,
+                s.id,
+                quote(&s.name),
+                s.roles.json(role)
+            )
+            .unwrap();
+            let private = s.roles.allows(role, P::Private);
+            for (index, c) in s.channels.iter().filter(|c| c.visible(private)).enumerate() {
+                if index != 0 {
+                    servers.push(',');
+                }
+                if c.voice {
+                    visible.push(c.id);
+                }
+                let skip = history
+                    .as_ref()
+                    .and_then(|(h, _)| h.get(&c.id))
+                    .copied()
+                    .unwrap_or(0);
+                known.extend(c.messages.iter().skip(skip).map(|m| m.author));
+                c.write_json(&mut servers, me, skip);
+            }
+            servers.push_str("]}");
         }
         let users = known
             .into_iter()
@@ -1494,11 +1507,15 @@ impl Engine {
         } else {
             String::new()
         };
-        format!(
-            r#"{{"me":{me}{needs_name}{create},"users":[{users}],"servers":[{}],"archived":[{}],"voice":{voice}}}"#,
-            servers.join(","),
-            archived.join(",")
+        let archived = archived.join(",");
+        let mut state =
+            String::with_capacity(users.len() + servers.len() + archived.len() + voice.len() + 160);
+        write!(
+            state,
+            r#"{{"me":{me}{needs_name}{create},"users":[{users}],"servers":[{servers}],"archived":[{archived}],"voice":{voice}}}"#
         )
+        .unwrap();
+        state
     }
 }
 
@@ -1876,9 +1893,125 @@ mod tests {
         for valid in [frame(42), FRAME.to_owned(), frame(8200)] {
             e.execute(A, "send", &["8", &valid]).unwrap();
             assert_eq!(
-                e.servers[0].channels[0].messages.back().unwrap().text,
-                valid
+                &*e.servers[0].channels[0].messages.back().unwrap().text_json,
+                quote(&valid)
             );
+        }
+    }
+
+    #[test]
+    fn channel_json_preserves_escaping_history_and_personal_reactions() {
+        let mut e = setup();
+        let text = "Строка \"1\"\nПуть\\сюда\t\u{1} 👀";
+        for value in ["раньше", text] {
+            e.change(Entry {
+                actor: 7,
+                time: 123,
+                op: "send",
+                args: &["8", value],
+            })
+            .unwrap();
+        }
+        e.execute(B, "react", &["8", "7", "👀"]).unwrap();
+        e.execute(A, "react", &["8", "7", "🔥"]).unwrap();
+        for me in [7, 8] {
+            let mut out = String::new();
+            e.servers[0].channels[0].write_json(&mut out, me, 1);
+            assert_eq!(
+                out,
+                format!(
+                    concat!(
+                        r#"{{"id":8,"name":"общий","kind":"text","private":false,"messages":["#,
+                        r#"{{"id":7,"author":7,"text":{},"time":123,"reactions":["#,
+                        r#"{{"emoji":"🔥","count":1,"mine":{}}},{{"emoji":"👀","count":1,"mine":{}}}]}}]}}"#
+                    ),
+                    quote(text),
+                    me == 7,
+                    me == 8
+                )
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "Локальный замер сериализации state в release"]
+    fn state_benchmark() {
+        use std::{
+            hash::{DefaultHasher, Hasher},
+            hint::black_box,
+        };
+        for network in [false, true] {
+            for rich in [false, true] {
+                let mut e = if network { beta() } else { setup() };
+                if network {
+                    e.execute(B, "start", &["Тим", CODE]).unwrap();
+                }
+                e.servers[0].invites.clear();
+                e.users.get_mut(&8).unwrap().seen = None;
+                let send = |e: &mut Engine, op: &str, args: &[&str]| {
+                    e.change(Entry {
+                        actor: 7,
+                        time: 1_800_000_000,
+                        op,
+                        args,
+                    })
+                    .unwrap();
+                };
+                if rich {
+                    send(
+                        &mut e,
+                        "avatar",
+                        &["2", &format!("/9j/{}2Q==", "/".repeat(12 * 1024 - 8))],
+                    );
+                    send(
+                        &mut e,
+                        "user_avatar",
+                        &[&format!("/9j/{}2Q==", "/".repeat(4096 - 8))],
+                    );
+                }
+                let text = if network {
+                    FRAME
+                } else {
+                    "Привет, \"команда\"!\nКак дела?"
+                }
+                .repeat(if rich { 10 } else { 1 });
+                for i in 0..if rich { 6 } else { 1 } {
+                    if i > 0 {
+                        send(
+                            &mut e,
+                            "create_channel",
+                            &["2", "text", &format!("канал-{i}"), "0"],
+                        );
+                    }
+                    let channel = if i == 0 { 8 } else { 9 + i }.to_string();
+                    for j in 0..if rich { 80 } else { 20 } {
+                        send(&mut e, "send", &[&channel, &text]);
+                        if j % 5 == 0 {
+                            let id = (e.next_message - 1).to_string();
+                            send(&mut e, "react", &[&channel, &id, "🔥"]);
+                        }
+                    }
+                }
+                let sample = e.execute(A, "state", &[]).unwrap();
+                let mut hash = DefaultHasher::new();
+                hash.write(sample.as_bytes());
+                let calls = if rich { 60 } else { 1000 };
+                let mut times = [0; 7];
+                for ns in &mut times {
+                    let start = Instant::now();
+                    for _ in 0..calls {
+                        black_box(e.execute(A, "state", &[]).unwrap());
+                    }
+                    *ns = start.elapsed().as_nanos() / calls;
+                }
+                times.sort_unstable();
+                eprintln!(
+                    "beta={network} rich={rich} bytes={} hash={:x} median={} ns",
+                    sample.len(),
+                    hash.finish(),
+                    times[3]
+                );
+            }
         }
     }
 
@@ -1899,7 +2032,7 @@ mod tests {
                     id: e.next_message,
                     author: FIRST_USER,
                     time: 1,
-                    text,
+                    text_json: quote(&text).into_boxed_str(),
                     reactions: BTreeMap::new(),
                 });
                 e.next_message += 1;
@@ -2680,7 +2813,7 @@ mod tests {
         }
         let messages = &e.servers[0].channels[0].messages;
         assert_eq!(messages.len(), HISTORY);
-        assert_eq!(messages[0].text, "0");
+        assert_eq!(&*messages[0].text_json, quote("0"));
         assert!(e.execute(A, "react", &["8", "6", "🔥"]).is_err());
     }
 
