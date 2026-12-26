@@ -94,8 +94,112 @@ fn linked(meta: &fs::Metadata) -> bool {
     meta.is_symlink()
 }
 
-fn regular(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && !linked(&m))
+#[derive(Clone, Copy, PartialEq)]
+enum Access {
+    Create,
+    Read,
+    Write,
+    Remove,
+}
+
+fn open_file(path: &Path, access: Access) -> io::Result<File> {
+    let create = access == Access::Create;
+    if !create {
+        let meta = fs::symlink_metadata(path)?;
+        if !meta.is_file() || linked(&meta) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+    }
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .write(create || access == Access::Write)
+        .create_new(create);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+            FILE_SHARE_READ,
+        };
+        // До завершения операции не разрешаем подмену и параллельную запись.
+        options
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .share_mode(FILE_SHARE_READ);
+        if create || access == Access::Remove {
+            options.access_mode(
+                FILE_GENERIC_READ | DELETE | if create { FILE_GENERIC_WRITE } else { 0 },
+            );
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || linked(&meta) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: дескриптор принадлежит file, info доступен до конца вызова.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if info.nNumberOfLinks != 1 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+    }
+    #[cfg(unix)]
+    check_identity(path, &file)?;
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn check_identity(path: &Path, file: &File) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let named = fs::symlink_metadata(path)?;
+    let opened = file.metadata()?;
+    if opened.nlink() != 1 || named.dev() != opened.dev() || named.ino() != opened.ino() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn remove_opened(_path: &Path, file: &File) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
+    };
+    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: удаляем проверенный файл по живому дескриптору, без повторного открытия по имени.
+    let result = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            std::ptr::from_ref(&info).cast(),
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    };
+    if result == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn remove_opened(path: &Path, _file: &File) -> io::Result<()> {
+    #[cfg(unix)]
+    check_identity(path, _file)?;
+    fs::remove_file(path)
 }
 
 fn now() -> u64 {
@@ -144,10 +248,7 @@ impl Entry {
     }
 
     fn read(path: &Path) -> Option<Self> {
-        if !regular(path) {
-            return None;
-        }
-        let mut file = File::open(path).ok()?;
+        let mut file = open_file(path, Access::Read).ok()?;
         let mut data = [0; HEADER];
         file.read_exact(&mut data).ok()?;
         if &data[..8] != MAGIC {
@@ -178,17 +279,33 @@ impl Entry {
     }
 
     // Никогда не продолжаем запись и не удаляем файл только по его имени.
-    fn checked(&self, path: &Path, append: bool) -> io::Result<File> {
-        if !regular(path) {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        let mut file = OpenOptions::new().read(true).append(append).open(path)?;
+    fn checked(&self, path: &Path, access: Access) -> io::Result<File> {
+        let mut file = open_file(path, access)?;
         let mut header = [0; HEADER];
         file.read_exact(&mut header)?;
         if header != self.header() || file.metadata()?.len() != (HEADER + self.written) as u64 {
             return Err(io::ErrorKind::InvalidData.into());
         }
         Ok(file)
+    }
+
+    fn write_chunk(&mut self, file: &mut File, data: &[u8]) -> io::Result<()> {
+        let before = (HEADER + self.written) as u64;
+        file.seek(SeekFrom::Start(before))?;
+        let next = self.written + data.len();
+        // Скачивание доступно только после успешной записи и синхронизации.
+        let result = file.write_all(data).and_then(|_| {
+            if next == self.size() {
+                file.sync_data()?;
+            }
+            Ok(())
+        });
+        if let Err(error) = result {
+            let _ = file.set_len(before);
+            return Err(error);
+        }
+        self.written = next;
+        Ok(())
     }
 }
 
@@ -262,18 +379,22 @@ impl Store {
             {
                 return false;
             }
-            entry.checked(&path, false).is_err() || fs::remove_file(path).is_err()
+            entry
+                .checked(&path, Access::Remove)
+                .and_then(|file| remove_opened(&path, &file))
+                .is_err()
         });
     }
 
     // Резервируем весь размер при первом фрагменте. Нельзя обойти лимит,
     // начав несколько больших загрузок одновременно.
     fn reserve(&self, new: &Entry) -> Result<(), &'static str> {
-        let (mut bytes, mut user_bytes, mut user_files, mut partial) = (0, 0, 0, 0);
+        let (mut bytes, mut user_bytes, mut user_files, mut partial) = (0usize, 0usize, 0, 0);
         for item in self.entries.values().chain([new]) {
-            bytes += HEADER + item.size();
+            let reserved = (HEADER + item.size()).next_multiple_of(4096);
+            bytes = bytes.saturating_add(reserved);
             if item.owner == new.owner {
-                user_bytes += HEADER + item.size();
+                user_bytes = user_bytes.saturating_add(reserved);
                 user_files += 1;
                 if item.written != item.size() {
                     partial += 1;
@@ -326,12 +447,12 @@ impl Store {
                 if !(1..=MAX_FILE).contains(&total) || index * CHUNK >= total {
                     return Err("Недопустимый размер файла или номер фрагмента");
                 }
-                let data = decode(chunk, (total - index * CHUNK).min(CHUNK) + TAG)?;
-                let mut file = if index == 0 {
+                let expected = (total - index * CHUNK).min(CHUNK) + TAG;
+                if index == 0 {
                     if self.entries.contains_key(&name) {
                         return Err("Вложение уже существует");
                     }
-                    let entry = Entry {
+                    let mut entry = Entry {
                         channel,
                         id: (*id).into(),
                         owner: user,
@@ -340,12 +461,19 @@ impl Store {
                         written: 0,
                     };
                     self.reserve(&entry)?;
-                    let mut file = File::create_new(&path).map_err(|_| STORAGE)?;
-                    file.write_all(&entry.header()).map_err(|_| STORAGE)?;
-                    self.entries.insert(name.clone(), entry);
-                    file
+                    let data = decode(chunk, expected)?;
+                    let mut file = open_file(&path, Access::Create).map_err(|_| STORAGE)?;
+                    if file
+                        .write_all(&entry.header())
+                        .and_then(|_| entry.write_chunk(&mut file, &data))
+                        .is_err()
+                    {
+                        let _ = remove_opened(&path, &file);
+                        return Err(STORAGE);
+                    }
+                    self.entries.insert(name, entry);
                 } else {
-                    let entry = self.entries.get(&name).ok_or(MISSING)?;
+                    let entry = self.entries.get_mut(&name).ok_or(MISSING)?;
                     if entry.owner != user
                         || entry.total != total
                         || entry.written != offset
@@ -353,18 +481,9 @@ impl Store {
                     {
                         return Err(BAD);
                     }
-                    entry.checked(&path, true).map_err(|_| STORAGE)?
-                };
-                let entry = self.entries.get_mut(&name).ok_or(MISSING)?;
-                if file.write_all(&data).is_err() {
-                    if let Ok(meta) = file.metadata() {
-                        entry.written = (meta.len() as usize).saturating_sub(HEADER);
-                    }
-                    return Err(STORAGE);
-                }
-                entry.written += data.len();
-                if entry.written == entry.size() {
-                    file.sync_data().map_err(|_| STORAGE)?;
+                    let data = decode(chunk, expected)?;
+                    let mut file = entry.checked(&path, Access::Write).map_err(|_| STORAGE)?;
+                    entry.write_chunk(&mut file, &data).map_err(|_| STORAGE)?;
                 }
                 Ok("{}".into())
             }
@@ -373,7 +492,7 @@ impl Store {
                 if entry.written != entry.size() || entry.expired(time) || offset >= entry.size() {
                     return Err(MISSING);
                 }
-                let mut file = entry.checked(&path, false).map_err(|_| MISSING)?;
+                let mut file = entry.checked(&path, Access::Read).map_err(|_| MISSING)?;
                 let mut chunk = vec![0; (entry.size() - offset).min(CHUNK + TAG)];
                 file.seek(SeekFrom::Start((HEADER + offset) as u64))
                     .map_err(|_| MISSING)?;
@@ -504,6 +623,47 @@ mod tests {
         files
             .execute(7, 8, "file_put", &[ID, "0", "1", &chunk])
             .unwrap();
+        files.cleanup_at(u64::MAX);
+        fs::remove_dir(files.root).unwrap();
+    }
+
+    #[test]
+    fn changed_or_linked_files_are_not_read_updated_or_removed() {
+        let mut files = store("identity");
+        let name = Entry::name(8, ID);
+        let path = files.root.join(&name);
+        let second_name = files.root.join("copy");
+        let initial = encode(&vec![4; CHUNK + TAG]);
+        let tail = encode(&[8; 1 + TAG]);
+        let last = [ID, "1", "32769", tail.as_str()];
+        files
+            .execute(7, 8, "file_put", &[ID, "0", "32769", &initial])
+            .unwrap();
+        let original = fs::read(&path).unwrap();
+        fs::hard_link(&path, &second_name).unwrap();
+        assert!(files.execute(7, 8, "file_put", &last).is_err());
+        files.cleanup_at(u64::MAX);
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(fs::read(&second_name).unwrap(), original);
+        fs::remove_file(second_name).unwrap();
+
+        let entry = files.entries.get_mut(&name).unwrap();
+        let mut readonly = entry.checked(&path, Access::Read).unwrap();
+        assert!(entry.write_chunk(&mut readonly, &[8; 1 + TAG]).is_err());
+        drop(readonly);
+        assert_eq!(entry.written, CHUNK + TAG);
+        assert!(files.execute(7, 8, "file_get", &[ID, "0"]).is_err());
+        files.execute(7, 8, "file_put", &last).unwrap();
+        let data = fs::read(&path).unwrap();
+        let mut changed = data.clone();
+        changed[48] ^= 1;
+        for bytes in [&data[..data.len() - 1], &changed] {
+            fs::write(&path, bytes).unwrap();
+            assert!(files.execute(7, 8, "file_get", &[ID, "0"]).is_err());
+            files.cleanup_at(u64::MAX);
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+        fs::write(path, data).unwrap();
         files.cleanup_at(u64::MAX);
         fs::remove_dir(files.root).unwrap();
     }

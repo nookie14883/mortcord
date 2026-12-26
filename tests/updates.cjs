@@ -6,6 +6,7 @@ const {createHash,webcrypto}=require('node:crypto')
 const {chromium}=require('playwright-core')
 globalThis.crypto??=webcrypto
 const source=readFileSync(join(__dirname,'../web/updates.js'))
+const protocol=readFileSync(join(__dirname,'../web/protocol.js'))
 const name='Mortcord-0.10.0-win-x64.zip'
 const payload=Buffer.from('test build')
 const hash=createHash('sha256').update(payload).digest('hex')
@@ -152,11 +153,20 @@ async function automatic(page) {
   await checks(8)
   await respond(JSON.parse(JSON.stringify(bundle).replaceAll('0.10.0','0.11.0')))
   assert.equal(await page.isVisible('#downloadRelease'),true)
-  await commands()
+  await commands('update:cancel')
+  await reply('update:idle')
+  await page.click('#downloadRelease')
+  await commands(download.replace('0.10.0','0.11.0'))
+  await reply('update:ready:0.11.0')
+  await page.click('#checkRelease')
+  await respond(JSON.parse(JSON.stringify(bundle).replaceAll('0.10.0','0.11.0').replace(exe.digest,'sha256:'+'1'.repeat(64))))
+  await commands('update:cancel')
+  assert.equal(await page.isVisible('#installRelease'),false)
 }
 
 async function run(){
-  const {newer,releaseInfo,verifyZip}=await import('data:text/javascript;base64,'+source.toString('base64'))
+  const moduleSource=source.toString().replace('./protocol.js','data:text/javascript;base64,'+protocol.toString('base64'))
+  const {newer,releaseInfo,verifyZip}=await import('data:text/javascript;base64,'+Buffer.from(moduleSource).toString('base64'))
   assert.ok(newer('0.10.0','0.9.9'))
   for (const candidate of ['0.2.0','0.3.0','01.1.1','1.2','1.2.3/../','0.3.1-beta',null]) {
     assert.equal(newer(candidate,'0.3.0'),false)
@@ -189,6 +199,7 @@ async function run(){
       if(r.url()==='http://127.0.0.1:45939/') return route.fulfill({contentType:'text/html',
         body:'<aside id="updateBar" hidden><button></button></aside><dialog></dialog>'})
       if(r.url()==='http://127.0.0.1:45939/updates.js') return route.fulfill({contentType:'text/javascript',body:source})
+      if(r.url()==='http://127.0.0.1:45939/protocol.js') return route.fulfill({contentType:'text/javascript',body:protocol})
       if(r.url()==='https://api.github.com/repos/nookie14883/mortcord/releases/latest') {
         calls++
         if(r.headers()['x-mortcord'] || r.headers().authorization || r.headers().cookie || r.headers().referer) return route.abort()

@@ -1,3 +1,4 @@
+import {readPayload} from './protocol.js'
 const project='nookie14883/mortcord'
 const releases='https://github.com/'+project+'/releases'
 const latest='https://api.github.com/repos/'+project+'/releases/latest'
@@ -60,7 +61,12 @@ export function releaseCenter(dialog,modal,blocked=()=>'') {
     try {
       const response=await fetch(latest,{credentials:'omit',cache:'no-store',redirect:'error',referrerPolicy:'no-referrer',signal:AbortSignal.timeout(8000)})
       if(!response.ok) throw new Error()
-      const info=releaseInfo(await response.json())
+      const info=releaseInfo(JSON.parse(await readPayload(response,512*1024)))
+      if(target && native!=='installing' && (info.version!==target ||
+          info.exe?.hash!==release?.exe?.hash || info.exe?.size!==release?.exe?.size)) {
+        transition('idle')
+        send('cancel')
+      }
       if(info.hash!==release?.hash || info.version!==release?.version) {
         const input=get('zipInput')
         if(input) {

@@ -9,6 +9,7 @@ use std::thread::{self, JoinHandle};
 use windows_sys::{Win32::UI::WindowsAndMessaging::*, core::w};
 
 const INSTALLED: &str = env!("CARGO_PKG_VERSION");
+const PROMPT_ERROR: &str = "Не удалось показать подтверждение Windows. Установка отменена.";
 type Download = Result<Vec<u8>, &'static str>;
 
 pub(super) fn newer(version: &str) -> bool {
@@ -29,6 +30,8 @@ impl Package {
         let (version, rest) = value.split_once(':')?;
         let (size, hash) = rest.split_once(':')?;
         if !newer(version)
+            || !(1..=8).contains(&size.len())
+            || size.starts_with('0')
             || !size.bytes().all(|c| c.is_ascii_digit())
             || hash.len() != 64
             || !hash.bytes().all(|c| c.is_ascii_hexdigit())
@@ -141,7 +144,11 @@ impl State {
                 && !window().is_null()
             {
                 // Не запускаем модальный цикл MessageBox внутри обработчика WebView2.
-                *pending = unsafe { PostMessageW(window(), CONFIRM_UPDATE, 0, 0) } != 0;
+                if unsafe { PostMessageW(window(), CONFIRM_UPDATE, 0, 0) } == 0 {
+                    *self = Self::Error(PROMPT_ERROR);
+                } else {
+                    *pending = true;
+                }
             }
         }
         match self {
@@ -188,29 +195,31 @@ pub(super) fn confirm() {
         "Установить Mortcord {version} с GitHub и перезапустить приложение?\n\nПредыдущий EXE останется рядом в файле .bak. Профиль и настройки сохранятся."
     );
     let text = wide(message.as_ref());
-    let accepted = unsafe {
+    let response = unsafe {
         MessageBoxW(
             window(),
             text.as_ptr(),
             w!("Обновление Mortcord"),
             MB_OKCANCEL | MB_ICONINFORMATION | MB_DEFBUTTON2,
-        ) == IDOK
+        )
     };
     STATE.with_borrow_mut(|s| {
         if let State::Ready {
-            version,
+            version: current,
             bytes,
             pending,
         } = s
+            && *pending
+            && *current == version
         {
-            if !accepted || window().is_null() {
+            if response == 0 {
+                *s = State::Error(PROMPT_ERROR);
+            } else if response != IDOK || window().is_null() {
                 *pending = false;
-            } else if let Err(message) = install::apply(version, bytes) {
+            } else if let Err(message) = install::apply(current, bytes) {
                 *s = State::Error(message);
-            } else {
-                unsafe {
-                    PostMessageW(window(), WM_CLOSE, 0, 0);
-                }
+            } else if unsafe { PostMessageW(window(), WM_CLOSE, 0, 0) } == 0 {
+                *s = State::Error("Обновление установлено. Закройте окно Mortcord вручную.");
             }
         }
     });
@@ -227,7 +236,7 @@ mod tests {
         for v in [INSTALLED, "0.1.0", "9.01.1", "1.2.3/../", "9.2.1:4"] {
             assert!(Package::parse(&format!("{v}:123:{hash}")).is_none());
         }
-        for size in ["0", "-1", "16777217", "2.3", ""] {
+        for size in ["0", "-1", "16777217", "2.3", "", "0123", "000000123"] {
             assert!(Package::parse(&format!("99.1.0:{size}:{hash}")).is_none());
         }
         assert!(Package::parse(&valid[0..valid.len() - 1]).is_none());
@@ -248,5 +257,17 @@ mod tests {
         assert_eq!(state.command("install:99.1.1"), "update:ready:99.1.0");
         assert_eq!(state.command("cancel"), "update:idle");
         assert_eq!(state.command("install:99.1.0"), "update:idle");
+    }
+
+    #[test]
+    fn confirmation_keeps_the_same_package_until_windows_responds() {
+        let mut state = State::Ready {
+            version: "99.1.0".into(),
+            bytes: vec![1],
+            pending: true,
+        };
+        for command in ["cancel", "download:invalid", "install:99.1.1", "status"] {
+            assert_eq!(state.command(command), "update:installing:99.1.0");
+        }
     }
 }

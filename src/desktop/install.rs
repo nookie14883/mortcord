@@ -35,9 +35,23 @@ pub(super) fn x64(bytes: &[u8]) -> bool {
         return false;
     }
     let offset = u32::from_le_bytes(bytes[60..64].try_into().unwrap()) as usize;
-    bytes
-        .get(offset..)
-        .is_some_and(|pe| pe.starts_with(b"PE\0\0\x64\x86"))
+    let Some(pe) = bytes.get(offset..) else {
+        return false;
+    };
+    if offset < 64 || pe.len() < 26 || !pe.starts_with(b"PE\0\0\x64\x86") {
+        return false;
+    }
+    // COFF: исполняемый образ без признака DLL, заголовок PE32+ и таблица секций.
+    let word = |i: usize| u16::from_le_bytes([pe[i], pe[i + 1]]);
+    let sections = usize::from(word(6));
+    let optional = usize::from(word(20));
+    const EXECUTABLE: u16 = 0x0002;
+    const DLL: u16 = 0x2000;
+    word(22) & (EXECUTABLE | DLL) == EXECUTABLE
+        && word(24) == 0x020b
+        && optional >= 112
+        && sections > 0
+        && pe.len() >= 24 + optional + 40 * sections
 }
 
 // Проверяем ресурсы, добавленные build.rs, без загрузки EXE как библиотеки.
@@ -78,15 +92,22 @@ fn move_new(from: &Path, to: &Path) -> bool {
     unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) != 0 }
 }
 
-fn locked_copy(path: &Path, expected: &[u8]) -> io::Result<File> {
+// Держать дескриптор до конца проверки и использования EXE или DLL.
+pub(super) fn open_locked(path: &Path) -> io::Result<File> {
     let file = File::options()
         .read(true)
         .share_mode(FILE_SHARE_READ)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
-    if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err(io::ErrorKind::InvalidData.into());
     }
+    Ok(file)
+}
+
+fn locked_copy(path: &Path, expected: &[u8]) -> io::Result<File> {
+    let file = open_locked(path)?;
     let mut actual = Vec::new();
     (&file)
         .take(expected.len() as u64 + 1)
@@ -131,12 +152,17 @@ pub(super) fn apply(version: &str, bytes: &[u8]) -> Result<(), &'static str> {
     let pid = std::process::id();
     let stage = exe.with_file_name(format!("Mortcord-{pid}.part"));
     let backup = exe.with_file_name(format!("Mortcord-{installed}-{pid}.bak"));
-    let mut file = File::create_new(&stage).map_err(|_| WRITE_ERROR)?;
+    let mut file = File::options()
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .open(&stage)
+        .map_err(|_| WRITE_ERROR)?;
     let written = file.write_all(bytes).and_then(|_| file.sync_all());
     drop(file);
     let result = if written.is_err() {
         Err(WRITE_ERROR)
-    } else if !matches_version(&stage, version) {
+    } else if !locked_copy(&stage, bytes).is_ok_and(|_lock| matches_version(&stage, version)) {
         Err(INVALID)
     } else {
         replace(&exe, &stage, &backup, bytes, || {
@@ -171,6 +197,41 @@ mod tests {
         let dir = target.join(format!("test-update-{}-{nonce}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn requires_a_complete_x64_executable_header() {
+        let mut bytes = vec![0; 64 + 24 + 112 + 40];
+        bytes[..2].copy_from_slice(b"MZ");
+        bytes[60] = 64;
+        bytes[64..70].copy_from_slice(b"PE\0\0\x64\x86");
+        bytes[70] = 1; // одна секция
+        bytes[84] = 112;
+        bytes[86] = 2;
+        bytes[88..90].copy_from_slice(&0x020bu16.to_le_bytes());
+        assert!(x64(&bytes));
+        for end in 0..bytes.len() {
+            assert!(!x64(&bytes[..end]));
+        }
+        for (index, value) in [(70, 0), (86, 0), (87, 0x20), (89, 1), (63, 0xff)] {
+            let mut other = bytes.clone();
+            other[index] = value;
+            assert!(!x64(&other));
+        }
+    }
+
+    #[test]
+    fn verified_file_stays_readable_but_locked_until_release() {
+        let dir = test_dir();
+        let path = dir.join("synthetic.part");
+        fs::write(&path, b"test").unwrap();
+        let lock = locked_copy(&path, b"test").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"test");
+        assert!(File::options().write(true).open(&path).is_err());
+        assert!(!move_new(&path, &dir.join("moved.part")));
+        drop(lock);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 
     #[test]

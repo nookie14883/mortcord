@@ -81,7 +81,7 @@ async function main() {
     await settings(owner,'invite')
     await owner.uncheck('#singleInvite')
     await action(owner,'newInvite').click()
-    const code = await action(owner,'copy').getAttribute('data-code')
+    const code = await owner.locator('.invite-code input').inputValue()
     await owner.keyboard.press('Escape')
     await Promise.all([mod,admin,peer].map(async page=>{
       await page.click('#home [data-action=join]')

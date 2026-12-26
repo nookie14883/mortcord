@@ -31,7 +31,7 @@ impl Role {
         matches!(self, Self::Custom(_))
     }
 
-    pub fn above(self, other: Self) -> bool {
+    fn above(self, other: Self) -> bool {
         use Role::*;
         match self {
             Owner => other != Owner,
@@ -39,10 +39,6 @@ impl Role {
             Moderator | Custom(_) => matches!(other, Member | Guest),
             Member | Guest => false,
         }
-    }
-
-    pub fn can_assign(self, other: Self) -> bool {
-        matches!(self, Self::Owner | Self::Admin) && self.above(other)
     }
 }
 
@@ -123,6 +119,21 @@ impl Roles {
         self.definitions.keys().copied().find(|r| r.id() == id)
     }
 
+    pub fn contains(&self, role: Role) -> bool {
+        self.definitions.contains_key(&role)
+    }
+
+    pub fn can_assign(&self, actor: Role, role: Role) -> bool {
+        matches!(actor, Role::Owner | Role::Admin) && actor.above(role) && self.contains(role)
+    }
+
+    pub fn can_moderate(&self, actor: Role, target: Role, permission: Permission) -> bool {
+        matches!(permission, Kick | Mute)
+            && actor.above(target)
+            && self.contains(target)
+            && self.allows(actor, permission)
+    }
+
     pub fn allows(&self, role: Role, permission: Permission) -> bool {
         self.definitions
             .get(&role)
@@ -182,7 +193,7 @@ impl Roles {
         self.definitions.iter().map(|(&id, def)| {
             let permissions = def.permissions.iter().map(|p| quote(p.name())).collect::<Vec<_>>().join(",");
             format!(r#"{{"id":"{}","name":{},"permissions":[{permissions}],"custom":{},"assignable":{}}}"#,
-                id.id(), quote(&def.name), id.custom(), viewer.can_assign(id))
+                id.id(), quote(&def.name), id.custom(), self.can_assign(viewer, id))
         }).collect::<Vec<_>>().join(",")
     }
 }
@@ -198,14 +209,29 @@ mod tests {
             .unwrap();
         assert!(roles.allows(role, Mute) && role.above(Role::Guest));
         assert!(!role.above(Role::Custom(2)) && !role.above(Role::Moderator));
-        assert!(!Role::Moderator.above(role) && !role.can_assign(Role::Guest));
-        assert!(Role::Admin.can_assign(role) && !Role::Admin.can_assign(Role::Admin));
+        assert!(!Role::Moderator.above(role) && !roles.can_assign(role, Role::Guest));
+        assert!(roles.can_assign(Role::Admin, role) && !roles.can_assign(Role::Admin, Role::Admin));
         assert!(!roles.allows(role, Private));
         for bad in ["owner", "admin", "role", "kick,kick", "mute,"] {
             assert!(roles.edited("", "Другая", bad).is_err());
         }
         assert!(roles.edited("admin", "Админ", "").is_err());
         assert!(roles.edited("", "мОДЕРАТОР", "").is_err());
+    }
+
+    #[test]
+    fn assignment_and_moderation_use_the_current_server_definitions() {
+        let (mut roles, role) = Roles::default()
+            .edited("", "Помощник", "kick,write")
+            .unwrap();
+        assert!(roles.can_moderate(role, Role::Guest, Kick));
+        assert!(!roles.can_moderate(role, Role::Guest, Write));
+        assert!(!roles.can_moderate(role, Role::Guest, Mute));
+        assert!(!Roles::default().can_assign(Role::Owner, role));
+        roles.remove(role);
+        assert!(!roles.can_moderate(role, Role::Guest, Kick));
+        assert!(!roles.can_moderate(Role::Owner, role, Kick));
+        assert!(!roles.can_assign(Role::Admin, role));
     }
 
     #[test]

@@ -7,7 +7,7 @@ use crate::{
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     fs::File,
-    io::{self, BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::Path,
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -30,6 +30,8 @@ const BETA_BYTES: u64 = 64 * 1024 * 1024;
 const BETA_STATE_BYTES: usize = 2 * 1024 * 1024;
 const BETA_MESSAGE_BYTES: usize = 8200;
 const PROFILE_AVATAR: usize = 8192;
+// С запасом для старых записей, экранирования и обёртки DPAPI.
+const MAX_RECORD: u64 = 1024 * 1024;
 const BETA_FULL: &str = "Журнал беты заполнен (64 МиБ). Обратитесь к владельцу установки";
 const INVITE_REQUIRED: &str = "Для входа в закрытую бету нужен код приглашения";
 
@@ -128,6 +130,13 @@ impl Server {
         self.members.get(&user) == Some(&Role::Owner)
     }
 
+    fn role(&self, user: u64) -> Option<Role> {
+        self.members
+            .get(&user)
+            .copied()
+            .filter(|&r| self.roles.contains(r))
+    }
+
     fn has(&self, user: u64, permission: P) -> bool {
         self.members
             .get(&user)
@@ -142,7 +151,7 @@ impl Server {
         self.members
             .get(&actor)
             .zip(self.members.get(&target))
-            .is_some_and(|(&a, &b)| a.above(b) && self.roles.allows(a, permission))
+            .is_some_and(|(&a, &b)| self.roles.can_moderate(a, b, permission))
     }
 
     fn depart(&mut self, user: u64) {
@@ -189,6 +198,14 @@ impl Server {
             ],
         )
     }
+}
+
+#[derive(Clone, Copy)]
+enum ChannelAccess {
+    ReadText,
+    WriteText,
+    ViewVoice,
+    JoinVoice,
 }
 
 struct Channel {
@@ -269,6 +286,28 @@ fn id(s: &str) -> Result<u64, String> {
     s.parse().map_err(|_| INVALID.into())
 }
 
+fn check_fields(op: &str, args: &[&str]) -> Result<(), String> {
+    if op.len() > 32 || args.len() > 5 {
+        return Err(INVALID.into());
+    }
+    // Проверяем до trim и преобразования ID. У блоков файлов и SDP также
+    // есть собственные проверки формата перед использованием.
+    for (i, arg) in args.iter().enumerate() {
+        let max = match (op, i) {
+            ("avatar", 1) => 60 * 1024,
+            ("user_avatar", 0) => PROFILE_AVATAR,
+            ("send", 1) => BETA_MESSAGE_BYTES,
+            ("file_put", 4) => 44 * 1024,
+            ("voice_signal", 2) => 16 * 1024,
+            _ => 256,
+        };
+        if arg.len() > max {
+            return Err("Слишком длинное значение".into());
+        }
+    }
+    Ok(())
+}
+
 fn valid_key(s: &str, len: usize) -> bool {
     s.len() == len && s.bytes().all(|c| c.is_ascii_hexdigit())
 }
@@ -331,6 +370,17 @@ struct Journal {
 
 impl Journal {
     fn append(&mut self, e: &Entry<'_>) -> Result<(), String> {
+        self.append_with(e, |file, record| {
+            file.write_all(record)?;
+            file.sync_data()
+        })
+    }
+
+    fn append_with(
+        &mut self,
+        e: &Entry<'_>,
+        persist: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
+    ) -> Result<(), String> {
         let Some(file) = &mut self.file else {
             return Ok(());
         }; // replay
@@ -354,19 +404,27 @@ impl Journal {
         } else {
             line
         };
-        if let Some(remaining) = &mut self.remaining {
-            *remaining = remaining
-                .checked_sub(record.len() as u64)
-                .ok_or(BETA_FULL)?;
-        }
-        if file
-            .write_all(record.as_bytes())
-            .and_then(|_| file.sync_data())
-            .is_err()
-        {
+        let remaining = self
+            .remaining
+            .map(|n| n.checked_sub(record.len() as u64).ok_or(BETA_FULL))
+            .transpose()?;
+        // Файл заблокирован на всё время жизни движка. Откатываем только
+        // текущую запись, в том числе если запись прошла, но сброс на диск нет.
+        let Ok(start) = file.seek(SeekFrom::End(0)) else {
             self.failed = true;
             return Err(ERROR.into());
+        };
+        if persist(file, record.as_bytes()).is_err() {
+            self.failed = true;
+            if file.set_len(start).and_then(|_| file.sync_all()).is_err() {
+                return Err(
+                    "Не удалось восстановить конец журнала. Проверьте диск и журнал Mortcord"
+                        .into(),
+                );
+            }
+            return Err(ERROR.into());
         }
+        self.remaining = remaining;
         Ok(())
     }
 }
@@ -403,6 +461,10 @@ impl Engine {
     // В раннем журнале ID 1–6 обозначали вымышленных участников, а ID
     // сообщений 1–5 — примеры. Их роли и реакции не влияли на реальные данные.
     fn replay(&mut self, e: Entry<'_>) -> Result<(), String> {
+        // Старый локальный клиент допускал длинные поля до удаления пробелов.
+        if self.beta.is_some() {
+            check_fields(e.op, e.args)?;
+        }
         if let Some(server) = self.servers.first().filter(|s| s.id == 1) {
             match (e.op, e.args) {
                 ("role", ["1", target, "admin" | "member" | "guest"])
@@ -413,7 +475,7 @@ impl Engine {
                 ("react", ["1", message, emoji])
                     if EMOJI.contains(emoji) && (1..FIRST_MESSAGE).contains(&id(message)?) =>
                 {
-                    self.allowed(e.actor, 1, false)?;
+                    self.allowed(e.actor, 1, ChannelAccess::WriteText)?;
                     return Ok(());
                 }
                 _ => {}
@@ -471,7 +533,8 @@ impl Engine {
         let file = File::options()
             .create(true)
             .read(true)
-            .append(true)
+            .write(true)
+            .truncate(false)
             .open(path)?;
         file.try_lock()?;
         let mut engine = Self::empty();
@@ -489,7 +552,7 @@ impl Engine {
         let mut reader = BufReader::new(&file);
         let mut line = String::new();
         let mut n = 0;
-        while reader.read_line(&mut line)? > 0 {
+        while reader.by_ref().take(MAX_RECORD).read_line(&mut line)? > 0 {
             n += 1;
             let invalid = || {
                 io::Error::new(
@@ -497,13 +560,17 @@ impl Engine {
                     format!("Повреждён журнал Mortcord, строка {n}"),
                 )
             };
+            if !line.ends_with('\n') {
+                return Err(invalid());
+            }
             if engine.journal.protected {
                 line = crate::privacy::decode_record(&line)?;
             }
+            // Максимум три поля записи и четыре аргумента команды.
             let fields: Vec<_> = line
                 .strip_suffix('\n')
                 .ok_or_else(invalid)?
-                .split('\t')
+                .splitn(8, '\t')
                 .map(|s| {
                     s.replace("%0A", "\n")
                         .replace("%0D", "\r")
@@ -550,6 +617,7 @@ impl Engine {
         if !valid_key(token, 64) {
             return Err(DENIED.into());
         }
+        check_fields(op, args)?;
         let canonical;
         let token = if self.beta.is_some() {
             canonical = token.to_ascii_lowercase();
@@ -599,7 +667,7 @@ impl Engine {
             }
             ("voice_leave", [] | [_]) => self.voice.execute(me, op, args),
             ("voice_join", [channel] | [channel, "v2"]) => {
-                let (i, _) = self.allowed(me, id(channel)?, true)?;
+                let (i, _) = self.allowed(me, id(channel)?, ChannelAccess::JoinVoice)?;
                 self.voice.join(
                     me,
                     channel,
@@ -607,8 +675,10 @@ impl Engine {
                     self.servers[i].muted(me).voice,
                 )
             }
-            ("voice_signal", [channel, _, _]) => {
-                self.allowed(me, id(channel)?, true)?;
+            ("voice_signal", [channel, to, _]) => {
+                let channel = id(channel)?;
+                self.allowed(me, channel, ChannelAccess::JoinVoice)?;
+                self.allowed(id(to)?, channel, ChannelAccess::JoinVoice)?;
                 self.voice.execute(me, op, args)
             }
             ("disconnect", [server, target]) => {
@@ -618,13 +688,9 @@ impl Engine {
                 let server = id(server)?;
                 let target = id(target)?;
                 let channel = self.voice.active(target).ok_or(DENIED)?;
-                if !self.servers.iter().any(|s| {
-                    s.id == server
-                        && s.can_act(me, target, P::Kick)
-                        && s.channels
-                            .iter()
-                            .any(|c| c.voice && c.id == channel && c.visible(s.has(me, P::Private)))
-                }) {
+                let (i, _) = self.allowed(me, channel, ChannelAccess::ViewVoice)?;
+                let active_server = &self.servers[i];
+                if active_server.id != server || !active_server.can_act(me, target, P::Kick) {
                     return Err(DENIED.into());
                 }
                 self.voice.leave(target);
@@ -632,19 +698,12 @@ impl Engine {
             }
             ("file_put" | "file_get", [raw, rest @ ..]) => {
                 let channel = id(raw)?;
-                if op == "file_put" {
-                    self.allowed(me, channel, false)?;
-                } else if !self.servers.iter().any(|server| {
-                    server.members.get(&me).is_some_and(|&role| {
-                        server.channels.iter().any(|c| {
-                            c.id == channel
-                                && !c.voice
-                                && c.visible(server.roles.allows(role, P::Private))
-                        })
-                    })
-                }) {
-                    return Err(DENIED.into());
-                }
+                let access = if op == "file_put" {
+                    ChannelAccess::WriteText
+                } else {
+                    ChannelAccess::ReadText
+                };
+                self.allowed(me, channel, access)?;
                 self.files
                     .as_mut()
                     .ok_or("Хранилище вложений не подключено")?
@@ -665,16 +724,25 @@ impl Engine {
         }
     }
 
-    fn allowed(&self, user: u64, channel: u64, voice: bool) -> Result<(usize, usize), String> {
+    fn allowed(
+        &self,
+        user: u64,
+        channel: u64,
+        access: ChannelAccess,
+    ) -> Result<(usize, usize), String> {
+        let voice = matches!(access, ChannelAccess::ViewVoice | ChannelAccess::JoinVoice);
         for (i, server) in self.servers.iter().enumerate() {
-            let Some(&role) = server.members.get(&user) else {
+            let Some(role) = server.role(user) else {
                 continue;
             };
-            if !server
-                .roles
-                .allows(role, if voice { P::Voice } else { P::Write })
-                || (!voice && server.muted(user).text)
-            {
+            let permitted = match access {
+                ChannelAccess::ReadText | ChannelAccess::ViewVoice => true,
+                ChannelAccess::WriteText => {
+                    server.roles.allows(role, P::Write) && !server.muted(user).text
+                }
+                ChannelAccess::JoinVoice => server.roles.allows(role, P::Voice),
+            };
+            if !permitted {
                 continue;
             }
             if let Some(j) = server.channels.iter().position(|c| {
@@ -692,7 +760,7 @@ impl Engine {
         let Some(channel) = self.voice.active(user) else {
             return;
         };
-        match self.allowed(user, channel, true) {
+        match self.allowed(user, channel, ChannelAccess::JoinVoice) {
             Ok((i, _)) => self
                 .voice
                 .set_muted(user, self.servers[i].muted(user).voice),
@@ -733,21 +801,6 @@ impl Engine {
         let me = e.actor;
         if me != 0 && !self.users.contains_key(&me) {
             return Err(DENIED.into());
-        }
-        if self.beta.is_some() {
-            // Лимиты на исходные аргументы, включая пробелы до trim и ведущие нули ID.
-            // Большое поле допустимо только для JPEG или текста сообщения.
-            for (i, arg) in e.args.iter().enumerate() {
-                let max = match (e.op, i) {
-                    ("avatar", 1) => 60 * 1024,
-                    ("user_avatar", 0) => PROFILE_AVATAR,
-                    ("send", 1) => BETA_MESSAGE_BYTES,
-                    _ => 256,
-                };
-                if arg.len() > max {
-                    return Err("Слишком длинное значение".into());
-                }
-            }
         }
         match (e.op, e.args) {
             ("beta_start", [token, _] | [token, _, _]) if me == 0 && self.beta.is_some() => {
@@ -1043,7 +1096,7 @@ impl Engine {
                 return Ok(response(id));
             }
             ("send", [channel, text]) => {
-                let (i, j) = self.allowed(me, id(channel)?, false)?;
+                let (i, j) = self.allowed(me, id(channel)?, ChannelAccess::WriteText)?;
                 let text = if self.beta.is_some() {
                     // Сервер проверяет лишь формат конверта. Подлинность проверяет клиент.
                     if !(42..=BETA_MESSAGE_BYTES).contains(&text.len())
@@ -1079,7 +1132,7 @@ impl Engine {
                 self.next_message += 1;
             }
             ("react", [channel, message, value]) => {
-                let (i, j) = self.allowed(me, id(channel)?, false)?;
+                let (i, j) = self.allowed(me, id(channel)?, ChannelAccess::WriteText)?;
                 let emoji = EMOJI.into_iter().find(|e| e == value).ok_or(INVALID)?;
                 let message = id(message)?;
                 let m = self.servers[i].channels[j]
@@ -1144,10 +1197,13 @@ impl Engine {
                     .iter_mut()
                     .find(|s| s.id == server)
                     .ok_or(DENIED)?;
-                let actor = *server.members.get(&me).ok_or(DENIED)?;
+                let actor = server.role(me).ok_or(DENIED)?;
                 let member = server.members.get_mut(&target).ok_or(DENIED)?;
+                if !server.roles.can_assign(actor, *member) {
+                    return Err(DENIED.into());
+                }
                 let role = server.roles.parse(role).ok_or(INVALID)?;
-                if !actor.can_assign(*member) || !actor.can_assign(role) {
+                if !server.roles.can_assign(actor, role) {
                     return Err(DENIED.into());
                 }
                 if *member != role {
@@ -1211,7 +1267,7 @@ impl Engine {
         let mut members = BTreeSet::new();
         let mut channels = Vec::new();
         for server in &self.servers {
-            let Some(&role) = server.members.get(&me) else {
+            let Some(role) = server.role(me) else {
                 continue;
             };
             let metadata = 512
@@ -1277,7 +1333,7 @@ impl Engine {
             if s.archived_for == Some(me) {
                 archived.push(format!(r#"{{"id":{},"name":{}}}"#, s.id, quote(&s.name)));
             }
-            let Some(&role) = s.members.get(&me) else {
+            let Some(role) = s.role(me) else {
                 continue;
             };
             let invites = if s.roles.allows(role, P::Invite) {
@@ -1308,7 +1364,7 @@ impl Engine {
                     known.insert(id);
                     let muted = s.muted(id);
                     format!(r#"{{"id":{id},"role":"{}","voiceMuted":{},"textMuted":{},"canKick":{},"canMute":{},"canAssign":{}}}"#,
-                        member.id(), muted.voice, muted.text, s.can_act(me,id,P::Kick), s.can_act(me,id,P::Mute), role.can_assign(member))
+                        member.id(), muted.voice, muted.text, s.can_act(me,id,P::Kick), s.can_act(me,id,P::Mute), s.roles.can_assign(role,member))
                 })
                 .collect::<Vec<_>>()
                 .join(",");
@@ -2310,6 +2366,33 @@ mod tests {
     }
 
     #[test]
+    fn channel_access_is_rechecked_against_both_participants_current_roles() {
+        let mut e = setup();
+        e.execute(A, "voice_join", &["9", "v2"]).unwrap();
+        e.execute(B, "voice_join", &["9", "v2"]).unwrap();
+        let offer = crate::voice::test_offer(1, 2);
+        // Сессия ещё есть, но у получателя уже нет права участвовать.
+        e.servers[0].members.insert(8, Role::Guest);
+        assert!(e.execute(A, "voice_signal", &["9", "8", &offer]).is_err());
+        assert!(e.allowed(8, 8, ChannelAccess::ReadText).is_ok());
+        assert!(e.allowed(8, 8, ChannelAccess::WriteText).is_err());
+        assert!(e.allowed(8, 9, ChannelAccess::ReadText).is_err());
+        assert!(!e.execute(B, "state", &["2"]).unwrap().contains("offer"));
+        assert_eq!(e.voice.active(8), None);
+
+        // Неизвестная роль не даёт даже доступа для чтения.
+        e.servers[0].members.insert(8, Role::Custom(1));
+        assert!(e.allowed(8, 8, ChannelAccess::ReadText).is_err());
+        assert!(
+            e.execute(B, "state", &[])
+                .unwrap()
+                .contains(r#""servers":[]"#)
+        );
+        assert!(e.execute(A, "role", &["2", "8", "member"]).is_err());
+        assert!(e.execute(A, "kick", &["2", "8"]).is_err());
+    }
+
+    #[test]
     fn other_tabs_do_not_consume_signals_or_drop_the_active_session() {
         let mut e = setup();
         e.execute(A, "voice_join", &["9"]).unwrap();
@@ -2383,6 +2466,72 @@ mod tests {
         let path = dir.join(format!("engine-test-{stamp}-{}.{ext}", std::process::id()));
         File::create_new(&path).unwrap();
         path
+    }
+
+    #[test]
+    fn journal_rolls_back_partial_writes_and_sync_errors_without_charging_quota() {
+        let path = temp_journal("beta-write-error");
+        Engine::open_beta(&path, A)
+            .unwrap()
+            .execute(A, "start", &["Лина"])
+            .unwrap();
+        let original = std::fs::read(&path).unwrap();
+        for written in [3, usize::MAX] {
+            let mut e = Engine::open_beta(&path, A).unwrap();
+            let before = e.journal.remaining;
+            let entry = Entry {
+                actor: 7,
+                time: 2,
+                op: "rename",
+                args: &["Новый ник"],
+            };
+            let result = e.journal.append_with(&entry, |file, record| {
+                file.write_all(&record[..written.min(record.len())])?;
+                Err(io::Error::other("Имитация ошибки диска"))
+            });
+            assert!(result.is_err() && e.journal.failed);
+            assert_eq!(e.journal.remaining, before);
+            assert!(e.execute(A, "rename", &["Другой ник"]).is_err());
+            assert_eq!(e.users[&7].name, "Лина");
+            drop(e);
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+        }
+        let mut reopened = Engine::open_beta(&path, A).unwrap();
+        assert_eq!(reopened.users[&7].name, "Лина");
+        reopened
+            .execute(A, "rename", &["После перезапуска"])
+            .unwrap();
+        drop(reopened);
+        assert_eq!(
+            Engine::open_beta(&path, A).unwrap().users[&7].name,
+            "После перезапуска"
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn new_field_limits_preserve_old_local_entries_and_reject_oversized_records() {
+        let path = temp_journal("local-limits");
+        let padded = format!("{}Лина", " ".repeat(512));
+        let legacy = format!("0\t1\tstart\t{A}\t{padded}\n");
+        std::fs::write(&path, &legacy).unwrap();
+        {
+            let mut e = Engine::open(&path).unwrap();
+            assert_eq!(e.users[&7].name, "Лина");
+            assert!(e.execute(A, "rename", &[&padded]).is_err());
+            assert!(e.execute(A, "create_server", &[&padded]).is_err());
+            assert!(e.execute(A, "send", &["8", &" ".repeat(9000)]).is_err());
+            assert!(e.execute(A, "state", &[""; 6]).is_err());
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), legacy);
+        let oversize = format!(
+            "{legacy}7\t2\trename\t{}Другой\n",
+            " ".repeat(MAX_RECORD as usize)
+        );
+        std::fs::write(&path, &oversize).unwrap();
+        assert!(matches!(Engine::open(&path),Err(err) if err.kind()==io::ErrorKind::InvalidData));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), oversize);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

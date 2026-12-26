@@ -1,6 +1,10 @@
 //! Dedicated Windows beta API. Only the local TLS proxy may forward requests.
 //! Desktop assets, the CLI and the local development API are never served here.
-use crate::{Engine, privacy, quote};
+use crate::{
+    Engine,
+    http::{Deadline, read_headers, text_request},
+    privacy, quote,
+};
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream};
@@ -11,7 +15,6 @@ use std::time::{Duration, Instant};
 const BIND: &str = "127.0.0.1:47831";
 const ORIGIN: &str = "http://127.0.0.1:4141";
 const MAX_BODY: usize = 65536;
-const DEADLINE: Duration = Duration::from_secs(5);
 
 pub fn init_owner() -> io::Result<()> {
     if crate::endpoint().is_none() {
@@ -29,6 +32,8 @@ pub fn init_owner() -> io::Result<()> {
 
 struct Window {
     start: Instant,
+    posts: u32,
+    preflights: u32,
     normal: u32,
     registrations: u32,
     chunks: u32,
@@ -38,6 +43,8 @@ impl Window {
     fn new(start: Instant) -> Self {
         Self {
             start,
+            posts: 0,
+            preflights: 0,
             normal: 0,
             registrations: 0,
             chunks: 0,
@@ -50,19 +57,41 @@ struct Limits {
     clients: HashMap<IpAddr, Window>,
 }
 impl Limits {
-    fn allow(&mut self, ip: IpAddr, op: &str, now: Instant) -> bool {
+    fn window(&mut self, ip: IpAddr, now: Instant) -> Option<&mut Window> {
+        let ip = ip.to_canonical();
         let span = Duration::from_secs(10);
-        if self.clients.len() >= 1024 {
+        if self.clients.len() >= 1024 && !self.clients.contains_key(&ip) {
             self.clients
                 .retain(|_, v| now.duration_since(v.start) < span);
-            if self.clients.len() >= 1024 && !self.clients.contains_key(&ip) {
-                return false;
+            if self.clients.len() >= 1024 {
+                return None;
             }
         }
         let row = self.clients.entry(ip).or_insert_with(|| Window::new(now));
         if now.duration_since(row.start) >= span {
             *row = Window::new(now);
         }
+        Some(row)
+    }
+
+    fn admit_head(&mut self, head: &Head, now: Instant) -> bool {
+        let Some(row) = self.window(head.ip, now) else {
+            return false;
+        };
+        // Отдельные счётчики до выделения буфера. OPTIONS не расходует квоту звонка.
+        let counter = if head.post.is_some() {
+            &mut row.posts
+        } else {
+            &mut row.preflights
+        };
+        *counter = counter.saturating_add(1);
+        *counter <= 820
+    }
+
+    fn allow(&mut self, ip: IpAddr, op: &str, now: Instant) -> bool {
+        let Some(row) = self.window(ip, now) else {
+            return false;
+        };
         // 5 МиБ — 160 фрагментов. Передача не должна прерывать голос и опрос чата.
         if matches!(op, "file_put" | "file_get") {
             row.chunks = row.chunks.saturating_add(1);
@@ -83,41 +112,35 @@ struct Head {
 }
 
 fn read_head(input: &mut impl BufRead) -> Option<Head> {
-    let mut raw = String::new();
-    let mut bounded = input.take(8192);
-    while !raw.ends_with("\r\n\r\n") {
-        if bounded.read_line(&mut raw).ok()? == 0 {
-            return None;
-        }
-    }
-    let mut lines = raw.strip_suffix("\r\n\r\n")?.split("\r\n");
-    let options = match lines.next()? {
+    let (line, headers) = read_headers(input)?;
+    let options = match line.as_str() {
         "OPTIONS /mortcord/v1 HTTP/1.1" => true,
         "POST /mortcord/v1 HTTP/1.1" => false,
         _ => return None,
     };
-    let mut headers = HashMap::new();
-    for line in lines {
-        let (k, v) = line.split_once(':')?;
-        if k.is_empty()
-            || !k.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
-            || v.chars().any(|c| c.is_control())
-            || headers.insert(k.to_ascii_lowercase(), v.trim()).is_some()
-        {
-            return None;
-        }
-    }
-    if headers.get("origin")? != &ORIGIN
-        || headers.get("x-forwarded-proto")? != &"https"
-        || headers.contains_key("transfer-encoding")
-        || headers.contains_key("expect")
+    if headers.get("origin")? != ORIGIN
+        || headers.get("x-forwarded-proto")? != "https"
+        || !text_request(&headers)
     {
         return None;
     }
     // Caddy replaces untrusted X-Forwarded-* headers at the first public hop.
     let ip = headers.get("x-forwarded-for")?.parse().ok()?;
     if options {
-        return (headers.get("access-control-request-method")? == &"POST")
+        if headers.contains_key("x-mortcord")
+            || headers.get("content-length").is_some_and(|s| s != "0")
+            || headers
+                .get("access-control-request-headers")
+                .is_some_and(|v| {
+                    v.split(',').any(|s| {
+                        !s.trim().eq_ignore_ascii_case("x-mortcord")
+                            && !s.trim().eq_ignore_ascii_case("content-type")
+                    })
+                })
+        {
+            return None;
+        }
+        return (headers.get("access-control-request-method")? == "POST")
             .then_some(Head { ip, post: None });
     }
     let token = headers.get("x-mortcord")?;
@@ -134,46 +157,52 @@ fn read_head(input: &mut impl BufRead) -> Option<Head> {
     })
 }
 
-fn reply(mut conn: TcpStream, status: &str, body: &str) -> io::Result<()> {
+fn reply(socket: TcpStream, status: &str, body: &str) -> io::Result<()> {
     let version = env!("CARGO_PKG_VERSION");
-    write!(
-        conn,
-        "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\
+    let length = if status.starts_with("204 ") {
+        String::new()
+    } else {
+        format!("Content-Length: {}\r\n", body.len())
+    };
+    let retry = if status.starts_with("429 ") {
+        "Retry-After: 10\r\n"
+    } else {
+        ""
+    };
+    let header = format!(
+        "HTTP/1.1 {status}\r\nConnection: close\r\n{length}{retry}\
         Content-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\n\
         Access-Control-Allow-Origin: {ORIGIN}\r\nAccess-Control-Allow-Methods: POST\r\n\
-        Access-Control-Allow-Headers: X-Mortcord, Content-Type\r\nAccess-Control-Max-Age: 0\r\n\
+        Access-Control-Allow-Headers: X-Mortcord, Content-Type\r\nAccess-Control-Max-Age: 300\r\n\
         Access-Control-Expose-Headers: X-Mortcord-Version\r\nX-Mortcord-Version: {version}\r\n\
         X-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\n\r\n",
-        body.len()
-    )?;
+    );
+    let mut conn = Deadline::new(&socket);
+    conn.write_all(header.as_bytes())?;
     conn.write_all(body.as_bytes())
-}
-
-struct Deadline<'a>(&'a TcpStream, Instant);
-impl Read for Deadline<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let left = self
-            .1
-            .checked_duration_since(Instant::now())
-            .ok_or(io::ErrorKind::TimedOut)?;
-        self.0.set_read_timeout(Some(left))?;
-        self.0.read(buf)
-    }
 }
 
 fn handle(conn: TcpStream, engine: &Mutex<Engine>, limits: &Mutex<Limits>) -> io::Result<()> {
     const BUSY: &str = r#"{"error":"Слишком много запросов. Подождите 10 секунд."}"#;
-    conn.set_write_timeout(Some(DEADLINE))?;
-    let mut input = BufReader::new(Deadline(&conn, Instant::now() + DEADLINE));
+    let mut input = BufReader::new(Deadline::new(&conn));
     let Some(head) = read_head(&mut input) else {
         return reply(conn, "400 Bad Request", "{}");
     };
+    if !limits
+        .lock()
+        .map_err(|_| io::ErrorKind::Other)?
+        .admit_head(&head, Instant::now())
+    {
+        return reply(conn, "429 Too Many Requests", BUSY);
+    }
     let Some((token, size)) = head.post else {
         return reply(conn, "204 No Content", "");
     };
     let mut data = vec![0; size];
     input.read_exact(&mut data)?;
-    let body = std::str::from_utf8(&data).map_err(|_| io::ErrorKind::InvalidData)?;
+    let Ok(body) = std::str::from_utf8(&data) else {
+        return reply(conn, "400 Bad Request", "{}");
+    };
     let mut fields = body.splitn(7, '\0');
     let op = fields.next().unwrap_or_default();
     let mut args: Vec<_> = fields.collect();
@@ -184,7 +213,11 @@ fn handle(conn: TcpStream, engine: &Mutex<Engine>, limits: &Mutex<Limits>) -> io
     {
         return reply(conn, "429 Too Many Requests", BUSY);
     }
-    if args.len() > 5 || op.len() > 32 || op.is_empty() {
+    if args.len() > 5
+        || op.len() > 32
+        || op.is_empty()
+        || !op.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+    {
         return reply(conn, "400 Bad Request", "{}");
     }
     let verifier = privacy::sha256(token.as_bytes())?;
@@ -245,7 +278,7 @@ mod tests {
     #[test]
     fn only_proxy_https_and_desktop_origin() {
         let data = format!(
-            "POST /mortcord/v1 HTTP/1.1\r\nOrigin: {ORIGIN}\r\nX-Mortcord: {}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: 192.0.2.1\r\nContent-Length: 5\r\n\r\n",
+            "POST /mortcord/v1 HTTP/1.1\r\nHost: chat.example.org\r\nOrigin: {ORIGIN}\r\nX-Mortcord: {}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: 192.0.2.1\r\nContent-Length: 5\r\n\r\n",
             "a".repeat(64)
         );
         assert!(read_head(&mut data.as_bytes()).is_some());
@@ -261,6 +294,41 @@ mod tests {
             assert!(read_head(&mut bad.as_bytes()).is_none());
         }
     }
+    #[test]
+    fn preflight_is_limited_to_the_desktop_protocol() {
+        let request = format!(
+            "OPTIONS /mortcord/v1 HTTP/1.1\r\nHost: chat.example.org\r\nOrigin: {ORIGIN}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: 192.0.2.1\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: Content-Type, X-Mortcord\r\n\r\n"
+        );
+        assert!(read_head(&mut request.as_bytes()).unwrap().post.is_none());
+        for bad in [
+            request.replace("Host: chat.example.org\r\n", ""),
+            request.replace("X-Mortcord", "X-Other"),
+            request.replace("POST", "GET"),
+            request.replace("Host:", "Content-Length: 1\r\nHost:"),
+        ] {
+            assert!(read_head(&mut bad.as_bytes()).is_none());
+        }
+    }
+
+    #[test]
+    fn ingress_quotas_are_separate_and_use_one_entry_per_ip() {
+        let mut limits = Limits::default();
+        let now = Instant::now();
+        let ip = "192.0.2.10".parse().unwrap();
+        let preflight = Head { ip, post: None };
+        let post = Head {
+            ip: "::ffff:192.0.2.10".parse().unwrap(),
+            post: Some(("a".repeat(64), 5)),
+        };
+        for _ in 0..820 {
+            assert!(limits.admit_head(&preflight, now));
+        }
+        assert!(!limits.admit_head(&preflight, now));
+        assert!(limits.admit_head(&post, now));
+        assert_eq!(limits.clients.len(), 1);
+        assert!(limits.admit_head(&preflight, now + Duration::from_secs(10)));
+    }
+
     #[test]
     fn independent_ip_quotas_expire() {
         let mut l = Limits::default();

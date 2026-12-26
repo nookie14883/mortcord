@@ -10,8 +10,10 @@ export async function identity(storage = 'mortcord.1.', bind=false) {
   const saved = localStorage.getItem(storage+'key')
   const bridge = window.chrome?.webview
   if (!bridge) {
+    if(saved && !/^[a-f0-9]{64}$/.test(saved)) throw new Error('Проверьте локальный профиль Mortcord.')
     const token = saved || randomHex(32)
-    const id = localStorage.getItem(storage+'id') || randomHex(8)
+    const previous = localStorage.getItem(storage+'id')
+    const id = /^[a-f0-9]{16}$/.test(previous) ? previous : randomHex(8)
     localStorage.setItem(storage+'key',token)
     localStorage.setItem(storage+'id',id)
     return {token,id}

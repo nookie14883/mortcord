@@ -1,9 +1,10 @@
 //! Minimal Win32 WebView2 ABI. Only the original (non-versioned) interfaces are used.
 //! Each repr(C) table follows WebView2.h; skipped entries retain their pointer slots.
-use super::{WEBVIEW_ERROR, options, wide, window};
+use super::{WEBVIEW_ERROR, install, options, wide, window};
 use std::cell::Cell;
 use std::ffi::c_void;
-use std::io;
+use std::fs::File;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use windows_sys::{
@@ -47,7 +48,7 @@ struct Controller {
 struct View {
     base: IUnknown_Vtbl,
     settings: Get,
-    _source: usize,
+    source: unsafe extern "system" fn(Raw, *mut PWSTR) -> HRESULT,
     navigate: unsafe extern "system" fn(Raw, PCWSTR) -> HRESULT,
     _navigate_string: usize,
     on_navigation: Attach,
@@ -190,19 +191,24 @@ fn error(hr: HRESULT) {
     }
 }
 
-fn loader_path() -> io::Result<PathBuf> {
+fn loader_path() -> io::Result<(PathBuf, File)> {
+    const LOADER_LEN: usize = 159_816;
     let bundled = std::env::current_exe()?.with_file_name("WebView2Loader.dll");
     if bundled.try_exists()? {
-        let file = std::fs::File::open(&bundled)?;
-        if file.metadata()?.len() != 159816
-            || crate::privacy::sha256(&std::fs::read(&bundled)?)?
+        let file = install::open_locked(&bundled)?;
+        let mut bytes = Vec::new();
+        (&file)
+            .take(LOADER_LEN as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() != LOADER_LEN
+            || crate::privacy::sha256(&bytes)?
                 != "4cd3ffd5f52122432b6537b360c2317f96650928c927bb3caa59d5807da573a9"
         {
             return Err(io::Error::other(
                 "Загрузчик WebView2 не совпадает с версией Mortcord. Распакуйте официальный ZIP повторно.",
             ));
         }
-        return Ok(bundled);
+        return Ok((bundled, file));
     }
     // Use the installed Microsoft SDK component, never search the current directory or PATH.
     let root = PathBuf::from(r"C:\Program Files\Microsoft Visual Studio");
@@ -213,7 +219,8 @@ fn loader_path() -> io::Result<PathBuf> {
                 .join(edition)
                 .join("Common7/IDE/PrivateAssemblies/WebView2Loader.dll");
             if path.is_file() {
-                return Ok(path);
+                let file = install::open_locked(&path)?;
+                return Ok((path, file));
             }
         }
     }
@@ -223,15 +230,14 @@ fn loader_path() -> io::Result<PathBuf> {
 }
 
 pub(super) fn init(data: &Path) -> io::Result<()> {
-    let path = wide(loader_path()?.as_os_str());
+    // Keep write and delete sharing disabled through LoadLibraryExW.
+    let (path, _lock) = loader_path()?;
+    let path = wide(path.as_os_str());
     let data = wide(data.as_os_str());
     unsafe {
+        // Only the loader has an explicit local path. Resolve its imports from System32.
         // Keep the loader mapped until process exit, including asynchronous teardown.
-        let module = LoadLibraryExW(
-            path.as_ptr(),
-            null_mut(),
-            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
-        );
+        let module = LoadLibraryExW(path.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
         if module.is_null() {
             return Err(io::Error::last_os_error());
         }
@@ -353,9 +359,15 @@ unsafe fn matches_app_url(uri: PCWSTR) -> bool {
 
 #[test]
 fn bridge_is_available_only_on_the_main_page() {
+    unsafe extern "system" fn missing(_: Raw, _: *mut PWSTR) -> HRESULT {
+        S_OK
+    }
     unsafe {
+        assert!(!trusted_page(null_mut(), missing));
         assert!(matches_app_url(w!("http://127.0.0.1:4141/")));
         assert!(!matches_app_url(w!("http://127.0.0.1:4141/?profile=2")));
+        assert!(!matches_app_url(w!("http://127.0.0.1:4141/#section")));
+        assert!(!matches_app_url(w!("http://127.0.0.1:4141/index.html")));
         assert!(!matches_app_url(w!("http://127.0.0.1:4142/")));
         assert!(!matches_app_url(w!("http://127.0.0.1:4141")));
     }
@@ -397,9 +409,13 @@ fn download_is_limited_to_newer_official_packages() {
 // A native-only bridge lets the current Windows user reopen a profile without
 // persisting the key in localStorage. The HTTP server has no identity endpoint.
 unsafe extern "system" fn profile_message(_: Raw, view: Raw, args: Raw) -> HRESULT {
+    if view.is_null() || args.is_null() || ACTIVE.get().is_null() {
+        return S_OK;
+    }
     unsafe {
         let event = &**args.cast::<*const WebMessage>();
-        if !trusted_page(args, event.uri) {
+        let api = &**view.cast::<*const View>();
+        if !trusted_page(args, event.uri) || !trusted_page(view, api.source) {
             return S_OK;
         }
         let mut message = null_mut();
@@ -422,7 +438,7 @@ unsafe extern "system" fn profile_message(_: Raw, view: Raw, args: Raw) -> HRESU
         if let Some(command) = value.strip_prefix("update:") {
             let reply = super::update::handle(command);
             let text = wide(std::ffi::OsStr::new(&reply));
-            return ((**view.cast::<*const View>()).post_string)(view, text.as_ptr());
+            return (api.post_string)(view, text.as_ptr());
         }
         if let Some(url) = release_url(&value) {
             // User-initiated only. No shell command, arguments or client-supplied URL.
@@ -461,7 +477,7 @@ unsafe extern "system" fn profile_message(_: Raw, view: Raw, args: Raw) -> HRESU
             format!("{topic}:{reason}")
         });
         let text = wide(std::ffi::OsStr::new(&reply));
-        ((**view.cast::<*const View>()).post_string)(view, text.as_ptr())
+        (api.post_string)(view, text.as_ptr())
     }
 }
 unsafe extern "system" fn navigating(_: Raw, _: Raw, args: Raw) -> HRESULT {
@@ -515,7 +531,9 @@ pub(super) fn ptt(down: bool) {
         let mut view = null_mut();
         if (api.view)(ptr, &mut view) >= 0 && !view.is_null() {
             let methods = &**view.cast::<*const View>();
-            (methods.post_string)(view, if down { w!("ptt:down") } else { w!("ptt:up") });
+            if trusted_page(view, methods.source) {
+                (methods.post_string)(view, if down { w!("ptt:down") } else { w!("ptt:up") });
+            }
             (methods.base.Release)(view);
         }
     });
@@ -545,6 +563,7 @@ fn webview2_vtable_offsets_match_sdk() {
     let slot = size_of::<usize>();
     assert_eq!(offset_of!(Controller, bounds), 6 * slot);
     assert_eq!(offset_of!(Controller, view), 25 * slot);
+    assert_eq!(offset_of!(View, source), 4 * slot);
     assert_eq!(offset_of!(View, on_navigation), 7 * slot);
     assert_eq!(offset_of!(View, on_new_window), 44 * slot);
     assert_eq!(offset_of!(View, on_message), 34 * slot);

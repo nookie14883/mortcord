@@ -3,6 +3,7 @@ const assert = require('node:assert/strict')
 const {readFileSync} = require('node:fs')
 const {join} = require('node:path')
 const {randomBytes,webcrypto} = require('node:crypto')
+const {resolveObjectURL} = require('node:buffer')
 
 globalThis.crypto ??= webcrypto
 const storage = new Map()
@@ -12,8 +13,12 @@ Object.defineProperty(globalThis,'localStorage',{value:{
 }})
 globalThis.fetch = () => {throw new Error('В тесте сеть недоступна')}
 const randomKey = () => randomBytes(32).toString('hex')
-const webModule = file => import('data:text/javascript;base64,'+
-  readFileSync(join(__dirname,'..','web',file)).toString('base64'))
+const moduleUrl = file => {
+  const source=readFileSync(join(__dirname,'..','web',file),'utf8')
+    .replace(/from '\.\/(profile|icons)\.js'/g,(_,name)=>"from '"+moduleUrl(name+'.js')+"'")
+  return 'data:text/javascript;base64,'+Buffer.from(source).toString('base64')
+}
+const webModule=file=>import(moduleUrl(file))
 
 async function open(ring,text,id=2,channel=7,author=12) {
   const message = {id:123,author,text}
@@ -97,7 +102,115 @@ async function avatars(prepareAvatar) {
   await assert.rejects(prepareAvatar({...file,type:'image/svg+xml'},true))
 }
 
+async function attachments() {
+  const {attachment,fileControls,thumbnail}=await webModule('files.js')
+  const jpeg=Buffer.from([255,216,255,192,0,11,8,0,96,0,96,1,1,17,0,255,217]).toString('base64')
+  assert.equal(thumbnail(jpeg,96),jpeg)
+  assert.equal(thumbnail(jpeg,192),null)
+  assert.equal(thumbnail('/9j/2Q==',96),null)
+  const meta={name:'тест.txt',size:1,id:'0'.repeat(32),key:'A'.repeat(43)}
+  const parse=patch=>attachment('mc-file-1:'+JSON.stringify({...meta,...patch}))
+  assert.deepEqual(parse({}),meta)
+  for(const patch of [{size:0},{size:5242881},{name:'a'.repeat(161)},{key:'A'.repeat(42)+'B'},{id:'x'}]) {
+    assert.equal(parse(patch),undefined)
+  }
+  for(const name of ['...  CON .pdf','CONOUT$.txt','ＬＰＴ².txt','Com₁.txt'])
+    assert.ok(parse({name}).name.startsWith('_'))
+  for(const name of ['. .\\a:b/с\u202e.exe','статья.pdf.cmd ','план\u2060.lnk','字'.repeat(110)+'.bat']) {
+    const saved=parse({name}).name
+    assert.doesNotMatch(saved,/[\\/:<>|\p{Cf}]|^[ .]/u)
+    assert.match(saved,/\.download$/)
+    assert.ok(saved.length<=120 && Buffer.byteLength(saved)<=240)
+    assert.equal(parse({name:saved}).name,saved)
+  }
+
+  const dialog=new EventTarget()
+  let elements,text,chunks,cancel
+  const element=()=>({removeAttribute(name){delete this[name]}})
+  globalThis.document={createElement:element}
+  globalThis.Image=class {removeAttribute(name){delete this[name]}}
+  dialog.close=()=>{dialog.open=false;dialog.dispatchEvent(new Event('close'))}
+  dialog.querySelector=()=>({
+    isConnected:true,querySelector:name=>elements[name],
+    append:link=>{elements.a=link},prepend:image=>{elements.img=image}
+  })
+  const files=fileControls({
+    dialog,network:()=>false,current:()=>7,
+    modal:()=>{
+      dialog.open=true
+      elements={button:{},strong:{},progress:{},p:{},'[role=alert]':{}}
+    },
+    send:(_,message)=>{text=message},
+    api:(op,channel,id,index,size,chunk)=>{
+      if(op==='file_put') chunks[index]=chunk
+      else if(cancel) dialog.close()
+      else return {chunk:chunks[index]}
+    }
+  })
+  async function check(name,bytes,preview) {
+    chunks=[]
+    await files.upload(Object.assign(new Blob([bytes]),{name}))
+    await elements.button.onclick()
+    assert.equal(chunks.length,Math.ceil(bytes.length/32768))
+    await files.open({text})
+    assert.equal(elements.a.download,name)
+    assert.equal(Boolean(elements.img),preview)
+    const url=elements.a.href
+    assert.ok(Buffer.from(await resolveObjectURL(url).arrayBuffer()).equals(bytes))
+    dialog.close()
+    assert.equal(resolveObjectURL(url),undefined)
+  }
+  // Синтетические заголовки для проверки до запуска декодера изображений.
+  const png=Buffer.from('89504e470d0a1a0a0000000d4948445200000040000000400806000000000000000000000249444154','hex')
+  await check('кадр.png',png,true)
+  await check('кадр.webp',Buffer.from('5249464612000000574542505650384c050000002f00000000','hex'),true)
+  await check('кадр.jpg',Buffer.from('ffd8ffc0000b080040004001011100','hex'),true)
+  await check('кадр.jpg',png,false)
+  png.writeUInt32BE(5000,16)
+  png.writeUInt32BE(5000,20)
+  await check('кадр.png',png,false)
+  await check('архив.zip',randomBytes(32769),false)
+  chunks[1]=chunks[0]
+  await files.open({text})
+  assert.match(elements['[role=alert]'].textContent,/Не удалось проверить файл/)
+  assert.equal(elements.a,undefined)
+  dialog.close()
+  cancel=true
+  await files.open({text})
+  assert.equal(dialog.open,false)
+  assert.equal(elements.a,undefined)
+}
+
+async function protocol() {
+  const {checkState,readPayload}=await webModule('protocol.js')
+  const valid={me:7,users:[{id:7,name:'Тест',avatar:null}],servers:[{
+    id:2,name:'Клуб',members:[{id:7,role:'owner'}],invites:[],avatar:null,
+    roles:[{id:'owner',name:'Владелец',permissions:['write']}],
+    channels:[{id:8,kind:'text',name:'общий',messages:[{id:6,author:7,time:1,text:'тест',reactions:[]}]}]
+  }],archived:[],voice:{members:[],signals:[]}}
+  checkState(valid)
+  checkState({me:null,requiresInvite:true})
+  for(const change of [
+    v=>v.users.push(v.users[0]), v=>v.me=8,
+    v=>v.servers[0].roles[0].id='invalid role',
+    v=>v.servers[0].channels[0].messages[0].author=8,
+    v=>v.servers[0].channels[0].messages[0].id='6',
+    v=>v.servers[0].channels[0].messages[0].reactions=[{emoji:'🔥',count:'1'}],
+    v=>v.voice.members.push({id:7,channel:8,session:1,muted:false}),
+    v=>v.voice.signals.push({from:7,session:1,payload:'x'.repeat(16385)}),
+  ]) {
+    const data=structuredClone(valid)
+    change(data)
+    assert.throws(()=>checkState(data))
+  }
+  assert.equal(await readPayload(new Response('Тест'),8),'Тест')
+  await assert.rejects(readPayload(new Response('Тест'),7))
+  await assert.rejects(readPayload(new Response('x',{headers:{'Content-Length':'30'}}),10))
+  await assert.rejects(readPayload(new Response(new Uint8Array([0xff])),8))
+}
+
 async function main() {
+  await protocol()
   const {keyring} = await webModule('sealed.js')
   const {identity,prepareAvatar} = await webModule('profile.js')
   const master = randomKey()
@@ -178,6 +291,7 @@ async function main() {
   assert.equal(storage.get(slot),'{')
   await desktopKeys(keyring,identity)
   await avatars(prepareAvatar)
-  console.log('OK: ключи, восстановление профиля, конфликт, миниатюры, Unicode, AAD и лимиты текста')
+  await attachments()
+  console.log('OK: формат и лимиты ответов, ключи, профиль, миниатюры, вложения, Unicode, AAD и лимиты текста')
 }
 main().catch(e=>{console.error(e.message);process.exitCode=1})

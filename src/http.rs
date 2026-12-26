@@ -1,11 +1,46 @@
 use crate::{Engine, quote};
+use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MAX_HEAD: u64 = 8192;
 const MAX_BODY: usize = 96 * 1024;
+const TIMEOUT: Duration = Duration::from_secs(5);
+
+// Один срок на все чтения заголовков и тела. Медленные фрагменты его не продлевают.
+pub(crate) struct Deadline<'a>(&'a TcpStream, Instant);
+
+impl<'a> Deadline<'a> {
+    pub(crate) fn new(stream: &'a TcpStream) -> Self {
+        Self(stream, Instant::now() + TIMEOUT)
+    }
+
+    fn remaining(&self) -> io::Result<Duration> {
+        self.1
+            .checked_duration_since(Instant::now())
+            .filter(|t| !t.is_zero())
+            .ok_or_else(|| io::ErrorKind::TimedOut.into())
+    }
+}
+
+impl Read for Deadline<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.set_read_timeout(Some(self.remaining()?))?;
+        self.0.read(buf)
+    }
+}
+
+impl Write for Deadline<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.set_write_timeout(Some(self.remaining()?))?;
+        self.0.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
 
 fn asset(path: &str) -> Option<(&'static str, &'static str)> {
     let path = path.split('?').next()?;
@@ -14,6 +49,7 @@ fn asset(path: &str) -> Option<(&'static str, &'static str)> {
         "/style.css" => ("text/css", include_str!("../web/style.css")),
         "/setup.css" => ("text/css", include_str!("../web/setup.css")),
         "/profile.js" => ("text/javascript", include_str!("../web/profile.js")),
+        "/protocol.js" => ("text/javascript", include_str!("../web/protocol.js")),
         "/sealed.js" => ("text/javascript", include_str!("../web/sealed.js")),
         "/files.js" => ("text/javascript", include_str!("../web/files.js")),
         "/roles.js" => ("text/javascript", include_str!("../web/roles.js")),
@@ -37,10 +73,10 @@ struct Request {
     body: String,
 }
 
-// Small loopback-only protocol. No pipelining, multipart or chunked requests.
-fn parse_at(mut input: impl BufRead, port: u16) -> Option<Request> {
+// Общие правила для двух HTTP/1.1 входов. Принимаем один запрос на соединение.
+pub(crate) fn read_headers(input: &mut impl BufRead) -> Option<(String, HashMap<String, String>)> {
     let mut head = String::new();
-    let mut bounded = (&mut input).take(MAX_HEAD);
+    let mut bounded = input.take(MAX_HEAD);
     loop {
         if bounded.read_line(&mut head).ok()? == 0 {
             return None;
@@ -49,40 +85,95 @@ fn parse_at(mut input: impl BufRead, port: u16) -> Option<Request> {
             break;
         }
     }
-    let mut lines = head.trim_end().split("\r\n");
-    let mut start = lines.next()?.split_ascii_whitespace();
-    let method = start.next()?;
-    let path = start.next()?.to_owned();
-    if start.next()? != "HTTP/1.1" || start.next().is_some() {
+    let mut lines = head.strip_suffix("\r\n\r\n")?.split("\r\n");
+    let start = lines.next()?;
+    if !start.bytes().all(|c| (32..=126).contains(&c)) {
         return None;
     }
-    let mut headers = std::collections::HashMap::new();
+    let mut headers = HashMap::new();
     for line in lines {
         let (key, value) = line.split_once(':')?;
-        if headers
-            .insert(key.to_ascii_lowercase(), value.trim())
-            .is_some()
+        if headers.len() >= 64
+            || key.is_empty()
+            || !key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+            || value.chars().any(char::is_control)
+            || headers
+                .insert(key.to_ascii_lowercase(), value.trim_matches(' ').to_owned())
+                .is_some()
         {
             return None;
         }
     }
-    let host = *headers.get("host")?;
-    if (host != format!("127.0.0.1:{port}") && host != format!("localhost:{port}"))
-        || headers.contains_key("transfer-encoding")
+    let host = headers.get("host")?;
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-.:[]".contains(&b))
+        || [
+            "transfer-encoding",
+            "content-encoding",
+            "expect",
+            "upgrade",
+            "trailer",
+        ]
+        .iter()
+        .any(|key| headers.contains_key(*key))
+        || headers
+            .get("content-length")
+            .is_some_and(|s| s.is_empty() || !s.bytes().all(|c| c.is_ascii_digit()))
+    {
+        return None;
+    }
+    Some((start.to_owned(), headers))
+}
+
+pub(crate) fn text_request(headers: &HashMap<String, String>) -> bool {
+    // У старых клиентов заголовок может отсутствовать.
+    headers.get("content-type").is_none_or(|value| {
+        let mut fields = value.split(';');
+        fields
+            .next()
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("text/plain"))
+            && fields
+                .next()
+                .is_none_or(|s| s.trim().eq_ignore_ascii_case("charset=utf-8"))
+            && fields.next().is_none()
+    })
+}
+
+fn parse_at(mut input: impl BufRead, port: u16) -> Option<Request> {
+    let (line, headers) = read_headers(&mut input)?;
+    let mut start = line.split(' ');
+    let method = start.next()?;
+    let path = start.next()?.to_owned();
+    let host = headers.get("host")?.as_str();
+    if start.next()? != "HTTP/1.1"
+        || start.next().is_some()
+        || !path.starts_with('/')
+        || (host != format!("127.0.0.1:{port}") && host != format!("localhost:{port}"))
     {
         return None;
     }
     if method == "GET" {
+        if headers.get("content-length").is_some_and(|s| s != "0")
+            || headers.contains_key("x-mortcord")
+        {
+            return None;
+        }
         return Some(Request {
             path,
             token: None,
             body: String::new(),
         });
     }
-    if method != "POST" || path != "/api" || *headers.get("origin")? != format!("http://{host}") {
+    if method != "POST"
+        || path != "/api"
+        || *headers.get("origin")? != format!("http://{host}")
+        || !text_request(&headers)
+    {
         return None;
     }
-    let token = *headers.get("x-mortcord")?;
+    let token = headers.get("x-mortcord")?;
     if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
@@ -99,16 +190,19 @@ fn parse_at(mut input: impl BufRead, port: u16) -> Option<Request> {
     })
 }
 
-fn reply(mut output: TcpStream, status: &str, mime: &str, data: &str) -> io::Result<()> {
-    let remote = crate::endpoint().unwrap_or_default();
-    write!(
-        output,
+fn reply(socket: TcpStream, status: &str, mime: &str, data: &str) -> io::Result<()> {
+    let remote = crate::endpoint()
+        .map(|origin| format!("{origin}/mortcord/v1"))
+        .unwrap_or_default();
+    let mut output = Deadline::new(&socket);
+    let header = format!(
         "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\nContent-Type: {mime}; charset=utf-8\r\n\
         Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\
-        Cross-Origin-Resource-Policy: same-origin\r\nPermissions-Policy: camera=(), microphone=(self)\r\n\
-        Content-Security-Policy: default-src 'self'; connect-src 'self' {remote} https://api.github.com/repos/nookie14883/mortcord/releases/latest; img-src 'self' data: blob:; base-uri 'none'; frame-ancestors 'none'; object-src 'none'; form-action 'self'\r\n\r\n",
+        Cross-Origin-Resource-Policy: same-origin\r\nPermissions-Policy: camera=(), geolocation=(), display-capture=(), microphone=(self)\r\n\
+        Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; worker-src 'self'; media-src 'self' blob:; connect-src 'self' {remote} https://api.github.com/repos/nookie14883/mortcord/releases/latest; img-src 'self' data: blob:; base-uri 'none'; frame-ancestors 'none'; object-src 'none'; form-action 'none'\r\n\r\n",
         data.len()
-    )?;
+    );
+    output.write_all(header.as_bytes())?;
     output.write_all(data.as_bytes())
 }
 
@@ -117,10 +211,10 @@ pub fn serve(
     app: Option<&Mutex<Engine>>,
     remote: Option<&str>,
 ) -> io::Result<()> {
-    let timeout = Some(Duration::from_secs(5));
-    socket.set_read_timeout(timeout)?;
-    socket.set_write_timeout(timeout)?;
-    let Some(request) = parse_at(BufReader::new(&socket), socket.local_addr()?.port()) else {
+    let Some(request) = parse_at(
+        BufReader::new(Deadline::new(&socket)),
+        socket.local_addr()?.port(),
+    ) else {
         return reply(
             socket,
             "400 Bad Request",
@@ -208,6 +302,48 @@ mod tests {
         ] {
             assert!(parse(bad.as_bytes()).is_none());
         }
+    }
+    #[test]
+    fn protocol_requires_one_unambiguous_request() {
+        let valid = post().replace(
+            "Content-Length",
+            "Content-Type: text/plain;charset=UTF-8\r\nContent-Length",
+        );
+        assert!(parse(valid.as_bytes()).is_some());
+        for bad in [
+            valid.replace("text/plain;charset=UTF-8", "application/json"),
+            valid.replace("text/plain;charset=UTF-8", "text/plain; charset=utf-16"),
+            valid.replace("Length: 5", "Length: +5"),
+            valid.replace("Host:", "Host :"),
+            valid.replace("Origin:", "Host: localhost:4141\r\nOrigin:"),
+            valid.replace("Origin:", "Content-Encoding: gzip\r\nOrigin:"),
+            valid.replace("Origin:", "Expect: 100-continue\r\nOrigin:"),
+            valid.replace("Origin:", "X: one\ntwo\r\nOrigin:"),
+            valid.replace("Origin:", &format!("{}Origin:", "X-T: a\r\n".repeat(65))),
+        ] {
+            assert!(parse(bad.as_bytes()).is_none());
+        }
+        assert!(
+            parse(
+                b"GET / HTTP/1.1\r\nHost: localhost:4141\r\nContent-Length: 1\r\n\r\nx".as_slice()
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn header_count_and_bytes_are_bounded_independently() {
+        let mut valid = String::from("GET / HTTP/1.1\r\nHost: localhost:4141\r\n");
+        for i in 0..63 {
+            valid.push_str(&format!("X-{i}: ok\r\n"));
+        }
+        assert!(parse(format!("{valid}\r\n").as_bytes()).is_some());
+        assert!(parse(format!("{valid}Another: ok\r\n\r\n").as_bytes()).is_none());
+        let oversized = post().replace(
+            "Origin:",
+            &format!("Extra: {}\r\nOrigin:", "a".repeat(8192)),
+        );
+        assert!(parse(oversized.as_bytes()).is_none());
     }
     #[test]
     fn serves_only_embedded_assets() {

@@ -321,7 +321,7 @@ async function main() {
     await room(owner, 'Переговорная').waitFor()
     await click(owner, 'invite')
     await click(owner, 'newInvite')
-    const code = await owner.locator('[data-code]').first().getAttribute('data-code')
+    const code = await owner.locator('.invite-code input').first().inputValue()
     assert.ok(code)
     await owner.keyboard.press('Escape')
     const peer = await open(await profile(true),'Борис')

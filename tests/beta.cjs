@@ -16,10 +16,10 @@ assert.equal(path.dirname(target), root)
 assert.equal(path.dirname(exe), path.join(target, 'debug'))
 const host = 'http://127.0.0.1:4141'
 const api = 'http://127.0.0.1:47831/mortcord/v1'
-const version = '0.6.0'
+const version = '0.6.1'
 const hash = text => createHash('sha256').update(text, 'ascii').digest('hex')
 const random = size => randomBytes(size).toString('hex')
-const assets = new Set(['index.html', 'app.js', 'profile.js', 'icons.js', 'voice.js', 'sealed.js','mic.js','audio.js','settings.css','updates.js',
+const assets = new Set(['index.html', 'app.js', 'profile.js', 'protocol.js', 'icons.js', 'voice.js', 'sealed.js','mic.js','audio.js','settings.css','updates.js',
   'style.css', 'setup.css', 'roles.js', 'roles.css', 'mark.svg', 'files.js', 'horizon.svg'])
 const errors = []
 const requests = []
@@ -31,8 +31,10 @@ let corruptChunk=false
 function proxy(method, auth, body) {
   assert.ok(server && server.exitCode === null && server.signalCode === null)
   const headers = { origin:host, 'x-forwarded-proto':'https', 'x-forwarded-for':'192.0.2.1' }
-  if (method === 'OPTIONS') headers['access-control-request-method'] = 'POST'
-  else Object.assign(headers, {'x-mortcord':auth, 'content-length':body.length})
+  if (method === 'OPTIONS') Object.assign(headers,{
+    'access-control-request-method':'POST','access-control-request-headers':'x-mortcord'
+  })
+  else Object.assign(headers, {'x-mortcord':auth, 'content-length':body.length,'content-type':'text/plain;charset=UTF-8'})
   return new Promise((resolve,reject) => {
     const request = http.request(api, { method, headers, agent:false }, response => {
       const data = []
@@ -143,6 +145,8 @@ async function scenario(browser, owner, member) {
   const cors = await proxy('OPTIONS', null, Buffer.alloc(0))
   assert.equal(cors.status, 204)
   assert.equal(cors.headers['access-control-allow-origin'], host)
+  assert.equal(cors.headers['access-control-max-age'],'300')
+  assert.equal(cors.headers['content-length'],undefined)
   assert.equal(cors.headers['x-mortcord-version'], version)
   await call(member,400,'start','Без приглашения')
   assert.equal((await call(member,200,'state')).requiresInvite,true)
@@ -164,9 +168,13 @@ async function scenario(browser, owner, member) {
   await click(a,'invite')
   assert.ok(await a.locator('#singleInvite').isChecked())
   await click(a,'newInvite')
-  const invitation = await a.locator('dialog [data-action=copy][data-code]').getAttribute('data-code')
+  await a.evaluate(()=>Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>{window.testCopy=text}}}))
+  await a.locator('dialog [data-action=copy]').click()
+  const invitation = await a.evaluate(()=>window.testCopy)
   assert.ok(/^[a-f0-9]{32}\.[a-f0-9]{64}$/.test(invitation))
   const [code, key] = invitation.split('.')
+  assert.ok(!(await a.locator('dialog').innerHTML()).includes(key))
+  assert.ok(!(await a.locator('.invite-code input').inputValue()).includes(key))
   await a.keyboard.press('Escape')
   const b = await client(browser,member)
   await b.fill('#nickname','Борис')

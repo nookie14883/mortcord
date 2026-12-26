@@ -2,9 +2,10 @@ import {icon} from './icons.js'
 import {createVoice} from './voice.js'
 import {identity,randomHex,prepareAvatar} from './profile.js'
 import {keyring} from './sealed.js'
+import {checkState,readPayload} from './protocol.js'
 import {audioControls} from './audio.js'
 import {releaseCenter} from './updates.js'
-import {attachment,fileCard,fileControls} from './files.js'
+import {attachment,fileCard,fileControls,thumbnail} from './files.js'
 import {access,roleControls,roleName} from './roles.js'
 
 const $ = s => document.querySelector(s)
@@ -69,6 +70,7 @@ async function sha256(value) {
 }
 function api(op,...args) {
   async function request() {
+    if(args.some(v=>String(v).includes('\0'))) throw new Error('В поле есть недопустимый символ.')
     if(ring && op==='state' && snapshot) args.push('if-'+snapshot.hash)
     const response = await fetch(client.api, {
       redirect:'error', credentials:'omit', referrerPolicy:'no-referrer',
@@ -79,14 +81,22 @@ function api(op,...args) {
       const version=response.headers.get('X-Mortcord-Version')
       updates.observe(version)
     }
-    const raw = await response.text()
-    const data = JSON.parse(raw)
-    if (!response.ok) throw new Error(data.error||'Запрос отклонён')
+    const large=op==='state'||op==='start'
+    const raw=ring?await readPayload(response,large?3*1024*1024:128*1024):await response.text()
+    let data
+    try {data=JSON.parse(raw)} catch {throw new Error('Ответ Mortcord повреждён.')}
+    if (!response.ok) throw new Error(typeof data?.error==='string'?data.error.slice(0,256):'Запрос отклонён')
     if(ring && op==='state') {
-      if(data.same && snapshot) return snapshot.data
+      if(data?.same===true && snapshot && Object.keys(data).length===1) return snapshot.data
+      checkState(data)
+      for(const u of data.users??[]) if(u.avatar) u.avatar=thumbnail(u.avatar,96)
+      for(const s of data.servers??[]) if(s.avatar) s.avatar=thumbnail(s.avatar,192)
       await ring.read(data)
       snapshot={data,hash:await sha256(raw)}
-    } else if(ring && !op.startsWith('file_')) snapshot=null
+    } else if(ring && !op.startsWith('file_')) {
+      if(op==='start') checkState(data)
+      snapshot=null
+    }
     return data
   }
   pending = pending.then(request,request)
@@ -329,9 +339,9 @@ async function refresh() {
     if(offline) notify('Снова в сети')
     offline=false
     if(state.me) voice.update(state.me,state.voice)
+    else if(voice.session || voice.connecting) voice.leave(true)
     if(changed) render()
-  } catch(e) {
-    if(!(e instanceof TypeError && e.message.includes('fetch')) && e.name!=='TimeoutError') console.error(e)
+  } catch {
     if(!offline) notify('Нет связи с Mortcord. Повторяем подключение…')
     offline=true
     if(!state) {
@@ -367,9 +377,9 @@ function toggleSearch() {
     draft.focus()
   } else search.focus()
 }
+const inviteButtons=new WeakMap()
 function invitations(fresh) {
   const codes=server.invites.slice().sort((a,b)=>(b.code===fresh)-(a.code===fresh)||b.expires-a.expires)
-  const full=code=>escape(ring?ring.invite(server.id,code):code)
   modal('Приглашения',`<div class="invites">
     <p>${ring?'Передайте код лично. В нём есть ключ переписки. Отзыв кода закрывает новый вход, уже полученный ключ останется у участника.':'Передайте код участнику. Пока он работает только на этом компьютере.'}</p>
     <label class="privacy"><input type="checkbox" id="singleInvite" ${ring?'checked':''}>Только для одного человека</label>
@@ -377,13 +387,16 @@ function invitations(fresh) {
     <p role="alert" class="dialog-error"></p>
     ${codes.map(({code,expires,once})=>`<article>
       <div class="invite-code">
-        <input aria-label="Код приглашения" value="${full(code)}" readonly>
-        <button class="icon" data-action="copy" data-code="${full(code)}" aria-label="Скопировать код">${icon('copy')}</button>
+        <input aria-label="Код приглашения" value="${escape(ring?code.slice(0,4)+' ···· ····':code)}" autocomplete="off" readonly>
+        <button class="icon" data-action="copy" aria-label="Скопировать код">${icon('copy')}</button>
       </div>
       <footer><span>${once?'Одноразовый · ':''}${expires?'До '+new Date(expires*1000).toLocaleString('ru-RU',{dateStyle:'short',timeStyle:'short'}):'Бессрочный'}</span>
-        <button data-action="revoke" data-id="${escape(code)}">Отозвать</button></footer>
+        <button data-action="revoke">Отозвать</button></footer>
     </article>`).join('')}
   </div>`)
+  dialog.querySelectorAll('.invites article').forEach((row,i)=>{
+    for(const button of row.querySelectorAll('button')) inviteButtons.set(button,codes[i].code)
+  })
 }
 function avatarDialog(personal=false) {
   const target=personal?users.get(state.me):server
@@ -487,7 +500,10 @@ async function action(button) {
     case 'create':
       modal('Новый сервер', input('Название сервера','Например, Смена')+'<p>Сразу появятся текстовый канал #общий и голосовое Лобби.</p>','create','Создать сервер')
       break
-    case 'join': modal('Войти на сервер',input('Код приглашения','Код от владельца','',ring?97:64),'join','Войти'); break
+    case 'join':
+      modal('Войти на сервер',input('Код приглашения','Код от владельца','',ring?97:64),'join','Войти')
+      if(ring) $('#edit input').type='password'
+      break
     case 'channel':
       modal('Новый канал',`<div class="type">
         <label><input type="radio" name="kind" value="text" ${id==='text'?'checked':''}>${icon('hash')} Текстовый</label>
@@ -516,7 +532,8 @@ async function action(button) {
     case 'newInvite':
     case 'revoke': {
       const create=a==='newInvite'
-      const code=create?randomHex(16):id
+      const code=create?randomHex(16):inviteButtons.get(button)
+      if(!code) return
       const current=serverId
       button.disabled=true
       try {
@@ -531,10 +548,21 @@ async function action(button) {
       }
       break
     }
-    case 'copy':
-      try { await navigator.clipboard.writeText(button.dataset.code); button.innerHTML=icon('check') }
-      catch { button.parentElement.querySelector('input').select() }
+    case 'copy': {
+      const code=inviteButtons.get(button)
+      if(!code || !rights.allowed('invite') || !server.invites.some(t=>t.code===code)) return invitations()
+      // Собираем полное приглашение только в момент копирования.
+      const full=ring?ring.invite(server.id,code):code
+      try { await navigator.clipboard.writeText(full); button.innerHTML=icon('check') }
+      catch {
+        if(!button.isConnected || !dialog.open) return
+        const field=button.parentElement.querySelector('input')
+        field.value=full
+        field.onblur=()=>{field.value=field.defaultValue}
+        field.select()
+      }
       break
+    }
     case 'roles': roles.list(); break
     case 'newRole': roles.editor(); break
     case 'editRole': roles.editor(id); break

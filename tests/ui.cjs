@@ -29,7 +29,14 @@ async function checkUpdates(p,scope) {
   await p.locator('#dialog').waitFor({state:'hidden'})
 }
 async function start(p, name, suffix = '/') {
-  await p.goto(host + suffix)
+  const headers=(await p.goto(host + suffix)).headers()
+  assert.equal(headers['cache-control'],'no-store')
+  assert.equal(headers['referrer-policy'],'no-referrer')
+  const csp=headers['content-security-policy']
+  for(const policy of ["default-src 'none'","script-src 'self'","frame-ancestors 'none'","form-action 'none'"]) {
+    assert.ok(csp.includes(policy))
+  }
+  assert.doesNotMatch(csp,/unsafe-inline|unsafe-eval/)
   await checkUpdates(p,'#start-tools')
   await enter(p.locator('#welcome input[name=name]'), name)
   await p.locator('#home').waitFor()
@@ -111,14 +118,14 @@ async function main() {
     await channel(page,'общий').click()
 
     await click(page,'invite')
-    const copy = page.locator('dialog [data-action=copy][data-code]')
+    const copy = page.locator('dialog .invite-code input')
     await click(page,'newInvite')
-    const revoked = await copy.getAttribute('data-code')
+    const revoked = await copy.inputValue()
     assert.equal(revoked.length,32)
     await click(page,'revoke')
     await copy.waitFor({state:'detached'})
     await click(page,'newInvite')
-    const code = await copy.getAttribute('data-code')
+    const code = await copy.inputValue()
     assert.equal(code.length,32)
     assert.notEqual(code,revoked)
     await page.keyboard.press('Escape')
