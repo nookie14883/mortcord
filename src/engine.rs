@@ -311,7 +311,7 @@ fn check_fields(op: &str, args: &[&str]) -> Result<(), String> {
             ("user_avatar", 0) => PROFILE_AVATAR,
             ("send", 1) => BETA_MESSAGE_BYTES,
             ("file_put", 4) => 44 * 1024,
-            ("voice_signal", 2) => 16 * 1024,
+            ("voice_signal", 2) | ("voice_media", 3) => 16 * 1024,
             _ => 256,
         };
         if arg.len() > max {
@@ -696,7 +696,9 @@ impl Engine {
                 _ => Err(DENIED.into()),
             };
         };
-        self.users.get_mut(&me).unwrap().seen = Some(Instant::now());
+        if !matches!(op, "voice_media" | "voice_fallback") {
+            self.users.get_mut(&me).unwrap().seen = Some(Instant::now());
+        }
         match (op, args) {
             ("start", _) => Ok(self.state(me, None, time)),
             // Аргумент с постоянным кодом допустим лишь при чтении старого журнала.
@@ -707,21 +709,31 @@ impl Engine {
                 Ok(self.state(me, session, time))
             }
             ("voice_leave", [] | [_]) => self.voice.execute(me, op, args),
-            ("voice_join", [channel] | [channel, "v2"]) => {
+            ("voice_join", [channel] | [channel, "v2"] | [channel, "v3", _]) => {
                 let (i, _) = self.allowed(me, id(channel)?, ChannelAccess::JoinVoice)?;
-                self.voice.join(
-                    me,
-                    channel,
-                    args.len() == 2,
-                    self.servers[i].muted(me).voice,
-                )
+                let muted = self.servers[i].muted(me).voice;
+                if let Some(key) = args.get(2) {
+                    self.voice.join_v3(me, channel, muted, key)
+                } else {
+                    self.voice.join(me, channel, args.len() == 2, muted)
+                }
             }
-            ("voice_signal", [channel, to, _]) => {
+            ("voice_signal", [channel, to, _]) | ("voice_fallback", [channel, _, to, _]) => {
                 let channel = id(channel)?;
                 self.allowed(me, channel, ChannelAccess::JoinVoice)?;
                 self.allowed(id(to)?, channel, ChannelAccess::JoinVoice)?;
                 self.voice.execute(me, op, args)
             }
+            ("voice_media", [channel, _, _, _]) => {
+                let (i, j) = self.allowed(me, id(channel)?, ChannelAccess::JoinVoice)?;
+                let server = &self.servers[i];
+                self.voice.media(me, args, |uid| {
+                    (server.has(uid, P::Voice)
+                        && server.channels[j].visible(server.has(uid, P::Private)))
+                    .then(|| server.muted(uid).voice)
+                })
+            }
+            ("voice_media" | "voice_fallback", _) => Err(INVALID.into()),
             ("disconnect", [server, target]) => {
                 if let Some(beta) = &mut self.beta {
                     beta.admit(me, op)?;
@@ -2724,6 +2736,125 @@ mod tests {
                 .unwrap()
                 .contains(r#""avatar":null"#)
         );
+    }
+
+    #[test]
+    fn relay_mute_removes_pending_audio_and_cannot_be_changed_by_another_channel() {
+        let mut e = setup();
+        e.execute(B, "create_server", &["Личный"]).unwrap();
+        let key_a = format!("04{}", "aa".repeat(64));
+        let key_b = format!("04{}", "bb".repeat(64));
+        e.execute(A, "voice_join", &["9", "v3", &key_a]).unwrap();
+        e.execute(B, "voice_join", &["9", "v3", &key_b]).unwrap();
+        e.execute(A, "voice_fallback", &["9", "1", "8", "2"])
+            .unwrap();
+        let data = "A".repeat(40);
+        let outgoing = format!("1:{data}");
+        let incoming = format!("2:{data}");
+        e.execute(B, "voice_media", &["9", "2", "1", &outgoing])
+            .unwrap();
+        e.execute(A, "mute", &["2", "8", "voice", "1"]).unwrap();
+        assert_eq!(
+            e.execute(A, "voice_media", &["9", "1", "1", &incoming])
+                .unwrap(),
+            r#"{"frames":[]}"#
+        );
+
+        // Канал 11 тоже доступен участнику, но там нет мута и нет активной сессии.
+        for stale in [
+            ["11", "2", "2", ""],
+            ["11", "3", "2", ""],
+            ["9", "1", "2", ""],
+        ] {
+            assert!(e.execute(B, "voice_media", &stale).is_err());
+        }
+        assert!(
+            e.execute(A, "state", &["1"])
+                .unwrap()
+                .contains(r#""channel":9,"session":2,"muted":true"#)
+        );
+        let heard = e
+            .execute(B, "voice_media", &["9", "2", "2", &outgoing])
+            .unwrap();
+        assert!(heard.contains(&data));
+        e.execute(A, "mute", &["2", "8", "voice", "0"]).unwrap();
+        assert_eq!(
+            e.execute(A, "voice_media", &["9", "1", "2", ""]).unwrap(),
+            r#"{"frames":[]}"#
+        );
+        e.execute(B, "voice_media", &["9", "2", "3", &outgoing])
+            .unwrap();
+        assert!(
+            e.execute(A, "voice_media", &["9", "1", "3", ""])
+                .unwrap()
+                .contains(&data)
+        );
+        e.execute(A, "disconnect", &["2", "8"]).unwrap();
+        assert!(e.execute(B, "voice_media", &["9", "2", "4", ""]).is_err());
+        assert!(
+            e.execute(A, "voice_media", &["9", "1", "4", &incoming])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn relay_rechecks_private_access_and_never_enters_the_beta_journal() {
+        let path = temp_journal("relay");
+        let key_a = format!("04{}", "ab".repeat(64));
+        let key_b = format!("04{}", "cd".repeat(64));
+        let data = "D".repeat(2048);
+        let packet = format!("2:{data}");
+        {
+            let mut e = Engine::open_beta(&path, A).unwrap();
+            e.voice = Voice::default();
+            e.execute(A, "start", &["Лина"]).unwrap();
+            e.execute(A, "create_server", &["Команда"]).unwrap();
+            e.execute(A, "invite", &["2", CODE]).unwrap();
+            e.execute(B, "start", &["Тим", CODE]).unwrap();
+            e.execute(A, "create_channel", &["2", "voice", "Закрытый", "1"])
+                .unwrap();
+            assert!(e.execute(B, "voice_join", &["10", "v3", &key_b]).is_err());
+            e.execute(A, "role", &["2", "8", "admin"]).unwrap();
+            let remaining = e.journal.remaining;
+            e.execute(A, "voice_join", &["10", "v3", &key_a]).unwrap();
+            e.execute(B, "voice_join", &["10", "v3", &key_b]).unwrap();
+            let seen = e.users[&7].seen;
+            e.execute(A, "voice_fallback", &["10", "1", "8", "2"])
+                .unwrap();
+            e.execute(A, "voice_media", &["10", "1", "1", &packet])
+                .unwrap();
+            assert_eq!(e.users[&7].seen, seen);
+            assert!(
+                e.execute(B, "voice_media", &["10", "2", "1", ""])
+                    .unwrap()
+                    .contains(&data)
+            );
+            e.execute(A, "voice_media", &["10", "1", "2", &packet])
+                .unwrap();
+            assert_eq!(e.journal.remaining, remaining);
+            e.execute(A, "role", &["2", "8", "member"]).unwrap();
+            assert!(e.execute(B, "voice_media", &["10", "2", "2", ""]).is_err());
+            assert!(
+                e.execute(A, "voice_media", &["10", "1", "3", &packet])
+                    .is_err()
+            );
+            assert!(
+                e.execute(A, "voice_fallback", &["10", "1", "8", "2"])
+                    .is_err()
+            );
+            assert!(!e.execute(B, "state", &["2"]).unwrap().contains(&key_a));
+        }
+        let log = std::fs::read_to_string(&path).unwrap();
+        assert!(!log.contains(&key_a) && !log.contains(&key_b) && !log.contains(&data));
+        assert!(!log.contains("voice_media") && !log.contains("voice_fallback"));
+        assert!(
+            Engine::open_beta(&path, A)
+                .unwrap()
+                .voice
+                .active(7)
+                .is_none()
+        );
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

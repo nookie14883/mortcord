@@ -51,7 +51,10 @@ export function checkState(data) {
   }
   const voice=data.voice
   unique(voice?.members,64)
-  if(voice.members.some(m=>!rooms.get(m.channel)?.has(m.id) || !id(m.session) || typeof m.muted!=='boolean')
+  if((voice.relay!==undefined && typeof voice.relay!=='boolean')
+     || voice.members.some(m=>!rooms.get(m.channel)?.has(m.id) || !id(m.session) || typeof m.muted!=='boolean'
+       || (m.key!==undefined && (!string(m.key,130) || !/^04[0-9a-f]{128}$/.test(m.key)))
+       || (m.relay!==undefined && (typeof m.relay!=='boolean' || !m.key)))
      || !list(voice.signals,7) || voice.signals.some(s=>!id(s?.from) || !id(s.session) || !string(s.payload,16384))) throw invalid()
 }
 

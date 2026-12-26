@@ -395,6 +395,8 @@ async function main() {
     await Promise.all([owner, peer].map(waitForAudio))
     for (const page of [owner,peer]) {
       assert.equal(await page.evaluate(() => window.call.getConfiguration().iceServers.length), 0)
+      assert.equal(await page.locator('#call .relay-status').count(),0)
+      assert.equal(await page.evaluate(()=>window.mic.readyState),'live')
     }
     assert.equal(await otherTab.evaluate(() => !!window.mic), false)
     assert.equal(await otherTab.evaluate(() => window.cues.length), 0)

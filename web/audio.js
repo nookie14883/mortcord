@@ -271,7 +271,7 @@ export function audioControls(voice,dialog,modal,notify,network=()=>false) {
         <button type="button" class="secondary" id="cuePreview" title="Послушать звук входа" aria-label="Послушать звук входа">${icon('volume',18)}</button>
       </div>
       </fieldset>
-      ${network()?'<small>В звонке звук идёт напрямую. Ваш IP виден собеседникам и Google STUN.</small>':''}
+      ${network()?'<small>При прямом подключении собеседники и Google STUN видят ваш IP. Если связь не установится, зашифрованный звук пойдёт через Mortcord.</small>':''}
       <div id="micError" role="alert"></div>
       <footer><button id="micReset">Сбросить</button><button class="primary" data-action="close">Готово</button></footer>
     </section>`)

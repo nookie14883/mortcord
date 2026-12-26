@@ -193,6 +193,9 @@ async function protocol() {
   checkState({me:null,requiresInvite:true})
   const link={code:'a'.repeat(32),expires:0,once:true}
   valid.servers[0].invites.push(link)
+  valid.servers[0].channels.push({id:9,kind:'voice',name:'Лобби',messages:[]})
+  valid.voice.relay=true
+  valid.voice.members.push({id:7,channel:9,session:11,muted:false,key:'04'+'0'.repeat(128),relay:true})
   checkState(valid)
   for(const change of [
     v=>v.users.push(v.users[0]), v=>v.me=8,
@@ -203,7 +206,11 @@ async function protocol() {
     v=>v.servers[0].channels[0].messages[0].author=8,
     v=>v.servers[0].channels[0].messages[0].id='6',
     v=>v.servers[0].channels[0].messages[0].reactions=[{emoji:'🔥',count:'1'}],
-    v=>v.voice.members.push({id:7,channel:8,session:1,muted:false}),
+    v=>v.voice.members[0].channel=8,
+    v=>v.voice.relay='true',
+    v=>v.voice.members[0].relay=1,
+    v=>v.voice.members[0].key='04',
+    v=>delete v.voice.members[0].key,
     v=>v.voice.signals.push({from:7,session:1,payload:'x'.repeat(16385)}),
   ]) {
     const data=structuredClone(valid)

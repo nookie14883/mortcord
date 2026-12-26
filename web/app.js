@@ -18,7 +18,7 @@ const params = new URLSearchParams(location.search)
 const storage = 'mortcord.1.'
 let profile,client,ring
 const voice = createVoice(api, renderCall, notify, ()=>ring?
-  {iceServers:[{urls:'stun:stun.l.google.com:19302'}],iceTransportPolicy:'all'}:{iceServers:[]},storage)
+  {iceServers:[{urls:'stun:stun.l.google.com:19302'}],iceTransportPolicy:'all'}:{iceServers:[]},storage,exchangeVoice)
 const dialog = $('#dialog')
 const network=()=>Boolean(ring)
 const audio=audioControls(voice,dialog,modal,notify,network)
@@ -69,6 +69,22 @@ function applyTheme() {
   window.chrome?.webview?.postMessage('theme:'+theme)
 }
 applyTheme()
+
+// Audio batches have independent deadlines. They never invalidate the chat
+// snapshot or wait behind an attachment upload. The destination is fixed.
+async function exchangeVoice(channel,session,seq,packets,signal) {
+  const response=await fetch(client.api,{
+    redirect:'error', credentials:'omit', referrerPolicy:'no-referrer',
+    method:'POST', headers:{'X-Mortcord':profile.token},
+    body:['voice_media',channel,session,seq,packets].join('\0'),
+    signal:AbortSignal.any([signal,AbortSignal.timeout(1600)])
+  })
+  if(!response.ok) {
+    await response.body?.cancel()
+    throw Object.assign(new Error(),{status:response.status})
+  }
+  return JSON.parse(await readPayload(response,100*1024))
+}
 
 // Serialize requests so a state snapshot cannot overtake the client's own mutation.
 let pending = Promise.resolve()
@@ -200,6 +216,8 @@ function renderCall() {
   const active = voice.connecting || room
   put('#call',active?`<div class="call-name">${icon('volume',18)}<strong class="cut">${voice.connecting?'Подключение…':escape(room.name)}</strong>
     ${btn('leave','phone','Отключиться','','end')}</div>
+    ${voice.retry?'<button class="relay-status retry" data-action="retryVoice">Повторить подключение</button>':
+      voice.route?`<span class="relay-status" role="status">${escape(voice.route)}</span>`:''}
     ${room?`<div class="transmission" id="transmission"></div><div class="controls">
     ${voice.serverMuted?`<button class="icon off" disabled title="Микрофон отключён на сервере" aria-label="Микрофон отключён на сервере">${icon('muted')}</button>`:
       btn('mute',voice.muted||voice.deafened?'muted':'mic',voice.muted||voice.deafened?'Включить микрофон':'Отключить микрофон','',voice.muted||voice.deafened?'off':'')}
@@ -646,7 +664,11 @@ async function action(button) {
       break
     case 'voice':
       if(!rights.allowed('voice')) return notify('Голосовые каналы недоступны для вашей роли')
-      await voice.join(n)
+      await voice.join(n,state.voice.relay===true)
+      await refresh()
+      break
+    case 'retryVoice':
+      await voice.retryFailed()
       await refresh()
       break
     case 'mute': voice.toggleMute(); break

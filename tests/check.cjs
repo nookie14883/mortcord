@@ -55,11 +55,13 @@ async function test(script, args=[]) {
 
 async function run(){
   if(process.argv.includes('--voice')) return test('voice.cjs')
+  if(process.argv.includes('--relay')) return test('relay.cjs')
   const preview=process.argv.includes('--preview')?['--preview']:[]
   await test('motion.cjs',preview)
   if(process.argv.includes('--motion')) return
   await test('ui.cjs',preview)
   await test('roles.cjs')
   await test('voice.cjs')
+  await test('relay.cjs')
 }
 run().catch(e=>{console.error(e.message);process.exitCode=1})

@@ -16,11 +16,11 @@ assert.equal(path.dirname(target), root)
 assert.equal(path.dirname(exe), path.join(target, 'debug'))
 const host = 'http://127.0.0.1:4141'
 const api = 'http://127.0.0.1:47831/mortcord/v1'
-const version = '0.8.0'
+const version = '0.8.1'
 const hash = text => createHash('sha256').update(text, 'ascii').digest('hex')
 const random = size => randomBytes(size).toString('hex')
 const assets = new Set(['index.html', 'app.js', 'profile.js', 'protocol.js', 'icons.js', 'voice.js', 'sounds.js', 'sealed.js','mic.js','audio.js','settings.css','updates.js',
-  'style.css', 'setup.css', 'roles.js', 'roles.css', 'mark.svg', 'files.js', 'horizon.svg','timeline.js'])
+  'style.css', 'setup.css', 'roles.js', 'roles.css', 'mark.svg', 'files.js', 'horizon.svg','timeline.js','relay.js','codec.js'])
 const errors = []
 const requests = []
 let stage = 'Запуск тестового API'
@@ -309,6 +309,28 @@ async function scenario(browser, owner, member) {
   await call(owner,200,'role',joined.id,state.me,'member')
   await call(owner,200,'role_delete',joined.id,editor)
 
+  stage = 'Резервный голос в сетевом API'
+  const pubA='04'+random(64), pubB='04'+random(64)
+  const {session:alice}=await call(owner,200,'voice_join',voiceId,'v3',pubA)
+  const {session:boris}=await call(member,200,'voice_join',voiceId,'v3',pubB)
+  const unbound=await call(owner,200,'state')
+  assert.ok(unbound.voice.relay && unbound.voice.members.every(p=>!p.key))
+  const packet=randomBytes(384).toString('base64')
+  const poll=(who,status,session,n,packets='')=>call(who,status,'voice_media',voiceId,session,n,packets)
+  await poll(member,400,boris,1,alice+':'+packet)
+  await call(owner,200,'voice_fallback',voiceId,alice,state.me,boris)
+  const participants=(await call(member,200,'state',boris)).voice.members
+  assert.ok(participants.some(p=>p.session===alice && p.relay && p.key===pubA))
+  await poll(member,200,boris,2,alice+':'+packet)
+  assert.deepEqual((await poll(owner,200,alice,1)).frames,[{from:boris,seq:2,data:packet}])
+  await call(owner,200,'mute',joined.id,state.me,'voice','1')
+  await poll(member,200,boris,3,alice+':'+packet)
+  assert.deepEqual((await poll(owner,200,alice,2)).frames,[])
+  await call(owner,200,'disconnect',joined.id,state.me)
+  await poll(member,400,boris,4)
+  await call(owner,200,'mute',joined.id,state.me,'voice','0')
+  await call(owner,200,'voice_leave',alice)
+
   stage = 'Свой сервер второго профиля и разграничение видимости'
   await click(b,'create')
   const name='Сервер Бориса'
@@ -358,7 +380,7 @@ async function scenario(browser, owner, member) {
   await call(owner,400,'join_server',shared.code)
   assert.ok(requests.every(body=>!body.includes(key) && !body.includes(shared.key)))
   assert.deepEqual(errors,[])
-  return [...secrets,code,shared.code,shared.key,greeting]
+  return [...secrets,code,shared.code,shared.key,greeting,pubA,pubB,packet]
 }
 
 async function main() {
@@ -400,7 +422,7 @@ async function main() {
   stage = 'Защищённый журнал'
   const saved = fs.readFileSync(journal,'utf8')
   assert.ok(saved.length>0 && !secrets.some(value=>saved.includes(value)))
-  console.log('OK: регистрация, серверы, ссылки и отзыв, шифрование, журнал, вложения, роли и голосовой мут')
+  console.log('OK: регистрация, серверы, ссылки и отзыв, шифрование, журнал, вложения, роли, резервный голос и мут')
 }
 
 // Не выводим тела запросов и значения полей приглашения даже при сбое Playwright.

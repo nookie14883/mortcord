@@ -1,5 +1,6 @@
 import {createMic, SPEECH_POWER} from './mic.js';
 import {createSounds} from './sounds.js';
+import {voiceKeys, createRelay} from './relay.js';
 
 const MAX_SDP = 16 * 1024;
 const MAX_ROOM = 8;
@@ -79,12 +80,13 @@ function validSdp(sdp) {
 }
 
 // Optional config object or async provider, evaluated once per explicit join.
-export function createVoice(api, onChange, onError, config = {}, storagePrefix = 'mortcord.') {
+export function createVoice(api, onChange, onError, config = {}, storagePrefix = 'mortcord.', exchange) {
   const peers = new Map();
   const speakers = new Set();
   const samples = new Float32Array(2048);
   const speechEnergy = samples.length * SPEECH_POWER;
   let stream, session, timeout, options, selfId, meterTimer, generation = 0;
+  let relay;
   let lastPeerCue = -Infinity;
   const sounds = createSounds(storagePrefix);
   const capture = createMic(storagePrefix, () => voice.connecting || voice.channelId !== null, message => {
@@ -96,9 +98,17 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
     mic: capture.mic,
     channelId: null, connecting: false, muted: false, deafened: false, serverMuted: false,
     get session() { return session ?? null; },
+    get retry() { return [...peers.values()].some(p => p.failed && p.key); },
+    get route() {
+      const all = [...peers.values()];
+      if (all.some(p => p.failed)) return 'Нет связи · обновите оба клиента';
+      if (all.some(p => p.relay && !p.route)) return 'Подключаем через сервер…';
+      if (all.some(p => p.route)) return relay.healthy ? 'Через сервер' : 'Восстанавливаем связь…';
+      return '';
+    },
     speaking: id => speakers.has(Number(id)),
     onSpeakingChange: null,
-    join, leave, update,
+    join, leave, update, retryFailed,
     toggleMute() {
       if (voice.serverMuted) return;
       voice.muted = !(voice.muted || voice.deafened);
@@ -114,10 +124,17 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
     },
   };
 
+  function syncPeer(peer) {
+    const silent = voice.deafened || peer.serverMuted;
+    if (peer.audio) peer.audio.muted = silent;
+    if (peer.track) peer.track.enabled = !peer.serverMuted;
+    peer.route?.mute(silent);
+  }
+
   function syncAudio() {
     // Keep the send track disabled up to the first matching server snapshot.
     capture.allow(!!selfId && !voice.serverMuted && !voice.muted && !voice.deafened);
-    for (const peer of peers.values()) peer.audio.muted = voice.deafened || peer.serverMuted;
+    for (const peer of peers.values()) syncPeer(peer);
     syncMeters();
     onChange();
   }
@@ -137,7 +154,7 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
     const now = performance.now();
     for (const peer of peers.values()) {
       if (!peer.meter || peer.serverMuted) continue;
-      if (peer.pc.connectionState !== 'connected' || peer.track.muted || peer.track.readyState !== 'live') {
+      if (!peer.route && (peer.pc.connectionState !== 'connected' || peer.track.muted || peer.track.readyState !== 'live')) {
         peer.until = 0;
       } else {
         peer.meter.getFloatTimeDomainData(samples);
@@ -162,7 +179,7 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
     let active = false;
     const visible = !voice.deafened && !document.hidden;
     for (const peer of peers.values()) {
-      if (visible && peer.meter && !peer.serverMuted && peer.pc.connectionState === 'connected') active = true;
+      if (visible && peer.meter && !peer.serverMuted && (peer.route || peer.pc.connectionState === 'connected')) active = true;
       else {
         peer.until = 0;
         highlight(peer.id, false);
@@ -197,10 +214,14 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
     peer.source?.disconnect();
     peer.meter?.disconnect();
     peer.meter = peer.source = peer.track = null;
-    pc.onconnectionstatechange = pc.ontrack = null;
-    pc.close();
-    audio.pause();
-    audio.srcObject = null;
+    if (pc) {
+      pc.onconnectionstatechange = pc.ontrack = null;
+      pc.close();
+      audio?.pause();
+      if (audio) audio.srcObject = null;
+    }
+    peer.route?.close();
+    peer.route = null;
     highlight(peer.id, false);
     syncMeters();
   }
@@ -210,12 +231,15 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
     peers.delete(id);
     if (notify && peer.connected && !peer.failed) peerCue('peerOut');
     dispose(peer);
+    if (notify) onChange();
   }
 
   function reset(notify = false) {
     generation++;
     clearTimeout(timeout);
     for (const id of peers.keys()) closePeer(id);
+    relay?.close();
+    relay = null;
     const tail = notify && session && !voice.deafened ? sounds.play(capture.context, 'leave') : null;
     capture.stop(tail);
     highlight(selfId, false);
@@ -237,16 +261,20 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
     return endSession(previous);
   }
 
-  async function join(channelId) {
+  async function join(channelId, supported = false) {
     if (!validId(channelId)) return onError('Неверный голосовой канал.');
-    if (voice.connecting || voice.channelId === channelId) return;
+    if (voice.connecting) return;
+    if (voice.channelId === channelId) {
+      if (voice.retry) return retryFailed();
+      if (!peers.size || [...peers.values()].some(p => !p.failed)) return;
+    }
     endSession(session);
     reset();
     const attempt = generation;
     voice.connecting = true;
     onChange();
     try {
-      if (!navigator.mediaDevices?.getUserMedia || !window.RTCPeerConnection) {
+      if (!navigator.mediaDevices?.getUserMedia || (!window.RTCPeerConnection && !supported)) {
         throw new Error('Для голосовых каналов нужен браузер с WebRTC и доступ через localhost или HTTPS.');
       }
       let ice;
@@ -261,10 +289,15 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
       if (attempt !== generation || !processed) return;
       stream = processed;
       watchdog();
-      const joined = await api('voice_join', channelId, 'v2');
+      const keys = supported && exchange ? await voiceKeys() : null;
+      if (attempt !== generation) return;
+      if (!keys && !window.RTCPeerConnection) throw new Error('Для звонков обновите WebView2.');
+      const joined = await api('voice_join', channelId, ...(keys ? ['v3', keys.publicKey] : ['v2']));
       if (!validId(joined?.session)) throw new Error('Сервер не подтвердил голосовую сессию.');
       if (attempt !== generation) return endSession(joined.session);
       session = joined.session;
+      if (keys) relay = createRelay({session, channel:channelId, privateKey:keys.privateKey,
+        context:capture.context, stream, exchange, onStatus:onChange});
       voice.serverMuted = joined.muted !== false;
       // Joining as a listener never consents to opening the mic later.
       if (voice.serverMuted) voice.muted = true;
@@ -289,7 +322,7 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
     if (peers.get(id) !== peer || peer.failed) return;
     if (pc.iceGatheringState !== 'complete') {
       await new Promise(resolve => {
-        const timer = setTimeout(done, options?.iceServers.length ? 9000 : 3500);
+        const timer = setTimeout(done, peer.key ? 3000 : options?.iceServers.length ? 9000 : 3500);
         function done() {
           clearTimeout(timer);
           peer.finishIce = null;
@@ -310,59 +343,120 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
     await api('voice_signal', voice.channelId, id, payload);
   }
 
-  function connectionError(peer) {
+  function failed(peer, message) {
     if (peers.get(peer.id) !== peer || peer.failed) return;
     peer.failed = true;
     if (peer.connected) peerCue('peerOut');
     dispose(peer);
-    onError(options.iceTransportPolicy === 'relay'
-      ? 'Нет голосовой связи через TURN. Проверьте сервер и переподключитесь.'
-      : 'Нет голосовой связи с участником. Переподключитесь к каналу. Для другой сети может понадобиться TURN.');
+    onChange();
+    onError(message);
+  }
+
+  function retryFailed() {
+    for (const peer of [...peers.values()]) {
+      if (peer.failed && peer.key) fallback(peer, false);
+    }
+  }
+
+  function connectionError(peer, reason = 'Не удалось установить прямую связь.') {
+    if (peers.get(peer.id) !== peer || peer.failed || peer.relay) return;
+    if (peer.key) return fallback(peer, false);
+    failed(peer, reason + (relay ? ' Попросите собеседника обновить Mortcord и войти снова.'
+      : ' Проверьте обновления Mortcord и WebView2.'));
+  }
+
+  function watchAudio(peer, source) {
+    peer.source?.disconnect();
+    peer.meter?.disconnect();
+    peer.source = source;
+    peer.meter = capture.context.createAnalyser();
+    peer.meter.fftSize = samples.length;
+    source.connect(peer.meter);
+    syncMeters();
+  }
+
+  function connected(peer) {
+    clearTimeout(peer.timer);
+    if (!peer.connected && peer.session > session) peerCue('peerIn');
+    peer.connected = true;
+  }
+
+  async function fallback(previous, confirmed) {
+    const {id, key, session:remote, serverMuted} = previous;
+    if (!relay || !key || peers.get(id) !== previous) return;
+    // Replace the object as well as closing the PC. A late answer, timer or
+    // rejected play() from the previous route must not touch the new one.
+    const peer = {id, key, session:remote, serverMuted, relay:true,
+      connected:!previous.failed && previous.connected};
+    peers.set(id, peer);
+    dispose(previous);
+    onChange();
+    const current = () => peers.get(id) === peer && !peer.failed;
+    const codecError = () => failed(peer, 'Не удалось запустить звук. Проверьте WebView2 и повторите подключение.');
+    try {
+      if (!confirmed) {
+        try {
+          await api('voice_fallback', voice.channelId, session, id, remote);
+        } catch (error) {
+          // A lost response is safe to repeat for exactly the same two sessions.
+          if (!['TypeError','TimeoutError'].includes(error.name)) throw error;
+          await new Promise(resolve => setTimeout(resolve, 400));
+          if (!current()) return;
+          await api('voice_fallback', voice.channelId, session, id, remote);
+        }
+        if (!current()) return;
+      }
+      const route = await relay.add(remote, key, voice.deafened || peer.serverMuted, current, codecError);
+      if (!current()) return route?.close();
+      peer.route = route;
+      syncPeer(peer);
+      route.node.connect(capture.context.destination);
+      watchAudio(peer, route.node);
+      connected(peer);
+      onChange();
+    } catch {
+      failed(peer, 'Не удалось подключить звук через сервер. Нажмите «Повторить подключение».');
+    }
   }
 
   function connect(member) {
-    const pc = new RTCPeerConnection(options);
-    const audio = new Audio();
-    const peer = { id:member.id, session:member.session, serverMuted:member.muted !== false, pc, audio };
-    peer.timer = setTimeout(() => connectionError(peer), 25000);
+    const peer = {id:member.id, session:member.session, serverMuted:member.muted !== false,
+      key:relay && member.key};
     peers.set(peer.id, peer);
+    if (peer.key && member.relay) return fallback(peer, true);
+    try { peer.pc = new RTCPeerConnection(options); }
+    catch { return connectionError(peer, 'Не удалось запустить WebRTC.'); }
+    const pc = peer.pc;
+    const audio = peer.audio = new Audio();
+    peer.timer = setTimeout(() => connectionError(peer), peer.key ? 8500 : 25000);
     audio.muted = voice.deafened || peer.serverMuted;
     pc.ontrack = ({track}) => {
       if (track.kind !== 'audio' || peer.failed || peers.get(peer.id) !== peer) return;
       track.enabled = !peer.serverMuted;
       audio.srcObject = new MediaStream([track]);
-      audio.play().catch(() => connectionError(peer));
+      audio.play().catch(() => connectionError(peer, 'Не удалось воспроизвести звук.'));
       peer.track = track;
-      peer.source?.disconnect();
-      peer.source = capture.context.createMediaStreamSource(audio.srcObject);
-      peer.meter = capture.context.createAnalyser();
-      peer.meter.fftSize = samples.length;
-      peer.source.connect(peer.meter);
-      syncMeters();
+      watchAudio(peer, capture.context.createMediaStreamSource(audio.srcObject));
     };
     pc.onconnectionstatechange = () => {
-      if (pc.connectionState === 'connected') {
-        clearTimeout(peer.timer);
-        // A new arrival should not hear a cue for everyone already in the room.
-        if (!peer.connected && member.session > session) peerCue('peerIn');
-        peer.connected = true;
-      }
+      if (pc.connectionState === 'connected') connected(peer);
       if (pc.connectionState === 'disconnected') {
         clearTimeout(peer.timer);
-        peer.timer = setTimeout(() => connectionError(peer), 10000);
+        peer.timer = setTimeout(() => connectionError(peer), peer.key ? 3500 : 10000);
       }
       if (pc.connectionState === 'failed') connectionError(peer);
       else syncMeters();
     };
     pc.addTrack(stream.getAudioTracks()[0], stream);
     // The earlier session always offers. This avoids simultaneous negotiation.
-    if (session < peer.session) describe(peer).catch(() => connectionError(peer));
+    if (session < peer.session) describe(peer).catch(() =>
+      connectionError(peer, 'Не удалось отправить запрос на звонок.'));
   }
 
   async function receive(signal) {
     if (!validId(signal?.from) || typeof signal.payload !== 'string' || signal.payload.length > MAX_SDP) return;
     const peer = peers.get(signal.from);
-    if (!peer || peer.failed || peer.accepted || peer.session !== signal.session) return;
+    if (!peer || peer.failed || peer.relay || peer.accepted || peer.session !== signal.session) return;
     let message;
     try { message = JSON.parse(signal.payload); } catch { return; }
     if (message?.from !== peer.session || message?.to !== session) return;
@@ -378,7 +472,7 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
       await peer.pc.setRemoteDescription({type, sdp:filtered});
       if (answering && peers.get(peer.id) === peer) await describe(peer);
     } catch {
-      connectionError(peer);
+      connectionError(peer, 'Не удалось согласовать параметры звонка.');
     }
   }
 
@@ -408,14 +502,17 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
     const others = room.filter(m => m.id !== meId);
     for (const [id, peer] of peers) {
       const member = others.find(m => m.id === id && m.session === peer.session);
-      if (!member) closePeer(id, true);
-      else if (peer.serverMuted !== (member.muted !== false)) {
+      if (!member) {
+        closePeer(id, true);
+        continue;
+      }
+      if (peer.serverMuted !== (member.muted !== false)) {
         // Enforce moderation here even when a sender ignores their own mute.
         peer.serverMuted = member.muted !== false;
-        peer.audio.muted = voice.deafened || peer.serverMuted;
-        if (peer.track) peer.track.enabled = !peer.serverMuted;
+        syncPeer(peer);
         syncMeters();
       }
+      if (member.relay && !peer.relay && peer.key) fallback(peer, true);
     }
     try {
       for (const member of others) {

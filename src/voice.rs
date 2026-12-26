@@ -1,5 +1,8 @@
 //! Ephemeral WebRTC signalling. The engine checks membership and channel permissions.
+mod relay;
+
 use crate::quote;
+use relay::{MediaLimits, Relay};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -153,6 +156,7 @@ fn valid_signal(payload: &str, from: u64, to: u64) -> bool {
 pub struct Voice {
     peers: BTreeMap<u64, Peer>,
     joins: BTreeMap<u64, (Instant, u8)>,
+    media_limits: MediaLimits,
     next_session: u64,
 }
 
@@ -161,6 +165,7 @@ struct Peer {
     v2: bool,
     muted: bool,
     session: u64,
+    relay: Option<Relay>,
     last_seen: Instant,
     inbox: Vec<Signal>,
     // At most one offer and one answer per pair, even after draining the inbox.
@@ -201,12 +206,18 @@ impl Voice {
     }
 
     pub fn expire(&mut self) {
+        let now = Instant::now();
+        self.media_limits.expire(now);
         self.joins.retain(|_, (start, _)| start.elapsed() < WINDOW);
         let expired: Vec<_> = self
             .peers
-            .iter()
-            .filter(|(_, p)| p.last_seen.elapsed() >= TIMEOUT)
-            .map(|(&id, _)| id)
+            .iter_mut()
+            .filter_map(|(&id, p)| {
+                if let Some(relay) = &mut p.relay {
+                    relay.expire(now);
+                }
+                (now.duration_since(p.last_seen) >= TIMEOUT).then_some(id)
+            })
             .collect();
         for id in expired {
             self.leave(id);
@@ -218,9 +229,12 @@ impl Voice {
     }
 
     pub fn leave(&mut self, user: u64) {
-        if self.peers.remove(&user).is_some() {
+        if let Some(left) = self.peers.remove(&user) {
             for peer in self.peers.values_mut() {
                 peer.forget(user);
+                if let Some(relay) = &mut peer.relay {
+                    relay.forget(left.session);
+                }
             }
         }
     }
@@ -241,9 +255,16 @@ impl Voice {
             // Отзываем старые сигналы в обе стороны. После снятия мута такая
             // пара сможет заново обменяться SDP с теми же номерами сессий.
             let channel = peer.channel;
+            let session = peer.session;
             let mut older = Vec::new();
             for (&id, other) in &mut self.peers {
-                if other.channel == channel && !other.v2 {
+                if other.channel != channel {
+                    continue;
+                }
+                if let Some(relay) = &mut other.relay {
+                    relay.discard(session);
+                }
+                if !other.v2 {
                     other.forget(user);
                     older.push(id);
                 }
@@ -299,6 +320,7 @@ impl Voice {
                 v2,
                 muted,
                 session,
+                relay: None,
                 last_seen: Instant::now(),
                 inbox: Vec::new(),
                 received: BTreeSet::new(),
@@ -319,6 +341,9 @@ impl Voice {
                     self.leave(user);
                 }
                 Ok("{}".into())
+            }
+            ("voice_fallback", [channel, session, to, target]) => {
+                self.fallback(user, id(channel)?, id(session)?, id(to)?, id(target)?)
             }
             ("voice_signal", [channel, to, payload]) => {
                 let channel = id(channel)?;
@@ -368,8 +393,19 @@ impl Voice {
                     && viewer.is_none_or(|v| v.channel != p.channel || v.compatible(p))
             })
             .map(|(id, p)| {
+                let extra = match (viewer, &p.relay) {
+                    (Some(v), Some(other))
+                        if *id != user
+                            && v.channel == p.channel
+                            && session == Some(v.session)
+                            && v.relay.is_some() =>
+                    {
+                        other.member_fields(v.session)
+                    }
+                    _ => String::new(),
+                };
                 format!(
-                    r#"{{"id":{id},"channel":{},"session":{},"muted":{}}}"#,
+                    r#"{{"id":{id},"channel":{},"session":{},"muted":{}{extra}}}"#,
                     p.channel, p.session, p.muted
                 )
             })
@@ -394,7 +430,7 @@ impl Voice {
         }
         let requested = session.map_or_else(|| "null".into(), |id| id.to_string());
         format!(
-            r#"{{"members":[{members}],"signals":[{}],"requested":{requested}}}"#,
+            r#"{{"members":[{members}],"signals":[{}],"requested":{requested},"relay":true}}"#,
             signals.join(",")
         )
     }
@@ -473,7 +509,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             v.state(30, &[6], None),
-            r#"{"members":[],"signals":[],"requested":null}"#
+            r#"{"members":[],"signals":[],"requested":null,"relay":true}"#
         );
         assert!(!v.state(10, &[5], Some(1)).contains("offer"));
         assert!(!v.state(30, &[5], Some(2)).contains("offer"));

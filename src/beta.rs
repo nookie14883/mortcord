@@ -39,6 +39,7 @@ struct Window {
     normal: u32,
     registrations: u32,
     chunks: u32,
+    media: u32,
 }
 
 impl Window {
@@ -50,6 +51,7 @@ impl Window {
             normal: 0,
             registrations: 0,
             chunks: 0,
+            media: 0,
         }
     }
 }
@@ -120,6 +122,10 @@ impl Limits {
         let Some(row) = self.window(ip, now) else {
             return false;
         };
+        if matches!(op, "voice_media" | "voice_fallback") {
+            row.media = row.media.saturating_add(1);
+            return row.media <= 600;
+        }
         // 5 МиБ — 160 фрагментов. Передача не должна прерывать голос и опрос чата.
         if matches!(op, "file_put" | "file_get") {
             row.chunks = row.chunks.saturating_add(1);
@@ -418,6 +424,35 @@ mod tests {
         assert_eq!(limits.signup_delay(ip, now + HOUR), Some(1));
         assert_eq!(limits.signup_delay(ip, now + HOUR + HOUR), None);
         assert!(limits.signups.is_empty());
+    }
+
+    #[test]
+    fn relay_uses_a_separate_ip_quota_but_keeps_the_overall_post_limit() {
+        let mut limits = Limits::default();
+        let ip = "192.0.2.10".parse().unwrap();
+        let now = Instant::now();
+        let request = Head {
+            ip,
+            post: Some(("a".repeat(64), 15 * 1024)),
+        };
+        for _ in 0..600 {
+            assert!(limits.admit_head(&request, now));
+            assert!(limits.allow(ip, "voice_media", now));
+        }
+        assert!(!limits.allow("::ffff:192.0.2.10".parse().unwrap(), "voice_media", now));
+        assert!(!limits.allow(ip, "voice_fallback", now));
+        assert!(limits.allow("192.0.2.11".parse().unwrap(), "voice_media", now));
+        for _ in 0..180 {
+            assert!(limits.admit_head(&request, now));
+            assert!(limits.allow(ip, "state", now));
+        }
+        assert!(!limits.allow(ip, "state", now));
+        for _ in 0..40 {
+            assert!(limits.admit_head(&request, now));
+            assert!(limits.allow(ip, "file_put", now));
+        }
+        assert!(!limits.admit_head(&request, now));
+        assert!(limits.allow(ip, "voice_media", now + Duration::from_secs(10)));
     }
 
     #[test]
