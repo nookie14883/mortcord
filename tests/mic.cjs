@@ -111,16 +111,25 @@ async function checkFilter(browser,rate) {
   const result=await page.evaluate(async rate => {
     const url=URL.createObjectURL(await (await fetch('/mic.js')).blob())
     const length=rate*3
-    async function render(input,noise,calibrate=false) {
+    let ms=0, rendered=0
+    async function render(input,noise,calibrate=false,automatic=true) {
       const ctx=new OfflineAudioContext(1,length,rate)
       await ctx.audioWorklet.addModule(url)
-      const source=ctx.createBufferSource(), node=new AudioWorkletNode(ctx,'mortcord-mic')
+      // Offline rendering can finish before port messages arrive.
+      const source=ctx.createBufferSource(), node=new AudioWorkletNode(ctx,'mortcord-mic',{
+        processorOptions:{reset:true,enabled:true,automatic,gain:1,gainDb:0,threshold:-45,noise,calibrate},
+      })
+      let processorError
+      node.onprocessorerror = e => { processorError = e.message || 'Ошибка AudioWorklet' }
       source.buffer=ctx.createBuffer(1,length,rate)
       source.buffer.copyToChannel(input,0)
       source.connect(node).connect(ctx.destination)
-      node.port.postMessage({reset:true,enabled:true,automatic:true,gain:1,gainDb:0,threshold:-45,noise,calibrate})
       source.start()
-      return (await ctx.startRendering()).getChannelData(0)
+      const start=performance.now()
+      const buffer=await ctx.startRendering()
+      if (noise) { ms+=performance.now()-start; rendered+=buffer.duration }
+      if (processorError) throw Error(processorError)
+      return buffer.getChannelData(0)
     }
     function rms(samples,start,end,reference) {
       let sum=0
@@ -150,18 +159,38 @@ async function checkFilter(browser,rate) {
     }
     const baseline=await render(mixed,false), filtered=await render(mixed,true)
     const speech=await render(clean,true), auto=await render(adapt,true,true)
+    // Низкочастотный фон вентилятора выше ручного порога, гул и шипение.
+    // В рации тракт открыт, так что закрытие порога не улучшит измерение.
+    const fan=new Float32Array(length), both=new Float32Array(length), soft=new Float32Array(length)
+    for(let i=0;i<length;i++) {
+      room=.984*room+.016*random()
+      fan[i]=room*.15+.006*sine(54*i/rate)+.001*random()
+      both[i]=fan[i]+clean[i]
+      soft[i]=clean[i]*.16
+    }
+    const floor=await render(fan,true), held=await render(fan,true,false,false)
+    const noisy=await render(both,true), quiet=await render(soft,true)
+    const mixedQuiet=await render(soft.map((x,i)=>x+fan[i]*.4),true)
     URL.revokeObjectURL(url)
     return {
       clicks:rms(baseline,0,.68), residual:rms(filtered,0,.68),
       speech:rms(speech,.74,2), onset:rms(speech,.74,.77),
       mixed:rms(baseline,.8,2,speech), reduced:rms(filtered,.8,2,speech),
       room:rms(auto,.4,.65), quiet:rms(auto,1.6,1.9), loud:rms(auto,2.4,2.95),
+      fan:rms(fan,.7,2.8), paused:rms(floor,.7,2.8), held:rms(held,.7,2.8),
+      underVoice:rms(noisy,.8,2,speech), soft:rms(quiet,.8,2), reference:rms(soft,.76,1.96),
+      quietError:rms(quiet,.8,2,speech.map(x=>x*.16)), msPerSecond:ms/rendered,
+      softInFan:rms(mixedQuiet,.8,2), softError:rms(mixedQuiet,.8,2,quiet),
     }
   },rate)
   console.log('RMS',rate,Object.fromEntries(Object.entries(result).map(([k,v])=>[k,+v.toFixed(5)])))
   assert.ok(result.clicks>.005 && result.residual<.00001,'Щелчки открыли микрофон')
   assert.ok(result.onset>.02 && result.speech>.05,'Потеряно начало фразы или голос')
-  assert.ok(result.reduced<result.mixed*.4,'Щелчки поверх речи почти не ослаблены')
+  assert.ok(result.reduced<result.mixed*.15,'Щелчки поверх речи почти не ослаблены')
+  assert.ok(result.paused<.00005 && result.held<result.fan*.2,'Постоянный фон в паузе или на рации')
+  assert.ok(result.underVoice<result.fan*.75,'Фон поверх речи или искажения голоса')
+  assert.ok(result.quietError<result.reference*.05,'Потеря тихой речи')
+  assert.ok(result.softInFan>result.reference*.8 && result.softError<result.reference*.4,'Потеря тихой речи на фоне вентилятора')
   assert.ok(result.room<.001 && result.quiet>.02 && result.loud>.06 && result.loud<.13,'Адаптация к фону и громкости')
   await page.close()
 }

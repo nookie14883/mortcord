@@ -97,7 +97,7 @@ export function management({context,dialog,modal,api,refresh,notify,escape,actio
       const r=access(current,state.me)
       heading=current.name
       if(r.allowed('invite')) rows+=item('invite','invite','Пригласить друзей')
-      if(r.allowed('avatar')) rows+=item('avatar','image','Изменить аватар')
+      if(r.allowed('avatar')) rows+=item('avatar','image','Изменить аватар')+item('serverBanner','cover','Изменить шапку')
       if(r.allowed('channels')) rows+=item('channel','hash','Создать канал','text')+item('section','folder','Создать раздел')
       if(admin(r)) rows+=item('magicSettings','magic','Магия')
       rows+=item('roles','shield','Роли и права')+item('leaveServer','logout','Покинуть сервер','',true)
@@ -106,12 +106,13 @@ export function management({context,dialog,modal,api,refresh,notify,escape,actio
       const person=server.members.find(m=>m.id===who)
       if(!users.has(who)) return
       heading=users.get(who).name
+      const inVoice=node.matches('.listener')
       if(who===state.me) {
         rows=item('profile','settings','Мой профиль')+item('userAvatar','image','Изменить аватар')+item('audio','audio','Микрофон и звук')
-        if(voice.channelId) rows+=item('mute','muted',voice.muted?'Включить микрофон':'Отключить микрофон')
+        if(inVoice && voice.channelId) rows+=item('mute','muted',voice.muted?'Включить микрофон':'Отключить микрофон')
       } else {
         const value=voice.volume(who)
-        rows=`<div class="listen">
+        if(inVoice) rows=`<div class="listen">
           <label for="listenVolume">${icon('volume',15)}Громкость</label>
           <output for="listenVolume">${value}%</output>
           <button type="button" class="listen-reset" aria-label="Вернуть 100%" title="Вернуть 100%">${icon('restore',14)}</button>
@@ -120,11 +121,11 @@ export function management({context,dialog,modal,api,refresh,notify,escape,actio
         if(person && rights.write) rows+=item('mention','mention','Упомянуть',who)
         if(person) rows+=item('member','people',person.canAssign?'Профиль и роль':'Профиль',who)
         if(person?.canMute) {
-          rows+=item('muteVoice','muted',person.voiceMuted?'Вернуть голос':'Отключить микрофон',who,false,person.voiceMuted)
+          if(inVoice) rows+=item('muteVoice','muted',person.voiceMuted?'Вернуть голос':'Отключить микрофон',who,false,person.voiceMuted)
           rows+=item('muteText','chatOff',person.textMuted?'Вернуть чат':'Запретить писать',who,false,person.textMuted)
         }
         if(person?.canKick) {
-          if(state.voice.members.some(p=>p.id===who && server.channels.some(c=>c.id===p.channel)))
+          if(inVoice)
             rows+=item('disconnect','phone','Отключить от голоса',who,true)
           rows+=item('kick','removeUser','Исключить с сервера',who,true)
         }
@@ -226,6 +227,44 @@ export function management({context,dialog,modal,api,refresh,notify,escape,actio
     target(id,server)
     edit().querySelector('.primary').classList.add('danger')
   }
+  // Отдельное сохранение интервала не затрагивает черновик названия и прав.
+  function slowSettings(c) {
+    const choices=[0,5,10,15,30,60,120,300,600]
+    if(!choices.includes(c.slowMode)) return
+    const label=n=>!n?'Выкл.':n<60?n+' с':n/60+' мин'
+    const form=document.createElement('form')
+    form.id='slowModeForm'
+    form.innerHTML=`<details><summary>${icon('clock',17)}Медленный режим
+      <strong>${label(c.slowMode)}</strong>${icon('down',15)}</summary>
+      <p>Пауза между сообщениями одного участника. Для владельца и админов ограничение не действует.</p>
+      <div><select aria-label="Интервал между сообщениями" name="slowMode">
+      ${choices.map(n=>`<option value="${n}" ${c.slowMode===n?'selected':''}>${label(n)}</option>`).join('')}
+      </select><button type="submit" disabled>Применить</button></div>
+      <output role="status"></output></details>`
+    edit().before(form)
+    const select=form.elements.slowMode, button=form.querySelector('button'), status=form.querySelector('output')
+    let active=c.slowMode
+    select.onchange=()=>{
+      status.textContent=''
+      button.disabled=Number(select.value)===active
+    }
+    form.onsubmit=async e=>{
+      e.preventDefault()
+      e.stopPropagation()
+      if(button.disabled)return
+      button.disabled=select.disabled=true
+      try {
+        await api('slow_mode',c.id,select.value)
+        active=Number(select.value)
+        form.querySelector('strong').textContent=label(active)
+        status.textContent=active?'Интервал сохранён':'Медленный режим выключен'
+        await refresh()
+      } catch(error) {
+        status.textContent=error.message
+        button.disabled=false
+      } finally {select.disabled=false}
+    }
+  }
   function channel(id,kind='text',access=false,group=0) {
     const {server,rights}=context()
     const c=server.channels.find(c=>c.id===id)
@@ -257,6 +296,7 @@ export function management({context,dialog,modal,api,refresh,notify,escape,actio
     const form=edit()
     target(id,server)
     form.dataset.kind=kind
+    if(c && kind==='text' && admin(rights)) slowSettings(c)
     form.onchange=()=>{
       const use=form.querySelector('fieldset:last-of-type legend')
       if(use) use.textContent=form.elements.kind.value==='voice'?'Кто может подключиться':'Кто может писать'

@@ -16,12 +16,12 @@ assert.equal(path.dirname(target), root)
 assert.equal(path.dirname(exe), path.join(target, 'debug'))
 const host = 'http://127.0.0.1:4141'
 const api = 'http://127.0.0.1:47831/mortcord/v1'
-const version = '0.10.0'
+const version = '0.11.0'
 const hash = text => createHash('sha256').update(text, 'ascii').digest('hex')
 const random = size => randomBytes(size).toString('hex')
 const assets = new Set(['index.html', 'app.js', 'profile.js', 'protocol.js', 'icons.js', 'voice.js', 'sounds.js', 'sealed.js','mic.js','audio.js','settings.css','updates.js','manage.js','manage.css','invitations.js',
   'style.css', 'setup.css', 'roles.js', 'roles.css', 'mark.svg', 'files.js', 'horizon.svg','timeline.js','relay.js','codec.js',
-  'audio.css','video.js','video.css','mentions.js','mentions.css'])
+  'audio.css','video.js','video.css','mentions.js','mentions.css','replies.js','chat.css','cards.js','cards.css','banner.js'])
 const errors = []
 const requests = []
 let stage = 'Запуск тестового API'
@@ -103,6 +103,7 @@ async function client(browser, master) {
     const webview = new EventTarget()
     webview.postMessage = async request => {
       if(request==='identity:bind') window.testBound=true
+      if(request==='invites:enable') window.testLinks=true
       const data=['identity:','identity:bind'].includes(request)?identity:await window.testVault(request)
       if(data) queueMicrotask(()=>webview.dispatchEvent(new MessageEvent('message',{data})))
     }
@@ -159,6 +160,8 @@ async function client(browser, master) {
   page.on('pageerror', () => errors.push('Ошибка страницы'))
   await page.goto(host)
   await page.locator('#nickname').waitFor()
+  assert.ok(await page.evaluate(()=>window.testLinks))
+  assert.equal(await page.locator('[data-action=inviteHandler]').count(),0)
   assert.equal(releaseChecks,1)
   assert.equal(await page.locator('#updateBar').isVisible(),false)
   return page
@@ -166,7 +169,7 @@ async function client(browser, master) {
 
 const click = (p, action, id) => p.locator('[data-action="' + action + '"]'
   + (id ? '[data-id="' + id + '"]' : '')+':visible').first().click()
-const message = (p, text) => p.locator('#messages').getByText(text, {exact:true}).waitFor()
+const message = (p, text) => p.locator('#messages .text').filter({hasText:text}).waitFor()
 async function enter(p, selector, text) {
   const field = p.locator(selector)
   await field.fill(text)
@@ -237,6 +240,8 @@ async function invitationPage(browser) {
     assert.equal(page.url(),base)
     const open = page.getByRole('link',{name:'Открыть Mortcord'})
     assert.equal(await open.getAttribute('href'),'mortcord://join/#'+code+'.'+key)
+    assert.equal(await page.getByRole('link',{name:'Скачать для Windows'}).getAttribute('href'),
+      'https://github.com/nookie14883/mortcord/releases/latest/download/Mortcord-Windows-x64.zip')
     await page.locator('#copy').click()
     assert.equal(await page.evaluate(() => window.testCopy),link)
     assert.deepEqual(seen,[['',200],['?open.js',200]])
@@ -344,18 +349,28 @@ async function scenario(browser, owner, member) {
   await field.press('Enter')
   await message(b,first)
   assert.ok(requests.includes(['join_server',code].join('\0')))
+  stage='Статус отсутствия по сигналу Windows'
+  const idle=state=>b.evaluate(state=>window.chrome.webview.dispatchEvent(new MessageEvent('message',{data:'presence:'+state})),state)
+  await idle('idle')
+  await a.locator('#people .member').filter({hasText:'Борис'}).locator('.avatar i.away').waitFor()
+  await idle('active')
+  await a.locator('#people .member').filter({hasText:'Борис'}).locator('.avatar i.online').waitFor()
   const third=random(32)
   await call(third,200,'start','Другой пользователь')
   await call(third,400,'join_server',code)
   assert.equal(await b.locator('[data-action=invite]:visible').count(),0)
 
   stage = 'Ответ участника и повторное открытие профилей'
+  await b.locator('.message').filter({hasText:first}).hover()
+  await b.locator('.message [data-action=reply]').click()
+  await b.locator('#replying').waitFor()
   await enter(b,'#composer textarea',second)
   await message(a,second)
   await Promise.all([a.reload(), b.reload()])
   for (const p of [a,b]) {
     await message(p,first)
     await message(p,second)
+    await p.locator('.reply-link').filter({hasText:first}).waitFor()
     const storage = await p.evaluate(()=>JSON.stringify(localStorage))
     assert.ok(![owner,member,key,invitation].some(value=>storage.includes(value)))
   }
@@ -380,7 +395,7 @@ async function scenario(browser, owner, member) {
   await call(member,400,'invite',joined.id,random(16))
   await call(member,400,'send',chat.id,'Проверка отклонения незашифрованного текста')
   const data = JSON.stringify([state,await call(owner,200,'state'),requests])
-  const secrets = [owner,member,third,hash(owner),hash(member),hash(third),key,first,second]
+  const secrets = [owner,member,third,hash(owner),hash(member),hash(third),key,first,second,'mc-reply-1:']
   assert.ok(!secrets.some(value=>data.includes(value)))
   stage = 'Зашифрованное вложение и контроль целостности'
   const buffer=randomBytes(32768*2+9)

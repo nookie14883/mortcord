@@ -69,7 +69,7 @@ h2,strong,.meta button {font-family:var(--display);font-weight:700}
 .brand {display:flex;align-items:center;gap:9px;font:800 26px/1 var(--display);letter-spacing:-1.3px}
 .brand-row .icon,.brand-row img {display:none}
 .cover {margin:0 14px 4px;width:calc(100% - 28px);height:114px;flex:none;isolation:isolate;overflow:hidden;background:#272347;border-radius:15px;position:relative;align-items:end;justify-content:start;padding:14px;color:white;font:700 18px/1.22 var(--display)}
-.cover::before {content:"";position:absolute;inset:0;z-index:-1;background:linear-gradient(0deg,#0c082bfa,rgba(18,9,47,.66) 28%,transparent 73%),url(/horizon.svg) center/cover;transition:transform .42s var(--ease)}
+.cover::before {content:"";position:absolute;inset:0;z-index:-1;background:linear-gradient(0deg,#0c082bfa,rgba(18,9,47,.66) 28%,transparent 73%),var(--art,url(/horizon.svg)) center/cover;transition:transform .42s var(--ease)}
 .cover:hover::before {transform:scale(1.055)}
 .cover span {white-space:normal;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow-wrap:anywhere;text-align:left;text-shadow:0 1px 5px #0e072d}
 .cover svg {margin:0 0 1px auto}
@@ -131,7 +131,7 @@ h3 span {margin-left:4px;font-variant-numeric:tabular-nums}
 .topic {font-size:19px;min-width:0}
 .topic svg {color:var(--muted)}
 .tools {gap:14px}
-.find {color:var(--muted);background:var(--panel);font-size:13px;height:36px;padding:0 10px;width:190px;border:1px solid var(--line);border-radius:10px}
+.find {color:var(--muted);background:var(--panel);font-size:13px;height:36px;padding:0 10px;width:112px;border:1px solid var(--line);border-radius:10px}
 kbd {font:11px var(--body);border:1px solid var(--line);padding:1px 5px;border-radius:4px;margin-left:auto}
 .people-toggle {color:var(--accent)}
 #search,.code {display:flex;align-items:center;gap:15px;padding:10px var(--gutter)}

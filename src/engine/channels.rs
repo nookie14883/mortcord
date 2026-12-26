@@ -204,7 +204,7 @@ impl Server {
                 .channels
                 .iter()
                 .map(|c| {
-                    198 + (2 * c.name.len()).min(192)
+                    262 + (2 * c.name.len()).min(192)
                         + c.rules.view.budget()
                         + c.rules.use_roles.budget()
                 })

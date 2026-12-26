@@ -7,7 +7,7 @@ export function invitationsUI({dialog,modal,context,api,refresh,notify,escape}) 
   const codes=new WeakMap()
   const sent=new Set()
   const bridge=window.chrome?.webview
-  let queued,registration='disabled'
+  let queued
 
   function show(fresh) {
     const {server,ring,client}=context()
@@ -83,12 +83,6 @@ export function invitationsUI({dialog,modal,context,api,refresh,notify,escape}) 
     modal('Войти на сервер?',`<p>Вы открыли приглашение из браузера. После входа участники увидят ваш ник и аватар.</p>`,'join','Войти')
     $('#edit').invitation=parseInvite(link,true)
   }
-  function sync() {
-    const button=$('[data-action=inviteHandler]')
-    if(!button) return
-    button.setAttribute('aria-pressed',String(registration==='enabled'))
-    button.querySelector('small').textContent=registration==='enabled'?'Вкл.':'Выкл.'
-  }
   bridge?.addEventListener('message',({data})=>{
     if(typeof data!=='string') return
     if(data.startsWith('invite:mortcord://join/#')) {
@@ -96,15 +90,7 @@ export function invitationsUI({dialog,modal,context,api,refresh,notify,escape}) 
       queued=data.slice(7)
       pending()
     }
-    if(data.startsWith('invites:')) {
-      registration=data.slice(8)
-      sync()
-      if(['conflict','error'].includes(registration)) {
-        const msg=registration==='conflict'?'Ссылки уже открывает другая копия Mortcord.':'Не удалось настроить открытие ссылок.'
-        if($('#error')) $('#error').textContent=msg
-        else notify(msg)
-      }
-    }
+    if(data==='invites:error') notify('Не удалось настроить ссылки. Вставьте приглашение в «Войти на сервер».')
     if(data==='open:error') notify('Не удалось запустить браузер.')
   })
 
@@ -150,7 +136,6 @@ export function invitationsUI({dialog,modal,context,api,refresh,notify,escape}) 
     } while(Date.now()<end)
     throw new Error('Собеседники не ответили. Повторите поиск.')
   }
-  return {show,change,pending,grant,find,sync,
-    ready(){bridge?.postMessage('invites:ready');bridge?.postMessage('invites:status')},
-    toggle(){bridge?.postMessage(registration==='enabled'?'invites:disable':'invites:enable')}}
+  return {show,change,pending,grant,find,
+    ready(){bridge?.postMessage('invites:enable');bridge?.postMessage('invites:ready')}}
 }

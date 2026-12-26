@@ -1,3 +1,5 @@
+import {icon} from './icons.js';
+
 // One negotiated video slot per direct connection. No video enters the audio relay.
 export function videoCodecs() {
   try {
@@ -12,9 +14,74 @@ export function videoCodecs() {
 }
 
 const kinds = {
-  screen:{label:'Экран', width:1280, height:720, fps:15, bitrate:1200000},
+  screen:{label:'Экран'},
   camera:{label:'Камера', width:960, height:540, fps:24, bitrate:750000},
 };
+const resolutions = [
+  {width:854, height:480, label:'480p', bitrate:900000},
+  {width:1280, height:720, label:'720p', bitrate:1800000},
+  {width:1920, height:1080, label:'1080p', bitrate:3600000},
+  {width:2560, height:1440, label:'2K', bitrate:6000000},
+];
+const rates = [30,60,120];
+function profile(height, fps) {
+  const size = resolutions.find(item => item.height === height) || resolutions[1];
+  if (!rates.includes(fps)) fps = 30;
+  return {...size, fps, bitrate:Math.round(size.bitrate * Math.sqrt(fps / 30))};
+}
+
+// A mesh encodes one stream per listener. Don't capture frames that all
+// outgoing encoders would immediately discard.
+function meshLimit(count) {
+  if (count > 3) return profile(720,30);
+  if (count > 1) return profile(1080,60);
+  return profile(1440,120);
+}
+
+function choose(modal, key, count, start) {
+  let saved;
+  try { saved = JSON.parse(localStorage.getItem(key)); } catch {}
+  const current = profile(saved?.height, saved?.fps);
+  const limit = meshLimit(count);
+  const choice = (name, value, label, detail = '') => `<label>
+    <input type="radio" name="${name}" value="${value}" ${value === current[name] ? 'checked' : ''}>
+    <span>${label}${detail ? '<small>'+detail+'</small>' : ''}</span></label>`;
+  modal('Показ экрана', `<section id="screenOptions">
+    <fieldset><legend>Разрешение</legend><div class="screen-sizes">
+      ${resolutions.map(s => choice('height',s.height,s.label,s.width+'×'+s.height)).join('')}
+    </div></fieldset>
+    <fieldset><legend>Кадров в секунду</legend><div class="screen-rates">
+      ${rates.map(f => choice('fps',f,f+' FPS')).join('')}
+    </div></fieldset>
+    <p>${count > 1 ? 'Для этой группы до '+limit.label+' и '+limit.fps+' FPS. ' : ''}Реальное качество зависит от экрана, браузера, нагрузки и сети.</p>
+    <button type="button" class="primary" id="screenStart">${icon('screen',18)}Выбрать экран или окно</button>
+    <small>Без системного звука</small>
+  </section>`);
+  const panel = document.getElementById('screenOptions');
+  panel.querySelector('#screenStart').onclick = () => {
+    const value = name => Number(panel.querySelector('input[name="'+name+'"]:checked')?.value);
+    const settings = profile(value('height'), value('fps'));
+    try { localStorage.setItem(key, JSON.stringify({height:settings.height,fps:settings.fps})); } catch {}
+    panel.closest('dialog').close();
+    start(settings);
+  };
+}
+
+// Preserve aspect ratio and let a congested receiver step down independently.
+function limits(intent, stage) {
+  const {profile, targets, track} = intent, count = targets.length;
+  const source = track.getSettings?.() || {};
+  const camera = intent.kind === 'camera';
+  const total = camera ? 2400000 : 10000000;
+  const cap = Math.min(profile.bitrate, total / count);
+  const rate = Math.min(source.frameRate || Infinity, profile.fps);
+  const scale = Math.max(1, (source.height || 0) / profile.height, (source.width || 0) / profile.width);
+  return {
+    maxBitrate:Math.max(200000, Math.floor(cap * .62 ** stage)),
+    maxFramerate:Math.min(rate, Math.max(12, Math.round(rate / (2 ** stage)))),
+    scaleResolutionDownBy:scale * (stage > 1 ? 1.5 : 1),
+  };
+}
 const direct = peer => peer.v5 && !peer.failed && !peer.relay &&
   peer.pc?.connectionState === 'connected' && peer.slot?.currentDirection === 'sendrecv';
 
@@ -25,15 +92,16 @@ function player(track) {
   return video;
 }
 
-export function createVideo(peers, context, changed, notify) {
+export function createVideo(peers, context, changed, notify, storagePrefix = 'mortcord.') {
   const rail = document.getElementById('videos');
   const tiles = new Map();
   let sharing;
   const api = {
     name:() => 'Участник',
+    modal:null,
     get active() { return sharing?.live ? sharing.kind : null; },
     get pending() { return sharing && !sharing.live ? sharing.kind : null; },
-    toggle, stop, sync, receive, drop,
+    toggle:kind => toggle(kind), stop, sync, receive, drop,
     clear() {
       stop(true);
       for (const id of tiles.keys()) remove(id);
@@ -115,12 +183,13 @@ export function createVideo(peers, context, changed, notify) {
   }
 
   function stop(silent = false) {
+    document.getElementById('screenOptions')?.closest('dialog')?.close();
     const old = sharing;
     if (!old) return;
     sharing = null;
     old.track?.stop();
     remove(old.id);
-    for (const sender of old.senders) sender.replaceTrack(null).catch(() => {});
+    for (const sender of old.senders.keys()) sender.replaceTrack(null).catch(() => {});
     if (!silent) changed();
   }
 
@@ -130,11 +199,17 @@ export function createVideo(peers, context, changed, notify) {
   }
 
   function sync() {
+    const picker = document.getElementById('screenOptions');
+    if (picker && (context().muted || ![...peers.values()].some(direct))) picker.closest('dialog').close();
     if (sharing) {
       if (context().muted) cancel('Передача видео остановлена из-за ограничения на сервере.');
       else if ([...peers.values()].some(p => !sharing.room.has(p.session)))
         cancel('К звонку присоединился новый участник. Чтобы продолжить показ, включите его снова.');
       else if (!sharing.targets.some(direct)) cancel('Прямое соединение прервано. Видео остановлено.');
+      else if (sharing.live && sharing.kind === 'screen' && performance.now() >= sharing.nextCheck) {
+        sharing.nextCheck = performance.now() + 3200;
+        for (const [sender, state] of sharing.senders) monitor(sharing, sender, state);
+      }
     }
     for (const peer of peers.values()) {
       const track = peer.slot?.receiver.track;
@@ -166,20 +241,69 @@ export function createVideo(peers, context, changed, notify) {
       cancel('Нет собеседников с прямым соединением. Видео остановлено.');
   }
 
-  async function send(intent, peer, profile) {
+  function quality(intent) {
+    const tile = tiles.get(intent.id);
+    if (!tile || sharing !== intent) return;
+    const {width,height,frameRate} = intent.track.getSettings?.() || {};
+    const requested = intent.requested;
+    const source = width && height ? width+'×'+height+(frameRate?' · до '+Math.round(frameRate)+' к/с':'') : '';
+    const reports = [...intent.senders.values()].filter(state => direct(state.peer));
+    const outputs = reports.map(state => state.output).filter(Boolean);
+    const limited = requested.height > intent.profile.height || requested.fps > intent.profile.fps ||
+      reports.some(state => state.stage);
+    const suffix = outputs.length === 1 && reports.length === 1 ? outputs[0] : source;
+    const text = 'Вы · Экран' + (suffix ? ' · '+suffix : '');
+    if (tile.caption.textContent !== text) tile.caption.textContent = text;
+    tile.caption.title = ['Выбрано '+requested.width+'×'+requested.height+' · '+requested.fps+' к/с',
+      source && 'Захват '+source,
+      ...reports.map(state => state.output && api.name(state.peer.id)+' · '+state.output),
+      limited && 'Качество снижено для сохранения связи'].filter(Boolean).join('\n');
+    tile.caption.classList.toggle('limited', limited);
+  }
+
+  // Sample only on regular voice updates. Two bad intervals step down,
+  // four good intervals restore one step. No timer or capture restart.
+  async function monitor(intent, sender, state) {
+    if (state.busy || !direct(state.peer) || !sender.getStats) return;
+    state.busy = true;
+    try {
+      const report = await sender.getStats();
+      if (sharing !== intent || !direct(state.peer)) return;
+      const row = [...report.values()].find(r => r.type === 'outbound-rtp' && r.kind === 'video' && !r.isRemote);
+      if (!row) return;
+      state.output = row.frameWidth && row.frameHeight ? row.frameWidth+'×'+row.frameHeight+
+        (Number.isFinite(row.framesPerSecond) ? ' · '+Math.round(row.framesPerSecond)+' к/с' : '') : '';
+      const audio = state.peer.quality;
+      const busy = row.qualityLimitationReason === 'cpu' || row.qualityLimitationReason === 'bandwidth' ||
+        audio?.lossPercent >= 5 || audio?.jitterMs >= 45;
+      state.runs = busy ? Math.max(0,state.runs)+1 : Math.min(0,state.runs)-1;
+      const next = state.runs >= 2 ? Math.min(2,state.stage+1) :
+        state.runs <= -4 ? Math.max(0,state.stage-1) : state.stage;
+      if (next !== state.stage) {
+        state.runs = 0;
+        const params = sender.getParameters();
+        Object.assign(params.encodings[0], limits(intent, next));
+        await sender.setParameters(params);
+        state.stage = next;
+      }
+      quality(intent);
+    } catch { /* Optional sender statistics and live changes vary by WebView2 version. */ }
+    finally { state.busy = false; }
+  }
+
+  async function send(intent, peer) {
     const sender = peer.slot.sender;
-    intent.senders.add(sender);
+    intent.senders.set(sender, {peer, stage:0, runs:0});
     // Configure the sender with the new track still disabled. A source must
     // never start uncapped just because several peers joined the room.
     await sender.replaceTrack(intent.track);
     if (sharing !== intent) return;
     const params = sender.getParameters();
-    params.encodings[0].maxBitrate = Math.min(profile.bitrate, Math.floor(2400000 / intent.targets.length));
-    params.encodings[0].maxFramerate = profile.fps;
+    Object.assign(params.encodings[0], limits(intent, 0));
     await sender.setParameters(params);
   }
 
-  async function toggle(kind) {
+  async function toggle(kind, selected) {
     if (kind !== 'screen' && kind !== 'camera') return;
     if (sharing?.kind === kind) return stop();
     const {selfId, enabled, muted} = context();
@@ -193,15 +317,21 @@ export function createVideo(peers, context, changed, notify) {
     const devices = navigator.mediaDevices, screen = kind === 'screen';
     const capture = screen ? devices?.getDisplayMedia : devices?.getUserMedia;
     if (!capture) return notify('Нет доступа к источнику видео. Обновите WebView2.');
+    if (screen && !selected) {
+      if (!api.modal) return notify('Не удалось открыть настройки показа.');
+      return choose(api.modal, storagePrefix+'screen', targets.length, settings => toggle('screen',settings));
+    }
     stop();
-    const profile = kinds[kind];
-    const intent = sharing = {id:selfId, kind, targets, room:new Set(room.map(p => p.session)), senders:new Set()};
+    const limit = meshLimit(targets.length);
+    const applied = screen ? profile(Math.min(selected.height,limit.height), Math.min(selected.fps,limit.fps)) : kinds[kind];
+    const intent = sharing = {id:selfId, kind, requested:selected, profile:applied, targets, room:new Set(room.map(p => p.session)),
+      senders:new Map(), nextCheck:performance.now()+3200};
     changed();
     try {
       // This call stays in the user activation. Never request another audio track.
       const stream = await capture.call(devices, {audio:false, video:{
-        width:{ideal:profile.width, max:profile.width}, height:{ideal:profile.height, max:profile.height},
-        frameRate:{ideal:profile.fps, max:profile.fps},
+        width:{ideal:applied.width, max:applied.width}, height:{ideal:applied.height, max:applied.height},
+        frameRate:{ideal:applied.fps, max:applied.fps},
       }});
       const track = stream.getVideoTracks()[0];
       for (const extra of stream.getTracks()) if (extra !== track || sharing !== intent) extra.stop();
@@ -210,12 +340,13 @@ export function createVideo(peers, context, changed, notify) {
       intent.track = track;
       track.enabled = false;
       track.onended = () => { if (sharing === intent) stop(); };
-      track.contentHint = screen ? 'detail' : 'motion';
-      await Promise.all(targets.filter(direct).map(peer => send(intent, peer, profile)));
+      track.contentHint = screen && applied.fps === 30 ? 'detail' : 'motion';
+      await Promise.all(targets.filter(direct).map(peer => send(intent, peer)));
       if (sharing !== intent) return;
       if (!targets.some(direct) || !intent.senders.size) return cancel('Собеседник отключился. Видео остановлено.');
       intent.live = track.enabled = true;
       show(selfId, track, kind, true);
+      if (screen) quality(intent);
       changed();
       if (intent.senders.size < peers.size) notify('Видео доступно только участникам с прямым соединением и новой версией Mortcord.');
     } catch (error) {

@@ -276,7 +276,7 @@ export function audioControls(voice,dialog,modal,notify) {
         ${toggle('Agc','Автогромкость устройства')}
       </div>
       <div class="mic-filters">
-        ${toggle('Noise','Подавление шума<small>Фон и щелчки клавиш</small>')}
+        ${toggle('Noise','Подавление шума<small>Гул, фон и клавиатура</small>')}
         ${toggle('Echo','Подавление эха')}
       </div>
       <div class="cue-volume">${range('Cues','Звуки звонка',0,100)}

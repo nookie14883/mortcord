@@ -1,6 +1,7 @@
 import {icon} from './icons.js'
 import {createVoice} from './voice.js'
 import {identity,prepareAvatar} from './profile.js'
+import {profileCards,statusOf,statusLabel} from './cards.js'
 import {keyring,parseInvite} from './sealed.js'
 import {invitationsUI} from './invitations.js'
 import {management,serverPreview} from './manage.js'
@@ -9,6 +10,7 @@ import {audioControls} from './audio.js'
 import {releaseCenter} from './updates.js'
 import {fileControls,thumbnail} from './files.js'
 import {createTimeline,messageLinks} from './timeline.js'
+import {chatControls,unpack,reactionOptions} from './replies.js'
 import {mentionControls,readReceipts} from './mentions.js'
 import {access,roleControls,roleName} from './roles.js'
 
@@ -23,6 +25,7 @@ let profile,client,ring
 const voice = createVoice(api, renderCall, notify, ()=>ring?
   {iceServers:[{urls:'stun:stun.l.google.com:19302'}],iceTransportPolicy:'all'}:{iceServers:[]},storage,exchangeVoice)
 voice.video.name=id=>users?.get(id)?.name??'Участник'
+voice.video.modal=modal
 const dialog = $('#dialog')
 const network=()=>Boolean(ring)
 const audio=audioControls(voice,dialog,modal,notify)
@@ -36,9 +39,11 @@ const remaining=$('#remaining')
 const drafts = new Map()
 const previous = new Map()
 let state, server, channel, rights, users, timer, busy, offline
-const context=()=>({state,server,channel,rights,users,voice,client,ring})
+const context=()=>({state,server,channel,rights,users,voice,client,ring,profile})
+const cards=profileCards({context,dialog,modal,escape,avatar,api,notify,resources:()=>resources(),archiveList})
 const updatePreview=serverPreview({context,avatar,escape,paintAvatars})
 const mentionInput=mentionControls({draft,context,avatar,paintAvatars,escape,notify})
+const chat=chatControls({context,draft,feed,escape,notify,api,refresh,syncDraft})
 const mentions=readReceipts({feed,dialog,context,renderNav,storage})
 const links=invitationsUI({context,dialog,modal,api,refresh,notify,escape})
 const manage=management({context,dialog,modal,api,refresh,notify,escape,action,
@@ -46,7 +51,7 @@ const manage=management({context,dialog,modal,api,refresh,notify,escape,action,
 let serverId = Number(localStorage.getItem(storage+'server'))
 let channelId = Number(localStorage.getItem(storage+'channel'))
 const updates=releaseCenter(dialog,modal,()=>{
-  if(voice.channelId || voice.connecting) return 'Перед перезапуском выйдите из голосового канала.'
+  if(voice.connecting || matching) return 'Подождите завершения подключения.'
   if(voice.mic.testing) return 'Завершите проверку микрофона перед обновлением.'
   if(!$('#start').hidden && !$('#welcome').hidden && $('#nickname').value.trim()) return 'Сначала сохраните ник.'
   if(busy) return 'Дождитесь сохранения изменений.'
@@ -54,15 +59,14 @@ const updates=releaseCenter(dialog,modal,()=>{
     return 'В чате есть черновик. Отправьте или очистите его перед перезапуском.'
   }
   return ''
-})
-const roles=roleControls({dialog,modal,avatar,escape,api,refresh,notify,
+},{session:()=>voice.session,leave:()=>voice.leave()})
+const roles=roleControls({dialog,modal,avatar,escape,api,refresh,notify,cards,
   context:()=>({server,users,me:rights?.member,
     inVoice:id=>state.voice.members.some(p=>p.id===id && server.channels.some(c=>c.id===p.channel))})
 })
 const files=fileControls({api,modal,dialog,notify,network,current:()=>channel?.id,
   async send(id,value) {
-    const text=ring?await ring.seal(serverId,id,state.me,value):value
-    await api('send',id,text)
+    await chat.send(id,value)
     if(!$('#search').hidden) toggleSearch()
     await refresh()
     if(id===channelId) feed.scrollTop=feed.scrollHeight
@@ -130,7 +134,7 @@ function api(op,...args) {
       for(const s of data.servers??[]) if(s.avatar) s.avatar=thumbnail(s.avatar,192)
       await ring.read(data)
       snapshot={data,hash:await sha256(raw)}
-    } else if(ring && !op.startsWith('file_')) {
+    } else if(ring && !op.startsWith('file_') && op!=='banner_get') {
       if(op==='start') checkState(data)
       snapshot=null
     }
@@ -168,7 +172,7 @@ function btn(action, glyph, label, id='', extra='') {
 function avatar(id, dot=false) {
   const u = users.get(id)
   const face = u.avatar?'<img alt="" decoding="async">':`<b>${initial(u.name)}</b>`
-  return `<span class="avatar tone-${id===state.me?0:1+id%5}" data-user-id="${id}">${face}${dot?`<i class="${u.online?'online':''}"></i>`:''}</span>`
+  return `<span class="avatar tone-${id===state.me?0:1+id%5}" data-user-id="${id}">${face}${dot?`<i class="${statusOf(u)}" title="${statusLabel(u)}"></i>`:''}</span>`
 }
 // Держим миниатюру один раз на пользователя, не копируем base64 в HTML всей истории.
 function paintAvatars(root) {
@@ -227,7 +231,7 @@ function renderGroup(kind,section) {
       const selected=text ? c.id===channel.id : c.id===voice.channelId
       const symbol=!text?'volume':c.name==='анонсы'?'announcement':'hash'
       const inCall=state.voice.members.filter(p=>p.channel===c.id)
-      const saved=text && !selected && drafts.get(c.id)?.trim()
+      const saved=text && !selected && (drafts.get(c.id)?.trim() || chat.selected(c.id))
       const hint=locked?'Недоступно для вашей роли':listenOnly?'Только прослушивание':c.name+(saved?' · Черновик':'')
       const count=mentions.channel(c.id)
       return `<button class="row channel ${selected?'selected':''}${count.unread?' has-unread':''}" data-id="${c.id}" data-action="${text?'open':'voice'}" aria-current="${selected}" title="${escape(hint)}"
@@ -245,8 +249,7 @@ function renderGroup(kind,section) {
 }
 const collapsed=new Set()
 function renderChannels(){
-  put('#channels',renderGroup('text')+renderGroup('voice')+(server.sections||[]).map(s=>renderGroup('section',s)).join('')+
-    (rights.allowed('channels') && server.sections?.length<12?`<button class="row add-section" data-action="section">${icon('folder',16)}Создать раздел</button>`:''))
+  put('#channels',renderGroup('text')+renderGroup('voice')+(server.sections||[]).map(s=>renderGroup('section',s)).join(''))
 }
 let lastCall,lastStatus
 function renderCall() {
@@ -294,12 +297,9 @@ function renderPeople() {
     const people=list.filter(m=>m.role===role.id)
     if(!people.length)return ''
     return `<section class="group" data-role="${role.id}">${title(escape(role.name),people.length)}
-      ${people.map(({id,voiceMuted,textMuted})=>{
-        const call=state.voice.members.find(p=>p.id===id && server.channels.some(c=>c.id===p.channel))
-        const indicator=voiceStatus(call,voiceMuted)
-        return `<button class="row member ${users.get(id).online?'':'away'}" data-action="member" data-id="${id}" data-voice-status="${indicator.status}" title="${escape(users.get(id).name)} · ${escape(role.name)}">
+      ${people.map(({id})=>{
+        return `<button class="row member ${users.get(id).online?'':'away'}" data-action="member" data-id="${id}" title="${escape(users.get(id).name)} · ${escape(role.name)}">
         ${avatar(id,true)}<span class="member-name cut">${escape(users.get(id).name)}</span>
-        ${indicator.html}${textMuted?`<span class="restriction" title="Чат отключён">${icon('chatOff',15)}</span>`:''}
         ${role.id==='owner'?`<span class="crown" title="Владелец">${icon('crown',16)}</span>`:''}
       </button>`}).join('')}</section>`
   }).join('')
@@ -315,17 +315,18 @@ function renderNav() {
       ${serverImage(s.avatar)||initial(s.name)}${mentions.badge(mentions.server(s.id))}</button>`).join('')}</div>
     ${state.canCreateServer===false?'':btn('create','plus','Создать сервер')}${btn('join','compass','Войти на сервер')}${btn('theme','palette','Оформление')}`)
   put('#server',`<div class="brand-row">${brand}${btn('theme','palette','Выбрать дизайн')}</div>
-    <button class="cover" data-action="settings" title="${escape(server.name)} · Настройки сервера">
+    <button class="cover" data-server="${server.id}" data-version="${Number(server.banner)||0}" data-action="settings" title="${escape(server.name)} · Настройки сервера">
       ${serverImage(server.avatar)}<span class="cut">${escape(server.name)}</span>${icon('down',18)}</button>`)
   renderChannels()
   put('#profile',`<button class="row" data-action="profile" title="Настройки профиля">
-    ${avatar(state.me,true)}<span class="bio"><strong class="cut">${escape(users.get(state.me).name)}</strong><small>${offline?'Нет связи':'В сети'}</small></span>${icon('settings',19)}</button>${btn('audio','audio','Микрофон и звук')}`)
+    ${avatar(state.me,true)}<span class="bio"><strong class="cut">${escape(users.get(state.me).name)}</strong><small>${offline?'Нет связи':statusLabel(users.get(state.me))}</small></span>${icon('settings',19)}</button>${btn('audio','audio','Микрофон и звук')}`)
   put('#top',`${btn('menu','menu','Каналы и серверы')}<strong class="topic">${icon(channel.private?'lock':'hash',24)}<span class="cut">${escape(channel.name)}</span></strong>
     <div class="tools">${voice.channelId?btn('leave','phone','Отключиться от голоса','','mobile-call'):''}
-    <button class="find" data-action="search" aria-label="Поиск">${icon('search',17)}<span>Поиск</span><kbd>Ctrl K</kbd></button>
+    <button class="find" data-action="search" aria-label="Поиск">${icon('search',17)}<span>Поиск</span></button>
     ${btn('people','people','Участники','','people-toggle')}${btn('theme','palette','Сменить тему')}</div>`)
   renderPeople()
   renderCall()
+  cards.decorate()
 }
 function renderMessages(jump=false) {
   const readonly=!rights.write
@@ -334,14 +335,15 @@ function renderMessages(jump=false) {
   $('#readonly').textContent=rights.member.textMuted?'Отправка сообщений отключена на сервере':'Ваша роль может только читать чат'
   if(readonly || jump) {showEmoji(false);mentionInput.close()}
   draft.placeholder='Написать в #'+channel.name
-  if(jump) syncDraft()
+  chat.sync()
   timeline.render({channel,users,me:state.me,rights,server,query:search.value.trim(),jump,
     unreadFrom:mentions.channel(channel.id).first})
+  cards.decorate()
   mentions.check()
 }
 function syncDraft() {
   const left=draft.maxLength-draft.value.length
-  sendButton.disabled=!draft.value.trim()
+  sendButton.disabled=chat.waiting() || left<0 || !draft.value.trim()
   remaining.hidden=left>100
   if(left<=100) remaining.textContent=left
 }
@@ -388,12 +390,13 @@ function render() {
   $('#app').hidden=start
   $('#start').hidden=!start
   if(server && !state.servers?.some(s=>s.id===server.id)) {
-    for(const c of server.channels) drafts.delete(c.id)
+    for(const c of server.channels) {drafts.delete(c.id);chat.forget(c.id)}
     if(dialog.open) dialog.close()
     timeline.clear()
     for(const id of ['#people','#channels','#call','#profile','#servers','#server','#top']) put(id,'')
     draft.value=''
     channel=server=rights=null
+    chat.sync()
     drawer()
     $('#app').className=''
   }
@@ -447,6 +450,7 @@ async function refresh() {
     else if(voice.session || voice.connecting) voice.leave(true)
     if(changed) render()
     if(changed) updatePreview()
+    cards.presence()
     links.grant()
     links.pending()
     updates.offer()
@@ -589,7 +593,6 @@ async function action(button) {
       else window.open(a==='telegram'?'https://t.me/VKUP_AUTO':'https://github.com/nookie14883/mortcord','_blank','noopener,noreferrer')
       break
     }
-    case 'inviteHandler': links.toggle();break
     case 'fold':
       if(collapsed.has(n)) collapsed.delete(n)
       else collapsed.add(n)
@@ -639,11 +642,9 @@ async function action(button) {
     case 'close': dialog.close(); break
     case 'settings':
       modal(server.name,(rights.allowed('invite')?option('invite','invite','Приглашения'):'')+
-        (rights.allowed('avatar')?option('avatar','image','Аватар сервера'):'')+
+        (rights.allowed('avatar')?option('avatar','image','Аватар сервера')+option('serverBanner','cover','Шапка сервера'):'')+
         (rights.allowed('channels')?option('channel','plus','Создать канал','text'):'')+option('roles','shield','Роли и права')+
-        (rights.allowed('channels') && server.sections?option('section','folder','Создать раздел'):'')+
         (state.voice.magic && ['owner','admin'].includes(rights.member.role)?option('magicSettings','magic','Магия'):'')+
-        (state.canCreateServer===false?'':option('create','plus','Создать сервер'))+option('join','compass','Войти на сервер')+
         option('leaveServer','logout','Покинуть сервер'))
       break
     case 'leaveServer': leaveDialog(); break
@@ -653,6 +654,7 @@ async function action(button) {
       await refresh()
       break
     case 'avatar': avatarDialog(); break
+    case 'serverBanner': cards.serverBanner();break
     case 'userAvatar': avatarDialog(true); break
     case 'clearAvatar':
       $('#avatarFile').value=''
@@ -667,7 +669,7 @@ async function action(button) {
     case 'openInvite': {
       const message=channel.messages.find(m=>m.id===n)
       if(!message) return
-      const link=messageLinks(message.text,network(),client.api)[Number(button.dataset.part)]
+      const link=messageLinks(unpack(message).text,network(),client.api)[Number(button.dataset.part)]
       const invite=parseInvite(link,network(),client.api)
       modal('Войти на сервер?',`<p>Приглашение от ${escape(users.get(message.author).name)}. После вступления участники сервера увидят ваш ник и аватар.</p>`,'join','Войти')
       $('#edit').invitation=invite
@@ -678,17 +680,7 @@ async function action(button) {
       $('#edit input').spellcheck=false
       break
     case 'channel': manage.channel(0,id==='voice'?'voice':'text',false,n||0); break
-    case 'profile':
-      modal('Мой профиль',`<button type="button" class="row option" data-action="userAvatar">${avatar(state.me)}Изменить аватар${icon('right',16)}</button>`+
-        input('Ник','',users.get(state.me).name,32)+
-        `<div class="profile-id">ID · ${profile.id.toUpperCase().match(/.{4}/g).join(' ')}
-          <button type="button" class="icon" data-action="copyId" aria-label="Скопировать ID">${icon('copy',17)}</button></div>`,'profile')
-      dialog.insertAdjacentHTML('beforeend',archiveList())
-      dialog.insertAdjacentHTML('beforeend',`<p class="version">Mortcord ${escape(client.version)} · ${ring?'Бета':'Локально'}</p>
-        ${option('audio','audio','Микрофон и звук')}${option('updates','download','Обновления')}
-        ${ring?`<button class="row option" data-action="inviteHandler" title="Изменить обработчик ссылок mortcord:// для этого пользователя Windows">${icon('link')}Открывать ссылки из браузера<small></small></button>`:''}${resources()}`)
-      links.sync()
-      break
+    case 'profile': cards.edit(); break
     case 'audio': audio.show(); break
     case 'updates': updates.show(); break
     case 'dismissUpdate': updates.dismiss(); break
@@ -701,7 +693,10 @@ async function action(button) {
       drawer()
       mentionInput.person(n)
       break
-    case 'member': roles.member(n); break
+    case 'member':
+      if(n===state.me) cards.edit()
+      else roles.member(n,undefined,button.matches('.listener'))
+      break
     case 'invite': links.show(); break
     case 'newInvite':
     case 'revoke':
@@ -715,10 +710,10 @@ async function action(button) {
     case 'muteText':
     case 'muteVoice':
     case 'disconnect': await roles.moderate(button); break
-    case 'attach': if(rights.write) $('#attachment').click(); break
+    case 'attach': if(rights.write && !chat.waiting()) $('#attachment').click(); break
     case 'file': {
       const m=channel.messages.find(item=>item.id===n)
-      if(m) await files.open(m)
+      if(m) await files.open(unpack(m))
       break
     }
     case 'emoji': showEmoji($('#emoji').hidden); break
@@ -729,9 +724,14 @@ async function action(button) {
       syncDraft()
       draft.focus()
       break
+    case 'reply': chat.select(n); break
+    case 'cancelReply': chat.select(null); break
+    case 'jumpReply':
+      if(!$('#search').hidden) toggleSearch()
+      chat.jump(n)
+      break
     case 'addReaction':
-      modal('Реакция','<div class="choices">'+['🔥','💜','👍','👀'].map(e=>
-        `<button data-action="react" data-id="${n}" data-emoji="${e}">${e}</button>`).join('')+'</div>')
+      modal('Реакция',reactionOptions(n))
       break
     case 'react':
       if(!rights.write) return notify('Реакции недоступны')
@@ -808,11 +808,13 @@ async function edit(form) {
       if(type==='sectionSave') collapsed.delete(result.id)
       break
     case 'role':
+    case 'roleColor':
     case 'roleSave':
     case 'roleDelete':
     case 'roleRestore':
     case 'kick': return roles.submit(form,data)
-    case 'profile': await api('rename',name); break
+    case 'profile': await cards.save(form,data,name); break
+    case 'serverBanner': await cards.saveCover(form);break
   }
   dialog.close()
   await refresh()
@@ -844,8 +846,7 @@ document.addEventListener('submit',async e=>{
       const current=channelId
       const value=draft.value
       const body=mentionInput.encode(value)
-      const text=ring?await ring.seal(serverId,current,state.me,body):body
-      await api('send',current,text)
+      await chat.send(current,body)
       mentionInput.forget(current)
       mentionInput.close()
       if(current===channelId && draft.value===value) {draft.value='';syncDraft()}
@@ -863,6 +864,9 @@ document.addEventListener('submit',async e=>{
 })
 document.addEventListener('click',e=>{
   const button=e.target.closest('button[data-action]')
+  if(!button && e.target.closest('.message .avatar')) {
+    e.target.closest('.message').querySelector('.meta button')?.click()
+  }
   if(button?.dataset.action!=='emoji' && !$('#emoji').hidden) showEmoji(false)
   if(button && (state||['updates','dismissUpdate','close'].includes(button.dataset.action))) action(button).catch(err=>notify(err.message))
   if(e.target===dialog) {
@@ -877,6 +881,7 @@ document.addEventListener('keydown',e=>{
     if(!$('#emoji').hidden) {showEmoji(false);draft.focus();return}
     if($('main').inert) {drawer();return}
     if(!$('#search').hidden) toggleSearch()
+    else if(chat.selected(channelId)) chat.select(null)
   }
   if(e.target===draft && e.key==='Enter' && !e.shiftKey && !e.isComposing) {
     e.preventDefault()
@@ -895,19 +900,19 @@ $('#search span').innerHTML=icon('search',18)
 $('#search button').innerHTML=icon('close',18)
 feed.addEventListener('animationend',e=>e.target.classList.remove('arrive'))
 $('#attachment').onchange=e=>{
-  if(rights?.write) files.upload(e.target.files[0])
+  if(rights?.write && !chat.waiting()) files.upload(e.target.files[0])
   e.target.value=''
 }
 draft.addEventListener('paste',e=>{
   if(!e.clipboardData.files.length) return
   e.preventDefault()
-  if(rights?.write) files.upload(e.clipboardData.files[0])
+  if(rights?.write && !chat.waiting()) files.upload(e.clipboardData.files[0])
 })
 for(const name of ['dragover','drop']) document.addEventListener(name,e=>{
   if(!e.dataTransfer.types.includes('Files')) return
   if(e.target.matches('input[type=file]')) return
   e.preventDefault()
-  if(name==='drop' && server && rights?.write && e.target.closest('main')) files.upload(e.dataTransfer.files[0])
+  if(name==='drop' && server && rights?.write && !chat.waiting() && e.target.closest('main')) files.upload(e.dataTransfer.files[0])
 })
 window.addEventListener('resize',()=>{
   if(!mobile() && $('.nav-open') || !peoplePanel() && $('.members-open')) drawer()

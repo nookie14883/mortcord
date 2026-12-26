@@ -35,7 +35,7 @@ async function metadata() {
   }
 }
 
-async function setup({auto,fake}) {
+async function setup({auto,fake,desktop=false,session=null,block=''}) {
   const dialog=document.querySelector('dialog')
   const bridge=new EventTarget()
   window.chrome??={}
@@ -51,11 +51,21 @@ async function setup({auto,fake}) {
     checks++
     return new Promise(resolve=>{window.finish=release=>resolve(new Response(JSON.stringify(release),{status:release?200:503}))})
   }
-  window.reason=''
+  window.reason=block
+  window.currentCall=session
+  // voice.leave() сразу освобождает сессию, затем ждёт ответа сервера.
+  const call=desktop?{
+    session:()=>window.currentCall,
+    leave:()=>{
+      commands.push('call:leave:'+window.currentCall)
+      window.currentCall=null
+      return new Promise(resolve=>{window.finishLeave=resolve})
+    }
+  }:null
   window.center=(await import('/updates.js')).releaseCenter(dialog,(title,html)=>{
     dialog.innerHTML='<header><h2>'+title+'</h2></header>'+html
     if(!dialog.open) dialog.showModal()
-  },()=>reason)
+  },()=>window.reason,call)
   center.start('0.3.0',{auto})
 }
 
@@ -247,6 +257,123 @@ async function automatic(page) {
   assert.equal(await page.isVisible('#updateBar'),false)
 }
 
+async function desktopUpdates(page) {
+  const version='0.11.0'
+  const download='update:download:'+version+':1024:'+hash
+  const ready='update:ready:'+version
+  const install='update:install:'+version
+  const draft='В чате есть черновик. Отправьте или очистите его перед перезапуском.'
+  const commands=async(...expected)=>assert.deepEqual(await page.evaluate(()=>commands.splice(0)),expected)
+  const reply=message=>page.evaluate(message=>reply(message),message)
+  const offer=block=>page.evaluate(block=>{window.reason=block;center.offer()},block)
+  const session=async id=>assert.equal(await page.evaluate(()=>currentCall),id)
+  const panel=async visible=>assert.equal(await page.isVisible('#releasePanel'),visible)
+  const start=async(session=null,block='')=>{
+    await page.reload()
+    await page.evaluate(setup,{auto:true,fake:true,desktop:true,session,block})
+    await page.evaluate(data=>finish(data),release(version))
+    await page.locator('#updateBar').filter({hasText:version}).waitFor()
+    assert.equal(await page.evaluate(()=>checks),1)
+  }
+  const begin=async()=>{
+    await commands('update:status')
+    await reply('update:idle')
+    await commands(download)
+    await panel(false)
+  }
+
+  // После запуска не требуется нажимать ни одну кнопку. Сохранённое
+  // «Позже» старого клиента не блокирует проверку на следующем запуске.
+  await page.evaluate(v=>localStorage.setItem('mortcord.update.later',v),version)
+  await start()
+  await begin()
+  await reply('update:downloading:'+version+':512:1024')
+  await reply('update:ready:0.10.0')
+  await offer('')
+  await commands()
+  await reply(ready)
+  await commands(install)
+  await panel(false)
+  await reply('update:installing:'+version)
+  await offer('')
+  await reply(ready)
+  await commands()
+
+  // Черновик до начала проверки и новый черновик во время загрузки.
+  await start(null,draft)
+  await commands()
+  await panel(false)
+  await offer('')
+  await begin()
+  await offer(draft)
+  await reply(ready)
+  await offer(draft)
+  await panel(false)
+  await commands()
+  await offer('')
+  await commands(install)
+
+  // Звонок уже идёт. Отложенное обновление не разрывает его и не
+  // начинается самопроизвольно после окончания разговора.
+  await start(21)
+  await commands('update:status')
+  await reply('update:idle')
+  await panel(true)
+  assert.equal(await page.innerText('#downloadRelease'),'Выйти и обновить')
+  assert.match(await page.textContent('#releaseStatus'),/выйдете из звонка/)
+  await page.click('#laterRelease')
+  await session(21)
+  await page.evaluate(()=>{window.currentCall=null;center.offer()})
+  await panel(false)
+  await commands()
+
+  // Явное согласие касается только текущей сессии. До проверки файла
+  // звонок сохраняется, до завершения выхода установка не начинается.
+  await start(22)
+  await commands('update:status')
+  await reply('update:idle')
+  await page.click('#downloadRelease')
+  await commands(download)
+  await session(22)
+  await reply(ready)
+  await commands('call:leave:22')
+  await page.evaluate(()=>finishLeave())
+  await commands(install)
+
+  // Новый звонок начался уже после старта автоматической загрузки.
+  // Даже повторный ответ Windows о готовности не служит подтверждением.
+  await start()
+  await begin()
+  await page.evaluate(()=>window.currentCall=23)
+  await reply(ready)
+  await commands('update:status')
+  await reply(ready)
+  await panel(true)
+  await session(23)
+  await commands()
+  assert.equal(await page.innerText('#installRelease'),'Выйти и установить')
+  await page.click('#installRelease')
+  await commands('call:leave:23')
+  await page.evaluate(reason=>{window.reason=reason;finishLeave()},draft)
+  await commands('update:cancel')
+
+  // Смена комнаты во время загрузки и новый звонок во время выхода.
+  await start(24)
+  await commands('update:status')
+  await reply('update:idle')
+  await page.click('#downloadRelease')
+  await commands(download)
+  await page.evaluate(()=>window.currentCall=25)
+  await reply(ready)
+  await session(25)
+  await commands()
+  await page.click('#installRelease')
+  await commands('call:leave:25')
+  await page.evaluate(()=>{window.currentCall=26;finishLeave()})
+  await commands('update:cancel')
+  await session(26)
+}
+
 async function run(){
   await metadata()
   const browser=await chromium.launch({
@@ -255,7 +382,7 @@ async function run(){
   })
   try {
     let calls=0
-    const page=await browser.newPage({reducedMotion:'reduce'})
+    const page=await browser.newPage({reducedMotion:'reduce',serviceWorkers:'block'})
     const errors=[]
     page.on('pageerror',e=>errors.push(e.message))
     page.setDefaultTimeout(5000)
@@ -286,9 +413,10 @@ async function run(){
     await page.getByText('Встроенная установка недоступна в этой сборке.').waitFor()
     assert.equal(calls,1)
     await automatic(page)
+    await desktopUpdates(page)
     assert.equal(calls,1)
     assert.deepEqual(errors,[])
   } finally {await browser.close()}
-  console.log('OK: предложение и отсрочка, проверка GitHub, прогресс, отмена, защита черновика и подтверждение Windows')
+  console.log('OK: автоматическая установка, отсрочка в звонке, смена сессии, защита черновиков, проверка релиза и отмена')
 }
-run().catch(e=>{console.error(e.message);process.exitCode=1})
+run().catch(e=>{console.error(e.stack);process.exitCode=1})

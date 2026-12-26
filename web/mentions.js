@@ -206,7 +206,7 @@ export function readReceipts({feed,dialog,context,renderNav,storage}) {
             if(m.id<=row.last || m.author===state.me) continue
             if(!row.unread) row.first=m.id
             row.unread++
-            if(!m.text.startsWith('mc-file-1:') &&
+            if(!/^(?:mc-reply-1:\d+\n)?mc-file-1:/.test(m.text) &&
               [...m.text.matchAll(token)].some(match=>personal(match[1],state.me,role))) row.mentions++
           }
           row.last=end

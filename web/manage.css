@@ -34,8 +34,6 @@
 #channels .fold {flex:1;min-width:0;justify-content:start;padding:5px 2px;color:var(--muted);font-weight:650;font-size:13px;gap:4px}
 .fold svg {transition:transform .15s}
 .fold[aria-expanded=false] svg {transform:rotate(-90deg)}
-#channels .add-section {color:var(--muted);font-size:13px;margin-top:12px}
-#channels .add-section:hover {color:var(--accent)}
 .quality,.magic-flag {color:var(--positive);display:inline-flex}
 .magic-flag {color:var(--accent)}
 .quality.weak {color:var(--crown)}

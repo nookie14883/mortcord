@@ -26,7 +26,7 @@ export function releaseInfo(json) {
   return {version,hash:file.digest.slice(7),size:file.size}
 }
 
-export function releaseCenter(dialog,modal,blocked=()=>'') {
+export function releaseCenter(dialog,modal,blocked=()=>'',call=null) {
   const bar=document.getElementById('updateBar')
   const bridge=window.chrome?.webview
   const get=id=>dialog.querySelector('#'+id)
@@ -35,6 +35,7 @@ export function releaseCenter(dialog,modal,blocked=()=>'') {
   let installed,available,offered,release,auto,checking=false,failed=false
   let next=0,retry=60_000,timer,poll
   let native='unavailable',notice='',received=0,build,approvedPanel
+  let background=false, approvedSession=null, applying=false
   const verified=()=>available && release?.version===available && !failed
   const busy=()=>native==='downloading' || native==='installing'
   const matches=info=>info && build && build.version===info.version && build.hash===info.hash && build.size===info.size
@@ -51,8 +52,13 @@ export function releaseCenter(dialog,modal,blocked=()=>'') {
     try {localStorage.setItem(deferredKey,available)} catch {}
   }
   function offer() {
-    if(!auto || !verified() || checking || offered===available || document.hidden || dialog.open ||
-       visible('loading') || visible('welcome') || blocked()) return
+    if(!auto || !verified() || checking || offered===available || document.hidden || dialog.open || busy() ||
+       visible('loading') || (!call && visible('welcome')) || blocked()) return
+    if(call && !call.session() && !document.querySelector('dialog[open]')) {
+      if(native==='waiting') return send('status')
+      if(native==='idle') return begin(true)
+      if(native==='ready' && background) return install()
+    }
     show()
   }
   function due() {
@@ -82,7 +88,7 @@ export function releaseCenter(dialog,modal,blocked=()=>'') {
       timer=setTimeout(check,delay)
     }
     if(failed && build) cancel()
-    if(native==='ready' && approvedPanel) install()
+    if(native==='ready' && (approvedPanel || background)) install()
     draw()
     offer()
   }
@@ -93,7 +99,10 @@ export function releaseCenter(dialog,modal,blocked=()=>'') {
   function transition(state,message='') {
     native=state
     notice=message
-    if(!busy() && state!=='ready') build=approvedPanel=null
+    if(!busy() && state!=='ready') {
+      build=approvedPanel=approvedSession=null
+      applying=background=false
+    }
     clearInterval(poll)
     if(busy()) poll=setInterval(()=>send('status'),300)
     draw()
@@ -105,8 +114,16 @@ export function releaseCenter(dialog,modal,blocked=()=>'') {
   }
   function receive({data}) {
     if(typeof data!=='string' || !data.startsWith('update:')) return
-    if(data==='update:idle' || data==='update:unavailable') return transition(data.slice(7))
-    if(data.startsWith('update:error:')) return transition('error',data.slice(13,300)||'Не удалось обновить Mortcord.')
+    if(data==='update:idle' || data==='update:unavailable') {
+      const first=native==='waiting'
+      transition(data.slice(7))
+      if(first && call) offer()
+      return
+    }
+    if(data.startsWith('update:error:')) {
+      if(call) offered=available
+      return transition('error',data.slice(13,300)||'Не удалось обновить Mortcord.')
+    }
     const [,state,version,done,total,...extra]=data.split(':')
     // После перезагрузки страницы нет согласия на прежнюю загрузку.
     if(native==='waiting' && newer(version,installed) && (state==='ready' || state==='downloading')) {
@@ -122,33 +139,50 @@ export function releaseCenter(dialog,modal,blocked=()=>'') {
     } else if(state==='ready' && done===undefined) {
       transition('ready')
       if(failed || version!==available || !matches(release)) return cancel()
-      if(approvedPanel && !checking) install()
+      if((approvedPanel || background) && !checking) install()
     } else if(state==='installing' && done===undefined && native==='installing') draw()
   }
-  function begin() {
-    if(!dialog.open || !verified() || checking || !['idle','error'].includes(native)) return
+  function begin(silent=false) {
+    if((!silent && !dialog.open) || !verified() || checking || !['idle','error'].includes(native)) return
     notice=blocked()
     if(notice) return draw()
-    // Согласие относится к одной сборке и этому открытому окну.
-    approvedPanel=get('releasePanel')
+    background=silent
+    approvedPanel=silent?null:get('releasePanel')
+    approvedSession=silent?null:call?.session()
     build=release
     received=0
     transition('downloading')
     send('download:'+build.version+':'+build.size+':'+build.hash)
   }
-  function install() {
-    if(native!=='ready' || !verified() || checking || !matches(release)) return
+  async function install() {
+    if(applying || native!=='ready' || !verified() || checking || !matches(release)) return
     const panel=approvedPanel
-    approvedPanel=null
-    if(!panel || !dialog.open || panel!==get('releasePanel')) return cancel()
+    if(!background && (!panel || !dialog.open || panel!==get('releasePanel'))) return cancel()
+    if(background && (document.hidden || document.querySelector('dialog[open]') || call?.session())) {
+      if(call?.session()) {background=false;offer()}
+      return
+    }
     notice=blocked()
-    if(notice) return draw()
+    if(notice) {
+      if(!background) approvedPanel=approvedSession=null
+      return draw()
+    }
+    if(call?.session()) {
+      if(call.session()!==approvedSession) return draw()
+      applying=true
+      try {await call.leave()} catch {notice='Завершите звонок и повторите установку.';return draw()}
+      finally {applying=false}
+      if(!dialog.open || panel!==get('releasePanel') || !matches(release) || native!=='ready' ||
+         !verified() || call.session() || blocked()) return cancel()
+    }
+    background=false
+    approvedPanel=approvedSession=null
     transition('installing')
     send('install:'+build.version)
   }
 
   function draw() {
-    if(available) text(bar.querySelector('button'),'Mortcord '+available+'  ·  Обновить')
+    if(available) text(bar.querySelector('button'),'Mortcord '+available+'  ·  '+(busy()?'Обновляем…':'Обновить'))
     if(!dialog.open || !get('releasePanel')) return
     if(available) offered=available
     const loading=native==='downloading',installing=native==='installing'
@@ -164,15 +198,18 @@ export function releaseCenter(dialog,modal,blocked=()=>'') {
       progress.max=build.size
       progress.value=installing?build.size:received
     }
-    text(get('releaseStatus'),installing?'Подтвердите перезапуск в окне Windows.':
+    text(get('releaseStatus'),installing?'Перезапускаем Mortcord…':
       loading?(received===build.size?'Проверяем файл…':'Скачиваем обновление · '+Math.floor(progress.position*100)+'%'):
       checking?'Проверяем GitHub…':
       failed?'Не удалось получить обновление с GitHub. Повторите проверку позже.':
       !release?'Проверьте, есть ли новая версия на GitHub.':
       !available?'У вас последняя версия.':
       native==='unavailable'?'Встроенная установка недоступна в этой сборке.':
-      ready?'Файл проверен. После подтверждения в Windows Mortcord перезапустится.':
-      'Скачаем и проверим обновление. После подтверждения в Windows Mortcord перезапустится.')
+      call?.session()?'После загрузки вы выйдете из звонка. Можно обновиться позже.':
+      ready?'Файл проверен. Mortcord перезапустится.':
+      'Скачаем и проверим обновление. Mortcord перезапустится.')
+    text(get('downloadRelease'),call?.session()?'Выйти и обновить':'Обновить')
+    text(get('installRelease'),call?.session()?'Выйти и установить':'Установить')
     text(get('nativeStatus'),notice)
     get('downloadRelease').hidden=!update || ready
     get('downloadRelease').disabled=checking || native==='waiting'
@@ -206,9 +243,9 @@ export function releaseCenter(dialog,modal,blocked=()=>'') {
     </section>`)
     const panel=get('releasePanel')
     get('checkRelease').onclick=check
-    get('downloadRelease').onclick=begin
+    get('downloadRelease').onclick=()=>begin()
     get('cancelRelease').onclick=cancel
-    get('installRelease').onclick=()=>{approvedPanel=panel;install()}
+    get('installRelease').onclick=()=>{approvedPanel=panel;approvedSession=call?.session();background=false;install()}
     get('laterRelease').onclick=()=>{later();dialog.close()}
     dialog.addEventListener('close',()=>{
       if(approvedPanel===panel) cancel()
@@ -221,7 +258,7 @@ export function releaseCenter(dialog,modal,blocked=()=>'') {
       installed=version
       auto=enabled
       if(!auto) return
-      try {offered=localStorage.getItem(deferredKey)} catch {}
+      if(!call) try {offered=localStorage.getItem(deferredKey)} catch {}
       if(bridge?.addEventListener) {
         native='waiting'
         bridge.addEventListener('message',receive)

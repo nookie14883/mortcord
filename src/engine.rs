@@ -1,7 +1,9 @@
 #[cfg(test)]
 mod channel_tests;
 mod channels;
+mod limits;
 mod magic;
+mod profiles;
 use crate::{
     files::Store,
     quote,
@@ -9,6 +11,7 @@ use crate::{
     voice::Voice,
 };
 use channels::{ChannelRules, Sections};
+use profiles::Banner;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     fmt::Write as _,
@@ -54,11 +57,13 @@ impl Beta {
     fn admit(&mut self, user: u64, op: &str) -> Result<(), String> {
         let class = match op {
             "role" => "role",
-            "role_save" | "role_delete" | "role_restore" | "kick" | "mute" | "disconnect" => {
-                "moderation"
+            "role_save" | "role_color" | "role_delete" | "role_restore" | "kick" | "mute"
+            | "disconnect" => "moderation",
+            "channel_save" | "channel_delete" | "section_save" | "section_delete" | "slow_mode" => {
+                "channels"
             }
-            "channel_save" | "channel_delete" | "section_save" | "section_delete" => "channels",
             "avatar" | "user_avatar" => "avatar",
+            "profile_save" | "server_banner" => "banner",
             _ => "other",
         };
         let writes = self.writes.entry(user).or_default();
@@ -74,7 +79,7 @@ impl Beta {
             || (class == "role" && count >= 10)
             || (class == "moderation" && count >= 20)
             || (class == "channels" && count >= 40)
-            || (class == "avatar" && count >= 3)
+            || (matches!(class, "avatar" | "banner") && count >= 3)
         {
             return Err("Слишком много изменений. Повторите через минуту".into());
         }
@@ -92,6 +97,9 @@ struct Mutes {
 struct User {
     name: String,
     avatar: Option<String>,
+    bio: String,
+    banner: Banner,
+    status: &'static str,
     needs_name: bool,
     seen: Option<Instant>,
 }
@@ -115,12 +123,14 @@ struct Server {
     name: String,
     invites: BTreeMap<String, Invite>,
     avatar: Option<String>,
+    banner: Banner,
     archived_for: Option<u64>,
     left_guests: BTreeSet<u64>,
     left_unassigned: BTreeSet<u64>,
     members: BTreeMap<u64, Role>,
     roles: Roles,
     mutes: BTreeMap<u64, Mutes>,
+    spam: limits::Spam,
     channels: Vec<Channel>,
     sections: Sections,
     magic: Option<u64>,
@@ -134,12 +144,14 @@ impl Server {
             name: name.into(),
             invites: BTreeMap::new(),
             avatar: None,
+            banner: Banner::default(),
             archived_for: None,
             left_guests: BTreeSet::new(),
             left_unassigned: BTreeSet::new(),
             members: BTreeMap::from([(owner, Role::Owner)]),
             roles: Roles::default(),
             mutes: BTreeMap::new(),
+            spam: limits::Spam::default(),
             channels,
             sections: Sections::default(),
             magic: None,
@@ -148,6 +160,10 @@ impl Server {
 
     fn owned_by(&self, user: u64) -> bool {
         self.members.get(&user) == Some(&Role::Owner)
+    }
+
+    fn admin(&self, user: u64) -> bool {
+        matches!(self.role(user), Some(Role::Owner | Role::Admin))
     }
 
     fn role(&self, user: u64) -> Option<Role> {
@@ -243,6 +259,7 @@ struct Channel {
     voice: bool,
     section: u64,
     rules: ChannelRules,
+    slow: limits::SlowMode,
     messages: VecDeque<Message>,
 }
 
@@ -288,6 +305,7 @@ impl Channel {
             voice,
             section: 0,
             rules: ChannelRules::legacy(private),
+            slow: limits::SlowMode::default(),
             messages: VecDeque::new(),
         }
     }
@@ -295,7 +313,7 @@ impl Channel {
     fn write_json(&self, out: &mut String, server: &Server, me: u64, skip: usize) {
         write!(
             out,
-            r#"{{"id":{},"name":{},"kind":"{}","private":{},"section":{},"visibleRoles":{},"useRoles":{},"canUse":{},"canManage":{},"messages":["#,
+            r#"{{"id":{},"name":{},"kind":"{}","private":{},"section":{},"visibleRoles":{},"useRoles":{},"canUse":{},"canManage":{}"#,
             self.id,
             quote(&self.name),
             if self.voice { "voice" } else { "text" },
@@ -307,6 +325,8 @@ impl Channel {
             server.can_manage(me, self)
         )
         .unwrap();
+        self.write_limits(out, server, me);
+        out.push_str(r#","messages":["#);
         for (index, message) in self.messages.iter().skip(skip).enumerate() {
             if index != 0 {
                 out.push(',');
@@ -331,6 +351,8 @@ fn check_fields(op: &str, args: &[&str]) -> Result<(), String> {
         let max = match (op, i) {
             ("avatar", 1) => 60 * 1024,
             ("user_avatar", 0) => PROFILE_AVATAR,
+            ("profile_save", 0) => 180 * 4,
+            ("profile_save" | "server_banner", 1) => profiles::BANNER_FIELD,
             ("send", 1) => BETA_MESSAGE_BYTES,
             ("channel_save", 4) => 1024,
             ("file_put", 4) => 44 * 1024,
@@ -549,6 +571,9 @@ impl Engine {
                 _ => {}
             }
         }
+        if let ("send", [channel, text]) = (e.op, e.args) {
+            return self.send(&e, id(channel)?, text, None).map(|_| ());
+        }
         self.change(e).map(|_| ())
     }
 
@@ -727,11 +752,23 @@ impl Engine {
                 _ => Err(DENIED.into()),
             };
         };
-        if !matches!(op, "voice_media" | "voice_fallback") {
+        if matches!(op, "state" | "start") {
             self.users.get_mut(&me).unwrap().seen = Some(Instant::now());
         }
         match (op, args) {
             ("start", _) => Ok(self.state(me, None, time)),
+            ("presence", [value]) => {
+                let user = self.users.get_mut(&me).ok_or(DENIED)?;
+                user.status = match *value {
+                    "online" => "online",
+                    "dnd" => "dnd",
+                    "away" => "away",
+                    _ => return Err(INVALID.into()),
+                };
+                user.seen = Some(Instant::now());
+                Ok("{}".into())
+            }
+            ("banner_get", [kind, target]) => self.banner(me, kind, id(target)?),
             // Аргумент с постоянным кодом допустим лишь при чтении старого журнала.
             ("create_server", _) if args.len() != 1 => Err(INVALID.into()),
             ("state", [] | [_]) => {
@@ -806,7 +843,10 @@ impl Engine {
                 } else {
                     ChannelAccess::ReadText
                 };
-                self.allowed(me, channel, access)?;
+                let (i, _) = self.allowed(me, channel, access)?;
+                if op == "file_put" {
+                    self.servers[i].check_text_mute(me)?;
+                }
                 self.files
                     .as_mut()
                     .ok_or("Хранилище вложений не подключено")?
@@ -982,6 +1022,9 @@ impl Engine {
                     User {
                         name: nick.to_owned(),
                         avatar: None,
+                        bio: String::new(),
+                        banner: Banner::default(),
+                        status: "online",
                         needs_name: false,
                         seen: None,
                     },
@@ -1028,11 +1071,16 @@ impl Engine {
                     User {
                         name,
                         avatar: None,
+                        bio: String::new(),
+                        banner: Banner::default(),
+                        status: "online",
                         needs_name: legacy,
                         seen: None,
                     },
                 );
             }
+            ("profile_save", [bio, banner]) => self.save_profile(&e, bio, banner)?,
+            ("server_banner", [server, banner]) => self.save_banner(&e, id(server)?, banner)?,
             ("user_avatar", [value]) => {
                 let user = self.users.get_mut(&me).ok_or(DENIED)?;
                 if !value.is_empty() && (value.len() > PROFILE_AVATAR || !valid_avatar(value)) {
@@ -1237,42 +1285,13 @@ impl Engine {
                 server.channels.push(Channel::new(id, name, voice, private));
                 return Ok(response(id));
             }
+            ("slow_mode", [channel, seconds]) => self.set_slow(&e, id(channel)?, seconds)?,
             ("send", [channel, text]) => {
-                let (i, j) = self.allowed(me, id(channel)?, ChannelAccess::WriteText)?;
-                let text = if self.beta.is_some() {
-                    // Сервер проверяет лишь формат конверта. Подлинность проверяет клиент.
-                    if !(42..=BETA_MESSAGE_BYTES).contains(&text.len())
-                        || !text.starts_with("mc1.")
-                        || !text
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b"+/_=-.".contains(&b))
-                    {
-                        return Err("Требуется зашифрованное сообщение формата mc1".into());
-                    }
-                    *text
-                } else {
-                    let text = text.trim();
-                    if text.is_empty() || text.chars().count() > 2000 {
-                        return Err("Сообщение должно содержать от 1 до 2000 символов".into());
-                    }
-                    text
-                };
-                self.journal.append(&e)?;
-                let messages = &mut self.servers[i].channels[j].messages;
-                if messages.len() == HISTORY {
-                    messages.pop_front();
-                }
-                messages.push_back(Message {
-                    id: self.next_message,
-                    author: me,
-                    text_json: quote(text).into_boxed_str(),
-                    time: e.time,
-                    reactions: BTreeMap::new(),
-                });
-                self.next_message += 1;
+                return self.send(&e, id(channel)?, text, Some(Instant::now()));
             }
             ("react", [channel, message, value]) => {
                 let (i, j) = self.allowed(me, id(channel)?, ChannelAccess::WriteText)?;
+                self.servers[i].check_text_mute(me)?;
                 let emoji = EMOJI.into_iter().find(|e| e == value).ok_or(INVALID)?;
                 let message = id(message)?;
                 let m = self.servers[i].channels[j]
@@ -1287,6 +1306,19 @@ impl Engine {
                     if voters.is_empty() {
                         m.reactions.remove(emoji);
                     }
+                }
+            }
+            ("role_color", [server, role, color]) => {
+                let server = id(server)?;
+                let server = self
+                    .servers
+                    .iter_mut()
+                    .find(|s| s.id == server && s.admin(me))
+                    .ok_or(DENIED)?;
+                let updated = server.roles.colored(role, color)?;
+                if updated != server.roles {
+                    self.journal.append(&e)?;
+                    server.roles = updated;
                 }
             }
             ("role_save", [server, role, title, permissions]) => {
@@ -1424,12 +1456,12 @@ impl Engine {
         Ok("{}".into())
     }
 
-    // Считаем объём до сериализации. 128 КиБ покрывают голос, 24 КиБ — профили
+    // Считаем объём до сериализации. 128 КиБ покрывают голос, 76 КиБ — профили
     // без аватаров и архив. Метаданные каналов, ролей и участников считаем отдельно.
     // В строке mc1 нет экранирования. Из 320 байт на поля и 4 реакции
     // две кавычки уже учтены в text_json.
     fn beta_history(&self, me: u64) -> SnapshotBudget {
-        let mut budget = BETA_STATE_BYTES - 152 * 1024;
+        let mut budget = BETA_STATE_BYTES - 204 * 1024;
         let mut members = BTreeSet::new();
         let mut channels = Vec::new();
         let mut avatars = Vec::new();
@@ -1562,9 +1594,10 @@ impl Engine {
             }
             write!(
                 servers,
-                r#"{{"id":{},"name":{},"avatar":{avatar},"invites":[{invites}],"roles":[{}],"baseRole":{},"members":[{members}],"sections":[{}],"magic":{},"channels":["#,
+                r#"{{"id":{},"name":{},"avatar":{avatar},"banner":{},"invites":[{invites}],"roles":[{}],"baseRole":{},"members":[{members}],"sections":[{}],"magic":{},"channels":["#,
                 s.id,
                 quote(&s.name),
+                s.banner.version(),
                 s.roles.json(role),
                 s.roles.base_json(role),
                 s.section_json(me),
@@ -1601,13 +1634,17 @@ impl Engine {
                     })
                     .map(quote)
                     .unwrap_or_else(|| "null".into());
-                let online = shared.contains(&id)
+                let visible = shared.contains(&id);
+                let online = visible
                     && user
                         .seen
                         .is_some_and(|t| t.elapsed() < Duration::from_secs(15));
+                let status=if online {user.status} else {"offline"};
+                let bio=if visible {user.bio.as_str()} else {""};
+                let banner=if visible {user.banner.version()} else {"null".into()};
                 format!(
-                    r#"{{"id":{id},"name":{},"online":{online},"avatar":{avatar}}}"#,
-                    quote(&user.name)
+                    r#"{{"id":{id},"name":{},"online":{online},"avatar":{avatar},"status":"{status}","bio":{},"banner":{banner}}}"#,
+                    quote(&user.name),quote(bio)
                 )
             })
             .collect::<Vec<_>>()
@@ -2038,7 +2075,7 @@ mod tests {
                 out,
                 format!(
                     concat!(
-                        r#"{{"id":8,"name":"общий","kind":"text","private":false,"section":0,"visibleRoles":null,"useRoles":null,"canUse":true,"canManage":{},"messages":["#,
+                        r#"{{"id":8,"name":"общий","kind":"text","private":false,"section":0,"visibleRoles":null,"useRoles":null,"canUse":true,"canManage":{},"slowMode":0,"retryAfter":0,"spamMuted":false,"messages":["#,
                         r#"{{"id":7,"author":7,"text":{},"time":123,"reactions":["#,
                         r#"{{"emoji":"🔥","count":1,"mine":{}}},{{"emoji":"👀","count":1,"mine":{}}}]}}]}}"#
                     ),

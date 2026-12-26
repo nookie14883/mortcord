@@ -30,7 +30,9 @@ export function checkState(data) {
   if(data?.me===null && (data.requiresInvite===undefined || data.requiresInvite===true)
      && Object.keys(data).every(k=>k==='me'||k==='requiresInvite')) return
   const users=unique(data?.users,64)
-  if(!users.has(data.me) || data.users.some(u=>!name(u.name) || !portrait(u.avatar,8192))) throw invalid()
+  if(!users.has(data.me) || data.users.some(u=>!name(u.name) || !portrait(u.avatar,8192)
+    || (u.status!==undefined && !['online','dnd','away','offline'].includes(u.status))
+    || (u.bio!==undefined && !string(u.bio,360)) || (u.banner!=null && !id(u.banner)))) throw invalid()
   unique(data.servers,24)
   unique(data.archived,24)
   if(data.archived.some(s=>!name(s.name))) throw invalid()
@@ -46,7 +48,9 @@ export function checkState(data) {
       if(server.sections.some(s=>!name(s.name))) throw invalid()
     }
     if(server.magic!=null && !id(server.magic)) throw invalid()
+    if(server.banner!=null && !id(server.banner)) throw invalid()
     if(!list(server.roles,18) || server.roles.some(r=>!validRole(r?.id) || !name(r.name)
+      || (r.color!=null && (typeof r.color!=='string' || !/^#[a-f0-9]{6}$/i.test(r.color)))
       || !list(r.permissions,8) || r.permissions.some(k=>!string(k,32)))) throw invalid()
     if(!list(server.invites,10) || server.invites.some(t=>!string(t?.code,32)
       || !/^[0-9a-f]{32}$/i.test(t.code) || !Number.isSafeInteger(t.expires) || t.expires<0

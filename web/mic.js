@@ -2,25 +2,137 @@
 // owns the envelope and delay line so background timer throttling cannot gate speech.
 if (typeof registerProcessor === 'function') {
   const db = power => 10 * Math.log10(Math.max(1e-10, power));
-  registerProcessor('mortcord-mic', class extends AudioWorkletProcessor {
+
+  // Half-overlapping sine windows sum to unity after analysis and synthesis.
+  // Reuse every array, including the FFT plan, on the audio thread.
+  class NoiseFilter {
     constructor() {
+      const n = this.size = 2 ** Math.floor(Math.log2(sampleRate * .024));
+      this.window = new Float32Array(n);
+      this.cos = new Float32Array(n / 2);
+      this.sin = new Float32Array(n / 2);
+      this.order = new Uint16Array(n);
+      for (let i = 0; i < n; i++) {
+        this.window[i] = Math.sin(Math.PI * (i + .5) / n);
+        this.order[i] = (this.order[i >> 1] >> 1) | ((i & 1) * (n >> 1));
+        if (i < n / 2) {
+          this.cos[i] = Math.cos(2 * Math.PI * i / n);
+          this.sin[i] = Math.sin(2 * Math.PI * i / n);
+        }
+      }
+      this.input = new Float32Array(n);
+      this.output = new Float32Array(n);
+      this.real = new Float32Array(n);
+      this.imag = new Float32Array(n);
+      this.floor = new Float32Array(n/2 + 1);
+      this.power = new Float32Array(n/2 + 1);
+      this.gain = new Float32Array(n/2 + 1);
+    }
+
+    reset() {
+      this.position = 0;
+      this.input.fill(0);
+      this.output.fill(0);
+      this.floor.fill(0);
+      this.power.fill(0);
+      this.gain.fill(1);
+    }
+
+    fft(sign) {
+      const {size, real, imag, cos, sin, order} = this;
+      for (let i = 0; i < size; i++) {
+        const j = order[i];
+        if (j <= i) continue;
+        const r = real[i], m = imag[i];
+        real[i] = real[j]; imag[i] = imag[j];
+        real[j] = r; imag[j] = m;
+      }
+      for (let half = 1; half < size; half *= 2) {
+        const step = size / (2 * half);
+        for (let i = 0; i < size; i += 2 * half) {
+          for (let j = i, k = 0; j < i + half; j++, k += step) {
+            const b = j + half;
+            const r = real[b] * cos[k] - imag[b] * sign * sin[k];
+            const m = real[b] * sign * sin[k] + imag[b] * cos[k];
+            real[b] = real[j] - r; imag[b] = imag[j] - m;
+            real[j] += r; imag[j] += m;
+          }
+        }
+      }
+    }
+
+    process(learn) {
+      const {size, position, input, output, real, imag, floor, power, gain} = this;
+      let energy = 0;
+      for (let i = 0; i < size; i++) {
+        const value = input[(i + position) & (size - 1)] * this.window[i];
+        energy += value * value;
+        real[i] = value;
+      }
+      if (energy < 1e-13) {
+        power.fill(0);
+        if (learn) for (let i=0; i<floor.length; i++) floor[i] *= .85;
+        return;
+      }
+      imag.fill(0);
+      this.fft(-1);
+      // Learn stationary background between phrases. Keep some ambience
+      // below the floor to avoid isolated, metallic-sounding spectral holes.
+      for (let i = 0; i <= size/2; i++) {
+        const p = real[i] * real[i] + imag[i] * imag[i];
+        if (learn) floor[i] += .12 * (p - floor[i]);
+        power[i] += .45 * (p - power[i]);
+        const ratio = power[i] / (floor[i] + 1e-12);
+        // A persistent low rumble can sit just below the first vocal
+        // harmonic. Avoid lifting it together with that harmonic.
+        const low = i * sampleRate / size < 65 && floor[i] > 1e-6;
+        const target = Math.min(1, Math.max(.11, (ratio - 1.5) * (low ? .045 : .32)));
+        gain[i] += (target - gain[i]) * (target > gain[i] ? 1 : .55);
+      }
+      for (let i = 0; i < size; i++) {
+        const k = Math.min(i, size - i);
+        const g = gain[k] * .82 + .09 * (gain[k-1] ?? gain[k]) + .09 * (gain[k+1] ?? gain[k]);
+        real[i] *= g;
+        imag[i] *= g;
+      }
+      this.fft(1);
+      for (let i = 0; i < size; i++) {
+        output[(i + position) & (size - 1)] += real[i] * this.window[i] / size;
+      }
+    }
+
+    sample(x, learn) {
+      const i = this.position;
+      const value = this.output[i];
+      this.output[i] = 0;
+      this.input[i] = x;
+      this.position = (i + 1) & (this.size - 1);
+      if (this.position % (this.size / 2) === 0) this.process(learn);
+      return value;
+    }
+  }
+
+  registerProcessor('mortcord-mic', class extends AudioWorkletProcessor {
+    constructor(options) {
       super();
       this.delay = new Float32Array(Math.round(sampleRate * 0.04));
       this.smoothed = new Float32Array(this.delay.length);
+      this.filter = new NoiseFilter();
       this.attack = 1 - Math.exp(-1 / (sampleRate * 0.003));
       this.release = 1 - Math.exp(-1 / (sampleRate * 0.009));
       this.count = 0;
-      this.port.onmessage = ({data}) => {
+      const configure = data => {
         if (data.reset) {
           this.delay.fill(0);
           this.smoothed.fill(0);
+          this.filter.reset();
           this.position = this.hold = this.volume = this.power = 0;
           this.count = this.energy = this.speakingUntil = 0;
           this.written = 0;
           this.last = this.high = this.candidate = this.burst = this.duration = 0;
           this.peak = -100;
           this.floor = -58;
-          this.gainDb = this.measured = 0;
+          this.gainDb = this.measured = this.freeze = 0;
           this.voiced = false;
         }
         // The native hotkey reports regularly. Expire it on the audio thread
@@ -28,28 +140,36 @@ if (typeof registerProcessor === 'function') {
         this.expires = data.native ? currentTime + 0.65 : Infinity;
         this.params = data;
       };
+      this.port.onmessage = ({data}) => configure(data);
+      if (options?.processorOptions?.reset) configure(options.processorOptions);
     }
 
     // Sample the recent input at ~8 kHz. A repeated waveform over pitch
     // periods of 2–13 ms helps keep vowels out of the noise floor estimate.
-    periodic() {
+    period(before = 0) {
       const {delay, position} = this, step = Math.max(1, Math.round(sampleRate / 8000));
-      const size = delay.length, end = position + size;
-      const begin = end - Math.round(sampleRate * .016);
-      for (let lag = Math.round(sampleRate * .002); lag <= sampleRate * .013; lag += step) {
+      const size = delay.length, end = position + size - before;
+      const begin = end - Math.round(sampleRate * (before ? .010 : .016));
+      if (begin < sampleRate * .013) return 0;
+      let dip = false, best = .9, period = 0;
+      for (let lag = step; lag <= sampleRate * .013; lag += step) {
         let energy = 0, cross = 0;
         for (let i = begin; i < end; i += step) {
           const a = delay[i % size], b = delay[(i - lag) % size];
           energy += a * a + b * b;
           cross += a * b;
         }
-        if (2 * cross > .58 * energy) return true;
+        if (2 * cross < .25 * energy) dip = true;
+        if (!dip || lag < sampleRate * .002 || energy < 1e-9) continue;
+        const score = 2 * cross / energy;
+        if (!before && score > .65) return lag;
+        if (score > best) { best = score; period = lag; }
       }
-      return false;
+      return period;
     }
 
     // Look ahead inside the existing pre-roll. Only soften a sharp treble
-    // attack if it has also decayed within 16 ms. Leave sustained sounds alone.
+    // attack if it has also decayed within 12–15 ms. Leave sustained sounds alone.
     suppressClick(n, high, bright) {
       if (!this.burst && bright && high > Math.max(1e-6, this.high * 12)) {
         this.burst = high;
@@ -58,7 +178,7 @@ if (typeof registerProcessor === 'function') {
       this.high += (high - this.high) * (1 - Math.exp(-n / (sampleRate * .035)));
       if (!this.burst) return;
       this.burst = Math.max(this.burst, high);
-      if (this.duration >= sampleRate * .016) {
+      if (this.duration >= sampleRate * .012) {
         if (high < this.burst * .12) this.soften();
         this.burst = 0;
       }
@@ -79,9 +199,16 @@ if (typeof registerProcessor === 'function') {
         smoothed[i] = sum / (2 * radius + 1);
         sum -= delay[(start + i - radius) % size];
       }
+      // When the preceding pitch is highly consistent, blend in one
+      // matching period so the click repair preserves more vocal detail.
+      const period = this.period(duration + fade);
       for (let i = 0; i < length; i++) {
         const k = (start + i) % size;
         const weight = Math.min(1, i / fade, (length - i) / (fade * 8));
+        if (period && i < period) {
+          const mix = .85 * Math.min(1, (period - i) / (2 * fade));
+          smoothed[i] += (delay[(start + i - period) % size] - smoothed[i]) * mix;
+        }
         delay[k] += (smoothed[i] - delay[k]) * weight;
       }
     }
@@ -112,16 +239,20 @@ if (typeof registerProcessor === 'function') {
       this.power = power + (this.power - power) * smoothing;
       const raw = db(power), signal = db(this.power);
       let gain = p.gain, threshold = p.threshold - p.gainDb;
-      if (p.calibrate) {
+      if (p.calibrate || p.noise) {
         this.measured += n;
         if (this.measured >= sampleRate * .016) {
           this.measured = 0;
-          this.voiced = raw > -65 && this.periodic();
+          this.voiced = raw > -65 && this.period() > 0;
           if (!this.voiced && !this.burst) {
             const floor = Math.max(-70, Math.min(-32, raw));
             this.floor += (floor - this.floor) * (floor > this.floor ? .25 : .1);
           }
         }
+      }
+      this.freeze = this.voiced || this.burst || signal > this.floor + 8
+        ? sampleRate * .08 : Math.max(0,this.freeze - n);
+      if (p.calibrate) {
         // Measure the gate before gain. Amplifying a quiet speaker must
         // not recursively amplify background noise or keep the gate open.
         threshold = Math.max(-59, this.floor + 9);
@@ -138,18 +269,18 @@ if (typeof registerProcessor === 'function') {
       // as speech. The 40 ms delay retains the start of the first syllable.
       this.peak = Math.max(raw, this.peak - 420 * n / sampleRate);
       const limit = threshold - (this.hold ? 3 : 0);
-      if (raw >= Math.max(limit - 2, this.peak - 9) && !bright) this.candidate = Math.min(sampleRate * .034, this.candidate + n);
+      if (raw >= Math.max(limit - 2, this.peak - 9) && (!bright || this.voiced && !this.burst)) this.candidate = Math.min(sampleRate * .034, this.candidate + n);
       else this.candidate = Math.max(0, this.candidate - 2 * n);
-      const confirmed = !p.noise || this.candidate >= sampleRate * .026;
+      const confirmed = !p.noise || (this.candidate >= sampleRate * .026 && (this.voiced || signal >= this.floor + 8));
       if (signal >= limit && confirmed) this.hold = sampleRate * 0.24;
       else this.hold = Math.max(0, this.hold - n);
       const gate = !p.automatic || this.hold > 0;
       const open = !p.testing && gate;
       const target = gate ? gain : 0;
       const rate = target > this.volume ? this.attack : this.release;
-      // Push-to-talk needs no gate pre-roll. Delay only for the short click
-      // detector, keeping the longer analysis history for calibration.
-      const offset = p.automatic ? 0 : p.noise ? Math.floor(this.delay.length / 2) : -1;
+      // Share the same 40 ms lookahead between click suppression and the
+      // spectral filter. No extra block delay on voice activation.
+      const offset = p.noise ? this.filter.size : p.automatic ? 0 : -1;
       let energy = 0;
       for (let i = 0; i < n; i++) {
         let value = input[i];
@@ -158,6 +289,7 @@ if (typeof registerProcessor === 'function') {
           this.delay[this.position] = input[i];
           this.position = (this.position + 1) % this.delay.length;
         }
+        if (p.noise) value = this.filter.sample(value, !this.freeze);
         this.volume += (target - this.volume) * rate;
         const sample = Math.max(-1, Math.min(1, value * this.volume));
         // A test uses exactly the call's processing, but its samples only

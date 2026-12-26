@@ -434,6 +434,27 @@ unsafe extern "system" fn profile_message(_: Raw, view: Raw, args: Raw) -> HRESU
             super::set_call(value == "call:active");
             return S_OK;
         }
+        if value == "presence:check" {
+            use windows_sys::Win32::System::SystemInformation::GetTickCount;
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+                GetLastInputInfo, LASTINPUTINFO,
+            };
+            let mut last = LASTINPUTINFO {
+                cbSize: size_of::<LASTINPUTINFO>() as u32,
+                dwTime: 0,
+            };
+            if GetLastInputInfo(&mut last) == 0 {
+                return S_OK;
+            }
+            // Only a boolean leaves the host, never input events or timestamps.
+            let elapsed = GetTickCount().wrapping_sub(last.dwTime);
+            let status = if (300_000..=i32::MAX as u32).contains(&elapsed) {
+                w!("presence:idle")
+            } else {
+                w!("presence:active")
+            };
+            return (api.post_string)(view, status);
+        }
         if let Some(address) = external_url(&value) {
             let url = wide(address.as_ref());
             let result = windows_sys::Win32::UI::Shell::ShellExecuteW(

@@ -78,6 +78,7 @@ const ALL: [Permission; 8] = [Write, Voice, Private, Channels, Avatar, Kick, Mut
 struct Definition {
     name: String,
     permissions: BTreeSet<Permission>,
+    color: Option<String>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -101,6 +102,7 @@ impl Default for Roles {
                 Definition {
                     name: name.into(),
                     permissions: permissions.iter().copied().collect(),
+                    color: None,
                 },
             );
         }
@@ -114,7 +116,7 @@ impl Default for Roles {
 impl Roles {
     pub fn json_budget(&self) -> usize {
         // До 32 символов UTF-8 в имени, 8 прав, идентификатор и служебные поля.
-        self.definitions.len() * 352 + 168
+        self.definitions.len() * 376 + 192
     }
 
     pub fn parse(&self, id: &str) -> Option<Role> {
@@ -191,9 +193,30 @@ impl Roles {
             Definition {
                 name: name.into(),
                 permissions,
+                color: self.definitions.get(&role).and_then(|d| d.color.clone()),
             },
         );
         Ok((updated, role))
+    }
+
+    pub fn colored(&self, id: &str, value: &str) -> Result<Self, &'static str> {
+        let role = self.parse(id).ok_or("Неизвестная роль")?;
+        let mut updated = self.clone();
+        let def = updated
+            .definitions
+            .get_mut(&role)
+            .ok_or("Укажите роль для изменения цвета")?;
+        def.color = if value.is_empty() {
+            None
+        } else if value.len() == 7
+            && value.starts_with('#')
+            && value[1..].bytes().all(|c| c.is_ascii_hexdigit())
+        {
+            Some(value.to_ascii_lowercase())
+        } else {
+            return Err("Укажите цвет в формате #rrggbb");
+        };
+        Ok(updated)
     }
 
     pub fn remove(&mut self, role: Role) {
@@ -227,7 +250,7 @@ impl Roles {
     // передаём отдельным полем и не занимаем слот пользовательской роли.
     pub fn base_json(&self, viewer: Role) -> String {
         format!(
-            r#"{{"id":"none","name":"Без роли","permissions":[],"custom":false,"assignable":{},"canEdit":false,"canDelete":false}}"#,
+            r#"{{"id":"none","name":"Без роли","permissions":[],"custom":false,"assignable":{},"canEdit":false,"canDelete":false,"color":null}}"#,
             self.can_assign(viewer, Role::Unassigned)
         )
     }
@@ -235,7 +258,8 @@ impl Roles {
     pub fn json(&self, viewer: Role) -> String {
         self.definitions.iter().map(|(&id, def)| {
             let permissions = def.permissions.iter().map(|p| quote(p.name())).collect::<Vec<_>>().join(",");
-            format!(r#"{{"id":"{}","name":{},"permissions":[{permissions}],"custom":{},"assignable":{},"canEdit":{},"canDelete":{}}}"#,
+            let color=def.color.as_deref().map(quote).unwrap_or_else(||"null".into());
+            format!(r#"{{"id":"{}","name":{},"permissions":[{permissions}],"custom":{},"assignable":{},"canEdit":{},"canDelete":{},"color":{color}}}"#,
                 id.id(), quote(&def.name), id.custom(), self.can_assign(viewer, id),viewer==Role::Owner && id.custom(),self.can_delete(viewer,id))
         }).collect::<Vec<_>>().join(",")
     }

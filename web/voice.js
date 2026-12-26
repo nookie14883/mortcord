@@ -145,7 +145,7 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
   const voice = {
     sounds,
     video: createVideo(peers, () => ({selfId, enabled:!!codecs && !!report, muted:voice.serverMuted}),
-      () => { publishStatus(); onChange(); }, onError),
+      () => { publishStatus(); onChange(); }, onError, storagePrefix),
     mic: capture.mic,
     channelId: null, connecting: false, muted: false, deafened: false, serverMuted: false,
     get session() { return session ?? null; },
@@ -329,7 +329,7 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
 
   function peerCue(kind) {
     const now = performance.now();
-    if (!session || voice.deafened || now - lastPeerCue < 150) return;
+    if (!session || voice.deafened || voice.doNotDisturb || now - lastPeerCue < 150) return;
     lastPeerCue = now;
     sounds.play(capture.context, kind);
   }

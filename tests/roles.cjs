@@ -37,17 +37,21 @@ async function noModeration(page,name) {
   await page.keyboard.press('Escape')
 }
 async function muteBoth(moderator,muted) {
-  for (const key of ['muteText','muteVoice']) {
-    await action(moderator,key).click()
-    await moderator.locator('#dialog [data-action="'+key+'"][aria-pressed="'+muted+'"]').waitFor()
-  }
+  await member(moderator,'Борис').click()
+  await action(moderator,'muteText').click()
+  await moderator.locator('#dialog [data-action=muteText][aria-pressed='+muted+']').waitFor()
+  for(const key of ['muteVoice','disconnect']) assert.equal(await action(moderator,key).count(),0)
+  await moderator.keyboard.press('Escape')
+  await moderator.locator('#channels .listener').filter({hasText:'Борис'}).click({button:'right'})
+  await moderator.click('#actions [data-action=muteVoice][aria-pressed='+!muted+']')
 }
 
 async function main() {
   const browser = await chromium.launch({
     executablePath:process.env.MORTCORD_CHROMIUM || undefined,
     chromiumSandbox:true,
-    args:['--use-fake-device-for-media-stream','--disable-background-networking','--disable-component-update',
+    args:['--use-fake-device-for-media-stream','--use-fake-ui-for-media-stream','--mute-audio',
+      '--disable-background-networking','--disable-component-update',
       '--no-default-browser-check','--disable-sync','--metrics-recording-only']
   })
   const errors = []
@@ -98,17 +102,18 @@ async function main() {
     await noModeration(mod,'Алиса')
 
     stage = 'Мут текста и голоса'
-    await member(mod,'Борис').click()
+    await voice(peer).click()
+    await mod.locator('#channels .listener').filter({hasText:'Борис'}).waitFor()
     await muteBoth(mod,true)
     await peer.locator('#readonly').waitFor()
     await voice(peer,'[data-listen-only=true]').waitFor()
     assert.notEqual(await voice(peer).getAttribute('aria-disabled'),'true')
     assert.equal(await composer(peer).isVisible(),false)
     await muteBoth(mod,false)
-    await mod.keyboard.press('Escape')
     await composer(peer).waitFor()
     await voice(peer,':not([data-listen-only=true])').waitFor()
     assert.notEqual(await voice(peer).getAttribute('aria-disabled'),'true')
+    await peer.click('#call [data-action=leave]')
     await enter(composer(peer),'Снова на связи')
     await mod.locator('#messages').getByText('Снова на связи').waitFor()
 

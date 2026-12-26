@@ -1,6 +1,7 @@
 import {icon} from './icons.js'
 import {attachment,fileCard} from './files.js'
 import {directory,mentionText} from './mentions.js'
+import {unpack,preview,replyLink} from './replies.js'
 
 const clock=new Intl.DateTimeFormat('ru-RU',{hour:'2-digit',minute:'2-digit'})
 const calendar=new Intl.DateTimeFormat('ru-RU',{day:'numeric',month:'long',year:'numeric'})
@@ -29,9 +30,9 @@ export function createTimeline({feed,latest,results,escape,avatar,btn,paintAvata
     updateJump()
   })
 
-  function text(m,pattern,entries,me,role) {
+  function text(m,body,pattern,entries,me,role) {
     const format=value=>pattern?value.split(pattern).map((part,i)=>i%2?'<mark>'+escape(part)+'</mark>':escape(part)).join(''):escape(value)
-    return messageLinks(m.text,network(),endpoint()).map((part,i)=>{
+    return messageLinks(body,network(),endpoint()).map((part,i)=>{
       if(i%2) return `<button type="button" class="chat-invite" data-action="openInvite" data-id="${m.id}" data-part="${i}">${icon('invite',17)}Войти на сервер${icon('right',16)}</button>`
       return part.includes('<@')?mentionText(part,entries,me,role,format):format(part)
     }).join('')
@@ -54,14 +55,17 @@ export function createTimeline({feed,latest,results,escape,avatar,btn,paintAvata
     const today=new Date().toDateString()
     const next=new Map()
     let entries
+    const roster=()=>entries??=directory(server,users)
+    const byId=new Map(channel.messages.map(m=>[m.id,m]))
     let previous, day, changed=false, incoming=false
     for(const m of channel.messages) {
       const old=rows.get(m.id)
-      const meta=old?.text===m.text?old.meta:attachment(m.text)
-      const tagged=!meta && m.text.includes('<@')
-      if(tagged) entries??=directory(server,users)
-      const display=tagged?mentionText(m.text,entries):m.text
+      const body=old?.text===m.text?old.body:unpack(m)
+      const meta=old?.text===m.text?old.meta:attachment(body.text)
+      const tagged=!meta && body.text.includes('<@')
+      const display=tagged?mentionText(body.text,roster()):body.text
       if(pattern && !pattern.test(meta?.name??display)) continue
+      const quote=body.reply && preview(byId.get(body.reply),users,roster)
       const user=users.get(m.author)
       const date=new Date(m.time*1000)
       const label=date.toDateString()===today?'Сегодня':calendar.format(date)
@@ -74,6 +78,7 @@ export function createTimeline({feed,latest,results,escape,avatar,btn,paintAvata
       // Reuse unchanged nodes even when the API returns new objects or trims history.
       const fields=[m.author,m.time,m.text,user.name,!!user.avatar,me,rights.write,filter,divider,grouped]
       if(tagged) fields.push(display,rights.member.role)
+      if(body.reply) fields.push(quote?.author,quote?.text)
       for(const r of reactions) fields.push(r.emoji,r.count,r.mine)
       if(old && old.fields.length===fields.length && fields.every((v,i)=>v===old.fields[i])) {
         next.set(m.id,old)
@@ -82,14 +87,16 @@ export function createTimeline({feed,latest,results,escape,avatar,btn,paintAvata
       const time=clock.format(date)
       const chips=reactions.map(r=>`<button data-action="react" data-id="${m.id}" data-emoji="${escape(r.emoji)}" class="reaction ${r.mine?'mine':''}" aria-pressed="${r.mine}" ${rights.write?'':'disabled'}>${escape(r.emoji)} <span>${r.count}</span></button>`).join('')
       const add=rights.write?btn('addReaction','react','Добавить реакцию',m.id,'react-add'):''
+      const reply=rights.write?btn('reply','reply','Ответить',m.id,'reply-add'):''
       const head=grouped?`<time aria-label="${escape(user.name)}, ${time}">${time}</time>`:avatar(m.author)
-      template.innerHTML=`<article data-message="${m.id}" class="message ${me===m.author?'own':''} ${grouped?'grouped':''}">
+      template.innerHTML=`<article data-message="${m.id}" data-user-id="${m.author}" class="message ${me===m.author?'own':''} ${grouped?'grouped':''}">
         ${divider?`<div class="day">${divider}</div>`:''}
         ${head}<div class="copy">
           ${grouped?'':`<div class="meta"><button data-action="member" data-id="${m.author}">${escape(user.name)}</button><time>${time}</time></div>`}
-          ${meta?fileCard(m,meta,escape):`<div class="text">${text(m,pattern,entries,m.author===me?null:me,rights.member.role)}</div>`}
+          ${body.reply?replyLink(body.reply,quote,escape):''}
+          ${meta?fileCard(m,meta,escape):`<div class="text">${text(m,body.text,pattern,entries,m.author===me?null:me,rights.member.role)}</div>`}
           ${chips?`<div class="reactions">${chips}${add}</div>`:''}
-          ${chips?'':add}
+          ${reply?`<div class="message-tools">${reply}${chips?'':add}</div>`:''}
         </div></article>`
       const node=template.content.firstElementChild
       paintAvatars(node)
@@ -98,7 +105,7 @@ export function createTimeline({feed,latest,results,escape,avatar,btn,paintAvata
         if(near) node.classList.add('arrive')
       }
       if(old && !changedQuery && chips!==old.chips) node.querySelector('.reactions')?.classList.add('pop')
-      next.set(m.id,{node,fields,text:m.text,meta,chips})
+      next.set(m.id,{node,fields,text:m.text,meta,chips,body})
       changed=true
     }
     for(const [id,row] of rows) {

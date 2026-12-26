@@ -18,6 +18,15 @@ function syntheticDevices() {
       window.videoTestPc = this
     }
   }
+  const stats = RTCRtpSender.prototype.getStats
+  RTCRtpSender.prototype.getStats = async function () {
+    const report = await stats.call(this)
+    if (!window.stress || this.track?.kind !== 'video') return report
+    // Keep the actual video stream and codec. Simulate only the overload
+    // flag because headless Chromium and real machines vary in CPU speed.
+    return new Map([...report].map(([k,r]) => [k,r.type === 'outbound-rtp' ?
+      {...r,qualityLimitationReason:'cpu'} : r]))
+  }
   const request = window.fetch
   window.fetch = (...args) => {
     if (args[1]?.body?.startsWith?.('voice_signal\0')) window.signalCount++
@@ -37,7 +46,7 @@ function syntheticDevices() {
     return output.stream
   }
   async function image(kind, options) {
-    window.prompts.push({kind,audio:options.audio,click:navigator.userActivation.isActive})
+    window.prompts.push({kind,video:options.video,audio:options.audio,click:navigator.userActivation.isActive})
     if (window.deny) {
       window.deny = false
       throw new DOMException('Пользователь отказался','NotAllowedError')
@@ -92,6 +101,28 @@ async function liveAudio(page) {
 }
 const noVideo = p => p.locator('#videos').waitFor({state:'hidden'})
 const released = p => p.waitForFunction(() => window.sources.every(t => t.readyState === 'ended'))
+async function screen(p,expected,selection) {
+  const count = await p.evaluate(()=>prompts.length)
+  await click(p,'screen')
+  const options = p.locator('#screenOptions')
+  await options.waitFor()
+  assert.equal(await p.evaluate(()=>prompts.length),count)
+  const values = name => options.locator('input[name="'+name+'"]').evaluateAll(list=>list.map(i=>+i.value))
+  assert.deepEqual(await values('height'),[480,720,1080,1440])
+  assert.deepEqual(await values('fps'),[30,60,120])
+  const selected = await options.locator('input:checked').evaluateAll(list=>list.map(i=>+i.value))
+  assert.deepEqual(selected,expected)
+  if (selection) {
+    const [h,f] = selection
+    await options.locator('input[name=height][value="'+h+'"]').check()
+    await options.locator('input[name=fps][value="'+f+'"]').check()
+    await p.click('#screenStart')
+    await p.waitForFunction(n=>prompts.length>n,count)
+    const video = await p.evaluate(()=>prompts.at(-1).video)
+    const width = {480:854,720:1280,1080:1920,1440:2560}[h]
+    assert.deepEqual(video,{width:{ideal:width,max:width},height:{ideal:h,max:h},frameRate:{ideal:f,max:f}})
+  }
+}
 async function frame(page, kind) {
   const tile = page.locator('#videos .video-tile:not(.video-self)[data-kind="'+kind+'"]')
   await tile.waitFor()
@@ -152,8 +183,12 @@ async function main() {
       await noVideo(p)
     }
 
+    await screen(a,[720,30])
+    await a.locator('#screenOptions input[value="1440"]').check()
+    await a.keyboard.press('Escape')
+    assert.equal(await a.evaluate(()=>prompts.length),0)
     await a.evaluate(() => window.deny = true)
-    await click(a,'screen')
+    await screen(a,[720,30],[480,60])
     await a.waitForFunction(() => !window.deny)
     await noVideo(a)
     await click(a,'camera')
@@ -162,10 +197,26 @@ async function main() {
     await b.locator('dialog.video-focus[open] video').waitFor()
     await b.keyboard.press('Escape')
     await b.locator('dialog.video-focus').waitFor({state:'detached'})
-    await click(b,'screen')
+    await screen(b,[720,30],[1440,120])
     await frame(a,'screen')
+    await b.locator('.video-self .video-caption').filter({hasText:'320×180'}).waitFor()
+    const cap = await b.evaluate(() => {
+      const sender = window.videoTestPc.getSenders().find(s=>s.track?.kind==='video')
+      window.encoding = () => sender.getParameters().encodings[0]
+      return window.encoding()
+    })
+    assert.ok(cap.maxFramerate<=12 && cap.maxBitrate<=10000000)
+    await b.evaluate(() => window.stress = true)
+    await b.waitForFunction(before => window.encoding().maxBitrate<before,cap.maxBitrate)
+    await b.locator('.video-self .video-caption.limited').waitFor()
+    await b.evaluate(() => window.stress = false)
     await frame(b,'camera')
-    await click(a,'screen')
+    // Settings dismissal must not interrupt a running camera.
+    await screen(a,[480,60])
+    await a.keyboard.press('Escape')
+    await frame(b,'camera')
+    assert.equal(await a.evaluate(() => sources[0].readyState),'live')
+    await screen(a,[480,60],[1080,30])
     await frame(b,'screen')
     assert.equal(await a.evaluate(() => sources[0].readyState),'ended')
     await a.locator('#videos .video-stop').click()
@@ -185,7 +236,7 @@ async function main() {
     // A server mute must stop the source, not merely remove the remote tile.
     await click(b,'camera')
     await frame(a,'camera')
-    await a.locator('#people .member').filter({hasText:'Борис'}).click()
+    await a.locator('#channels .listener').filter({hasText:'Борис'}).click()
     await click(a,'muteVoice')
     await released(b)
     await noVideo(a)
@@ -195,7 +246,7 @@ async function main() {
     await noVideo(b)
     // A late getDisplayMedia result after hang-up must be stopped immediately.
     await b.evaluate(() => window.delayCapture = true)
-    await click(b,'screen')
+    await screen(b,[1440,120],[1440,120])
     await b.waitForFunction(() => !!window.finishPicker)
     await click(b,'leave')
     await b.evaluate(() => window.finishPicker())

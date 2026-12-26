@@ -1,0 +1,188 @@
+// Профиль, статус и оформление.
+import {icon} from './icons.js'
+import {bannerFile} from './banner.js'
+
+const labels={online:'В сети',away:'Нет на месте',dnd:'Не беспокоить',offline:'Не в сети'}
+export const statusOf=u=>!u.online?'offline':u.status==='away'||u.status==='dnd'?u.status:'online'
+export const statusLabel=u=>labels[statusOf(u)]
+const statuses=['online','away','dnd']
+const safeData=/^data:image\/(?:jpeg|gif);base64,[A-Za-z0-9+/]+={0,2}$/
+const picker=`<div class="art-picker">
+  <button type="button" class="erase" title="Сбросить обложку" hidden>${icon('restore',16)}</button>
+  <button type="button" class="choose">${icon('image',16)}Обложка</button>
+  <input type="file" accept="image/gif,image/jpeg,image/png,image/webp" hidden></div>`
+
+export function profileCards({context,dialog,modal,escape,avatar,api,notify,resources,archiveList}) {
+  const cache=new Map()
+  const bridge=window.chrome?.webview
+  let active=Date.now(),idle=false,lastCheck=0,lastSent=0,inFlight=false,auto=false
+  const key=()=>'mortcord.presence.'+context().profile.id
+  function preferred() {
+    try {const s=localStorage.getItem(key()); if(statuses.includes(s)) return s} catch {}
+    return 'online'
+  }
+  function presence() {
+    const {state,users,voice}=context()
+    const me=state?.me&&users.get(state.me)
+    if(!me?.status) return
+    const now=Date.now()
+    if(bridge && now-lastCheck>12000) {
+      lastCheck=now
+      bridge.postMessage('presence:check')
+    }
+    const manual=preferred()
+    voice.doNotDisturb=manual==='dnd'
+    auto=manual==='online' && !voice.session && (bridge?idle:now-active>=300000)
+    const status=auto?'away':manual
+    if(inFlight || now-lastSent<3000 || me.status===status) return
+    lastSent=now
+    inFlight=true
+    api('presence',status).catch(()=>{}).finally(()=>{inFlight=false})
+  }
+  bridge?.addEventListener('message',e=>{
+    if(e.data==='presence:idle'||e.data==='presence:active') {
+      idle=e.data==='presence:idle'
+      presence()
+    }
+  })
+  for(const name of ['keydown','pointerdown','pointermove']) addEventListener(name,()=>{
+    active=Date.now()
+    idle=false
+    if(auto) presence()
+  },{passive:true})
+
+  function paint(node,value) {
+    if(value) node.style.setProperty('--art','url("'+value+'")')
+    else node.style.removeProperty('--art')
+  }
+  async function mount(node,kind,target) {
+    if(!node || !target?.banner) return ''
+    const tag=[kind,target.id,target.banner].join('/')
+    if(!cache.has(tag)) {
+      if(cache.size>=16) cache.delete(cache.keys().next().value)
+      cache.set(tag,api('banner_get',kind,target.id).then(result=>{
+        if(result.version!==target.banner || typeof result.banner!=='string' || result.banner.length>63000 || !safeData.test(result.banner))
+          throw new Error('Обложка изменилась. Откройте ещё раз.')
+        return result.banner
+      }).catch(e=>{cache.delete(tag);throw e}))
+    }
+    const data=await cache.get(tag)
+    if(node.isConnected) paint(node,data)
+    return data
+  }
+  function bind(kind,target) {
+    const form=dialog.querySelector('form'),area=form.querySelector('.art-picker')
+    const remove=area.querySelector('.erase'),choose=area.querySelector('.choose'),input=area.querySelector('input')
+    const error=form.querySelector('#error')
+    function loading(value) {
+      choose.disabled=remove.disabled=form.querySelector('.primary').disabled=value
+      form.artBusy=value
+    }
+    function set(data) {
+      form.art=data
+      remove.hidden=!data
+      paint(area,data)
+    }
+    loading(true)
+    mount(area,kind,target).then(data=>{
+      form.original=data
+      set(data)
+    }).catch(e=>{error.textContent=e.message;remove.hidden=false}).finally(()=>loading(false))
+    remove.onclick=()=>{set('');error.textContent=''}
+    choose.onclick=()=>input.click()
+    input.onchange=async()=>{
+      const file=input.files[0]
+      if(!file) return
+      input.value=''
+      loading(true)
+      error.textContent=''
+      try {
+        const data=await bannerFile(file,kind==='server')
+        const img=new Image()
+        img.src=data
+        await img.decode()
+        set(data)
+      } catch(e) {error.textContent=e instanceof DOMException?'Не удалось открыть изображение.':e.message}
+      finally {loading(false)}
+    }
+  }
+  function edit() {
+    const {state,users,profile,client}=context()
+    const u=users.get(state.me)
+    const status=preferred()
+    modal('Мой профиль',picker+`<div class="portrait-row">
+      <button type="button" data-action="userAvatar" title="Изменить аватар">${avatar(u.id,true)}${icon('pencil',14)}</button>
+      <button type="button" data-action="copyId" title="Скопировать ID" class="copy-id">ID · ${profile.id.toUpperCase().match(/.{1,4}/g).join(' ')}${icon('copy',14)}</button></div>
+      <div class="name-status"><label>Ник<input required maxlength="32" name="name" autocomplete="off" value="${escape(u.name)}"></label>
+      <label>Статус<select name="status">${statuses.map(s=>`<option value="${s}" ${s===status?'selected':''}>${labels[s]}</option>`).join('')}</select></label></div>
+      <label>О себе<textarea rows="2" name="bio" maxlength="180" placeholder="Чем увлекаетесь?">${escape(u.bio||'')}</textarea></label>`,'profile')
+    bind('user',u)
+    const form=dialog.querySelector('form')
+    form.elements.status.onchange=()=>{
+      const dot=form.querySelector('.avatar i')
+      dot.className=form.elements.status.value
+      dot.title=labels[dot.className]
+    }
+    form.elements.name.oninput=()=>{
+      const initial=form.querySelector('.avatar b')
+      if(initial) initial.textContent=Array.from(form.elements.name.value.trim()||u.name)[0].toLocaleUpperCase()
+    }
+    dialog.insertAdjacentHTML('beforeend',archiveList()+`<div class="profile-tools">
+      <button data-action="audio">${icon('audio',17)}Звук</button>
+      <button data-action="updates">${icon('download',16)}Обновления · ${escape(client.version)}</button>
+      </div>${resources()}`)
+  }
+  function serverBanner() {
+    const {server}=context()
+    modal('Обложка сервера',picker,'serverBanner')
+    dialog.querySelector('form').dataset.server=server.id
+    bind('server',server)
+  }
+  function checked(form) {
+    if(form.artBusy || form.art===undefined) throw new Error('Дождитесь загрузки обложки или выберите другую.')
+    return form.art
+  }
+  async function saveCover(form) {
+    if(+form.dataset.server!==context().server?.id) throw new Error('Сервер изменился.')
+    const data=checked(form)
+    if(data!==form.original) await api('server_banner',form.dataset.server,data)
+  }
+  async function save(form,data,name) {
+    const {users,state,voice}=context()
+    const u=users.get(state.me)
+    const bio=data.get('bio').trim(),status=data.get('status')
+    const art=checked(form)
+    if(bio!==(u.bio||'') || art!==form.original) await api('profile_save',bio,art)
+    if(name!==u.name) await api('rename',name)
+    if(status!==preferred() || status!==u.status) {
+      await api('presence',status)
+      lastSent=Date.now()
+      voice.doNotDisturb=status==='dnd'
+      try {localStorage.setItem(key(),status)} catch {notify('Статус сохранён только до перезапуска.')}
+    }
+  }
+  let queued=false
+  function decorate() {
+    if(queued) return
+    queued=true
+    queueMicrotask(()=>{
+      queued=false
+      const {server,state}=context()
+      if(!server) return
+      const cover=document.querySelector('#server .cover')
+      if(cover && server.banner && !cover.dataset.loaded) {
+        cover.dataset.loaded='1'
+        mount(cover,'server',server).catch(()=>{delete cover.dataset.loaded})
+      }
+      const colors=new Map(server.roles.map(r=>[r.id,/^#[a-f0-9]{6}$/i.test(r.color)?r.color:'']))
+      const people=new Map(server.members.map(m=>[m.id,colors.get(m.role)]))
+      for(const node of document.querySelectorAll('.member-name,.listener .cut,.meta button[data-id],.member-card strong,.bio strong,.group[data-role] h3,.role-row .cut,.mention')) {
+        const role=node.closest('[data-role]')?.dataset.role || node.closest('.role-row')?.dataset.id
+        const id=node.dataset.person||node.closest('[data-id]')?.dataset.id||node.closest('.member-card')?.dataset.user||state.me
+        const color=(role?colors.get(role):people.get(+id))||''
+        if(node.roleColor!==color) {node.roleColor=color;node.style.color=color}
+      }
+    })
+  }
+  return {edit,serverBanner,mount,save,saveCover,presence,decorate,statusLabel}
+}

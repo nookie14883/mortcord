@@ -45,6 +45,10 @@ if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Invalid di
 $name = "Mortcord-$version-win-x64.zip"
 $zip = Join-Path $dir.FullName $name
 $update = Join-Path $dir.FullName "Mortcord-$version-win-x64.exe"
+$aliasDir = [IO.Directory]::CreateDirectory((Join-Path $dir.FullName $version))
+if ($aliasDir.Attributes -band [IO.FileAttributes]::ReparsePoint) {throw 'Invalid release directory'}
+$stable = Join-Path $aliasDir.FullName 'Mortcord-Windows-x64.zip'
+if ([IO.File]::Exists($stable)) {throw 'Stable ZIP already exists'}
 if ([IO.File]::Exists($update) -or (Get-Item -LiteralPath $exe).Length -gt 16MB) {throw 'Check update EXE'}
 if ([IO.File]::Exists("$zip.sha256")) {throw 'Release digest already exists'}
 $archive = [IO.Compression.ZipFile]::Open($zip,'Create')
@@ -72,6 +76,8 @@ try {
     $stream.Write($bytes,0,$bytes.Length)
 } finally { $stream.Dispose() }
 Write-Output "$name $digest"
+[IO.File]::Copy($zip,$stable,$false)
+if ((Get-PackageDigest $stable) -ne $digest) {throw 'Windows download mismatch'}
 [IO.File]::Copy($exe,$update,$false)
 $updateDigest = Get-PackageDigest $update
 if ($updateDigest -ne (Get-PackageDigest $exe)) {throw 'Update EXE mismatch'}

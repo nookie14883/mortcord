@@ -1,15 +1,15 @@
 //! Загрузка выполняется в рабочем потоке. Состояние и подтверждение принадлежат окну.
-use super::{CONFIRM_UPDATE, github, install, wide, window};
+use super::{CONFIRM_UPDATE, github, install, window};
 use std::cell::RefCell;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
 use std::thread::{self, JoinHandle};
-use windows_sys::{Win32::UI::WindowsAndMessaging::*, core::w};
+use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 const INSTALLED: &str = env!("CARGO_PKG_VERSION");
-const PROMPT_ERROR: &str = "Не удалось показать подтверждение Windows. Установка отменена.";
+const QUEUE_ERROR: &str = "Не удалось начать установку. Повторите попытку.";
 type Download = Result<Vec<u8>, &'static str>;
 
 pub(super) fn newer(version: &str) -> bool {
@@ -143,9 +143,9 @@ impl State {
                 && requested == version
                 && !window().is_null()
             {
-                // Не запускаем модальный цикл MessageBox внутри обработчика WebView2.
+                // Установка выполняется в очереди окна, после обработки сообщения WebView2.
                 if unsafe { PostMessageW(window(), CONFIRM_UPDATE, 0, 0) } == 0 {
-                    *self = Self::Error(PROMPT_ERROR);
+                    *self = Self::Error(QUEUE_ERROR);
                 } else {
                     *pending = true;
                 }
@@ -181,28 +181,6 @@ pub(super) fn handle(command: &str) -> String {
 }
 
 pub(super) fn confirm() {
-    let Some(version) = STATE.with_borrow(|s| match s {
-        State::Ready {
-            version,
-            pending: true,
-            ..
-        } => Some(version.clone()),
-        _ => None,
-    }) else {
-        return;
-    };
-    let message = format!(
-        "Установить Mortcord {version} и перезапустить приложение?\n\nПрофиль и настройки сохранятся."
-    );
-    let text = wide(message.as_ref());
-    let response = unsafe {
-        MessageBoxW(
-            window(),
-            text.as_ptr(),
-            w!("Обновление Mortcord"),
-            MB_OKCANCEL | MB_ICONINFORMATION | MB_DEFBUTTON2,
-        )
-    };
     STATE.with_borrow_mut(|s| {
         if let State::Ready {
             version: current,
@@ -210,11 +188,8 @@ pub(super) fn confirm() {
             pending,
         } = s
             && *pending
-            && *current == version
         {
-            if response == 0 {
-                *s = State::Error(PROMPT_ERROR);
-            } else if response != IDOK || window().is_null() {
+            if window().is_null() {
                 *pending = false;
             } else if super::call_active() {
                 *s = State::Error("Сначала выйдите из голосового канала.");
@@ -262,7 +237,7 @@ mod tests {
     }
 
     #[test]
-    fn confirmation_keeps_the_same_package_until_windows_responds() {
+    fn queued_install_keeps_the_same_verified_package() {
         let mut state = State::Ready {
             version: "99.1.0".into(),
             bytes: vec![1],

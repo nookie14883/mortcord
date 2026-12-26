@@ -1,0 +1,162 @@
+// tests/check.cjs --replies запускает отдельный локальный движок.
+const assert=require('node:assert/strict')
+const {chromium}=require('playwright-core')
+const host='http://127.0.0.1:4142'
+const errors=[]
+let stage='Открытие чата', blocked=0
+
+async function user(browser,name) {
+  const ctx=await browser.newContext({locale:'ru-RU',viewport:{width:1360,height:820},
+    reducedMotion:'reduce',serviceWorkers:'block'})
+  ctx.setDefaultTimeout(11000)
+  await ctx.addInitScript(()=>{Object.defineProperty(navigator,'clipboard',{value:{async writeText(){}}})})
+  await ctx.route('**/*',route=>{
+    if(new URL(route.request().url()).origin===host) return route.continue()
+    errors.push('Внешний запрос')
+    return route.abort()
+  })
+  const p=await ctx.newPage()
+  p.on('pageerror',err=>errors.push(err.name))
+  p.on('response',response=>{
+    if(response.status()<400) return
+    if(stage==='Антиспам' && response.status()===400 && response.request().postDataBuffer()?.toString('ascii',0,5)==='send\0') blocked++
+    else errors.push('HTTP '+response.status())
+  })
+  await p.goto(host)
+  await p.fill('#nickname',name)
+  await p.press('#nickname','Enter')
+  await p.locator('#home').waitFor()
+  return p
+}
+const input=p=>p.locator('#composer textarea')
+const message=(p,text)=>p.locator('#messages .message').filter({has:p.locator('.text').filter({hasText:text})})
+const hidden=loc=>loc.waitFor({state:'hidden'})
+async function send(p,text) {
+  await input(p).fill(text)
+  await input(p).press('Enter')
+  await message(p,text).waitFor()
+}
+async function reply(row) {
+  await row.hover()
+  await row.locator('[data-action=reply]').click()
+}
+async function slow(p,seconds) {
+  await p.locator('#channels .channel.selected').click({button:'right'})
+  await p.click('#actions [data-action=editChannel]')
+  await p.fill('#edit input[name=name]','Несохранённое название')
+  await p.click('#slowModeForm summary')
+  await p.selectOption('#slowModeForm select',String(seconds))
+  await p.click('#slowModeForm button')
+  await p.locator('#slowModeForm output').filter({hasText:seconds?'сохранён':'выключен'}).waitFor()
+  assert.equal(await p.inputValue('#edit input[name=name]'),'Несохранённое название')
+  await p.keyboard.press('Escape')
+  await p.locator('.topic').getByText('общий').waitFor()
+}
+async function scenario(browser) {
+  const [a,b]=await Promise.all(['Лина','Иван'].map(name=>user(browser,name)))
+  await a.click('#home [data-action=create]')
+  await a.fill('#edit input[name=name]','Читальный зал')
+  await a.click('#edit .primary')
+  await a.click('#people [data-action=invite]')
+  await a.click('#dialog [data-action=newInvite]')
+  const invite=await a.locator('.invite-code input').inputValue()
+  await a.keyboard.press('Escape')
+  await b.click('#home [data-action=join]')
+  await b.fill('#edit input[name=name]',invite)
+  await b.click('#edit .primary')
+  await input(b).waitFor()
+
+  stage='Двойной клик и быстрая реакция'
+  const first='Встречаемся в пятницу? <img src=x>'
+  await send(a,first)
+  const source=message(b,first)
+  await source.locator('.text').dblclick()
+  assert.equal(await b.locator('#dialog').isVisible(),false)
+  await b.click('#quickReactions [data-emoji="💜"]')
+  await message(a,first).locator('.reaction').filter({hasText:'💜'}).waitFor()
+  await hidden(b.locator('#quickReactions'))
+
+  stage='Отмена ответа и сохранение текста'
+  await input(b).fill('Черновик')
+  await reply(source)
+  await b.locator('#replying').filter({hasText:first}).waitFor()
+  await b.keyboard.press('Escape')
+  await hidden(b.locator('#replying'))
+  assert.equal(await input(b).inputValue(),'Черновик')
+  await reply(source)
+  await b.click('#replying [data-action=cancelReply]')
+  await hidden(b.locator('#replying'))
+
+  stage='Ответ с упоминанием, перезагрузка, переход из поиска'
+  const answer='До встречи, @Лина завтра'
+  await reply(source)
+  await send(b,answer)
+  const row=message(a,answer)
+  await row.locator('.reply-link').filter({hasText:first}).waitFor()
+  await row.locator('.mention.mine').waitFor()
+  await a.reload()
+  await row.waitFor()
+  assert.equal(await a.locator('#messages .text img,#messages .reply-link img').count(),0)
+  await a.keyboard.press('Control+k')
+  await a.fill('#search input','До встречи')
+  await hidden(message(a,first))
+  await row.locator('.reply-link').click()
+  await a.locator('#messages .reply-target').filter({hasText:first}).waitFor()
+  await hidden(a.locator('#search'))
+
+  stage='Безопасное превью вложения'
+  await a.locator('#attachment').setInputFiles({name:'список.txt',mimeType:'text/plain',buffer:Buffer.from('Привет')})
+  await a.click('.file-view button.primary')
+  await reply(b.locator('#messages .message').filter({has:b.locator('.file-card')}))
+  await b.locator('#replying').filter({hasText:'список.txt'}).waitFor()
+  assert.equal((await b.locator('#replying').innerHTML()).includes('mc-file-1:'),false)
+  await send(b,'Список получил')
+  await message(a,'Список получил').locator('.reply-link').filter({hasText:'список.txt'}).waitFor()
+
+  stage='Медленный режим и сохранение черновика'
+  await slow(a,5)
+  await b.locator('#chatPace').filter({hasText:'5 с'}).waitFor()
+  await send(b,'Первый в очереди')
+  await b.locator('#chatPace.waiting').waitFor()
+  await input(b).fill('Текст сохранён')
+  assert.equal(await b.locator('#composer .send').isDisabled(),true)
+  assert.equal(await b.locator('#composer [data-action=attach]').isDisabled(),true)
+  await send(a,'Объявление 1')
+  await send(a,'Объявление 2')
+  await hidden(b.locator('#chatPace.waiting'))
+  assert.equal(await input(b).inputValue(),'Текст сохранён')
+  assert.equal(await b.locator('#composer .send').isDisabled(),false)
+  await slow(a,0)
+  await hidden(b.locator('#chatPace'))
+
+  stage='Антиспам'
+  for(let i=1;i<=8;i++) await send(b,'Серия '+i)
+  await input(b).fill('Серия 9')
+  await input(b).press('Enter')
+  await b.locator('#chatPace.waiting').filter({hasText:'Пауза'}).waitFor()
+  assert.equal(blocked,1)
+  assert.equal(await input(b).inputValue(),'Серия 9')
+  assert.equal(await b.locator('#composer .send').isDisabled(),true)
+  assert.equal(await message(b,'Серия 9').count(),0)
+  await b.reload()
+  await b.locator('#chatPace.waiting').filter({hasText:'Пауза'}).waitFor()
+  await message(a,'Серия 8').waitFor()
+  assert.equal(await message(a,'Серия 9').count(),0)
+  assert.deepEqual(errors,[])
+}
+
+async function main() {
+  const browser=await chromium.launch({
+    executablePath:process.env.MORTCORD_CHROMIUM||undefined,chromiumSandbox:true,
+    args:['--use-fake-device-for-media-stream','--disable-background-networking','--disable-component-update',
+      '--no-default-browser-check','--disable-sync','--metrics-recording-only']
+  })
+  try {
+    await scenario(browser)
+    console.log('OK: быстрые реакции, ответы, поиск, вложения, медленный режим и антиспам')
+  } finally {await browser.close()}
+}
+main().catch(error=>{
+  console.error(stage,error.message.split('\n')[0].replace(/[a-f0-9]{32,}/gi,'…'))
+  process.exitCode=1
+})

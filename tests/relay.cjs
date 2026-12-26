@@ -240,12 +240,13 @@ async function main() {
     assert.deepEqual((await stats(peer)).status,['mic','on'])
 
     stage = 'Мут на сервере оставляет прослушивание'
-    await owner.locator('#people .member').filter({hasText:'Борис'}).click()
-    await owner.click('[data-action=muteVoice]')
+    const listener=owner.locator('#channels .listener').filter({hasText:'Борис'})
+    await listener.click({button:'right'})
+    await owner.click('#actions [data-action=muteVoice][aria-pressed=false]')
     await peer.locator('#call button[aria-label="Микрофон отключён на сервере"]').waitFor()
     await Promise.all([sound(true,false),listenOnly(peer)])
-    await owner.click('[data-action=muteVoice]')
-    await owner.keyboard.press('Escape')
+    await listener.click({button:'right'})
+    await owner.click('#actions [data-action=muteVoice][aria-pressed=true]')
     await sound()
 
     stage = 'Выход и новая сессия'

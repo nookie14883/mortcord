@@ -5,7 +5,7 @@ const permissions = [
   ['voice','Голосовые каналы','volume'],
   ['private','Доступ к закрытым каналам','lock'],
   ['channels','Настройка каналов и разделов','hash'],
-  ['avatar','Аватар сервера','image'],
+  ['avatar','Аватар и обложка сервера','image'],
   ['invite','Создание и отзыв приглашений','invite'],
   ['mute','Мут голоса и чата','muted'],
   ['kick','Отключение и исключение участников','removeUser']
@@ -24,7 +24,33 @@ export function access(server,me) {
   return {member,allowed,write:allowed('write')&&!member.textMuted}
 }
 
-export function roleControls({context,dialog,modal,avatar,escape,api,refresh,notify}) {
+const colors=['#a598ff','#628bff','#22b8d5','#31c89c','#efb245','#fa7968','#ef73b6']
+function palette() {
+  return `<fieldset class="role-colors"><legend>Цвет имени</legend>
+    <button type="button" data-color="" title="Стандартный цвет">${icon('restore',15)}</button>
+    ${colors.map(c=>`<button type="button" data-color="${c}" title="${c}"></button>`).join('')}
+    <input type="color" aria-label="Свой цвет" title="Свой цвет"></fieldset>`
+}
+function setupColor(form,role) {
+  const custom=form.querySelector('input[type=color]')
+  if(!custom) return
+  function choose(color) {
+    form.dataset.color=color
+    custom.value=color||'#afa0ff'
+    for(const swatch of form.querySelectorAll('[data-color]')) {
+      swatch.style.backgroundColor=swatch.dataset.color
+      swatch.setAttribute('aria-pressed',String(color===swatch.dataset.color))
+      swatch.onclick=()=>choose(swatch.dataset.color)
+    }
+    custom.classList.toggle('picked',!!color&&!colors.includes(color))
+    const name=form.querySelector('input[name=name]')
+    if(name) name.style.color=color
+  }
+  custom.oninput=()=>choose(custom.value)
+  choose(role?.color||'')
+}
+
+export function roleControls({context,dialog,modal,avatar,escape,api,refresh,notify,cards}) {
   const back=`<button type="button" class="role-back" data-action="roles">${icon('back',16)}Все роли</button>`
   let signature
   function list() {
@@ -47,6 +73,7 @@ export function roleControls({context,dialog,modal,avatar,escape,api,refresh,not
         ${icon('restore',17)}${systemNames[id]}</button>`).join('')}`:''}
       <p class="role-hint">${me.role==='owner'||me.role==='admin'?'Чтобы назначить роль, нажмите на участника в списке.':'Нажмите на роль, чтобы посмотреть её права.'}</p>
     </section>`)
+    cards.decorate()
   }
 
   function editor(id='') {
@@ -55,15 +82,21 @@ export function roleControls({context,dialog,modal,avatar,escape,api,refresh,not
     if(id && !role) return list()
     const value=role?.permissions||['write','voice']
     const canEdit=me.role==='owner' && (!id || role.custom)
+    const tint=['owner','admin'].includes(me.role) && id!=='none' && (role||server.roles[0])?.color!==undefined
     if(!canEdit) {
       if(!role) return list()
       const extra=role.id==='owner'?'Создание и назначение ролей, передача сервера':
         role.id==='admin'?'Назначение ролей ниже админа':''
       const rows=permissions.filter(([key])=>value.includes(key)).map(([,label])=>label)
       if(extra) rows.push(extra)
-      modal(role.name,back+`<div class="role-read">${['Чтение открытых чатов',...rows].map(text=>
+      modal(role.name,back+(tint?palette():'')+`<div class="role-read">${['Чтение открытых чатов',...rows].map(text=>
         `<div>${icon('check',16)}${text}</div>`).join('')}</div>`+
-        (role.canDelete?`<button type="button" class="role-delete danger" data-action="deleteRole" data-id="${id}">${icon('trash',16)}Удалить роль</button>`:''))
+        (role.canDelete?`<button type="button" class="role-delete danger" data-action="deleteRole" data-id="${id}">${icon('trash',16)}Удалить роль</button>`:''),tint?'roleColor':'','Сохранить цвет')
+      if(tint) {
+        const form=dialog.querySelector('form')
+        form.dataset.role=id
+        setupColor(form,role)
+      }
       return
     }
     const count=id && server.members.filter(m=>m.role===id).length
@@ -72,11 +105,12 @@ export function roleControls({context,dialog,modal,avatar,escape,api,refresh,not
       <input type="checkbox" name="permission" value="${key}" ${value.includes(key)?'checked':''}></label>`).join('')
     modal(id?'Настроить роль':'Новая роль',back+
       `<label>Название<input name="name" autocomplete="off" placeholder="Например, Организатор" value="${escape(role?.name||'')}" required maxlength="32" autofocus></label>
-      <fieldset class="permissions"><legend>Права на сервере</legend>${rights}</fieldset>
+      ${tint?palette():''}<fieldset class="permissions"><legend>Права на сервере</legend>${rights}</fieldset>
       <small class="role-note">Читать открытые чаты могут все. Модерация действует только на участников и гостей.</small>
       ${id && (!count || role.canDelete)?`<button type="button" class="role-delete danger" data-action="deleteRole" data-id="${id}">${icon('trash',16)}Удалить роль</button>`:''}`,
       'roleSave',id?'Сохранить права':'Создать роль')
     dialog.querySelector('form').dataset.role=id
+    setupColor(dialog.querySelector('form'),role)
   }
 
   function confirm(kind,id) {
@@ -102,25 +136,29 @@ export function roleControls({context,dialog,modal,avatar,escape,api,refresh,not
     const {server,users,inVoice}=context()
     const m=server.members.find(m=>m.id===id)
     const connected=inVoice(id)
-    return {m,connected,key:JSON.stringify([m,server.roles,connected,users.get(id)?.name])}
+    return {m,connected,key:JSON.stringify([m,server.roles,connected,users.get(id)])}
   }
 
-  function member(id,keep) {
+  function member(id,keep,inVoice=false) {
     const {server,users}=context()
     const {m,connected,key}=info(id)
     if(!users.has(id)) return dialog.close()
     signature=key
-    const muted=m?[m.voiceMuted?'Голос отключён':'',m.textMuted?'Чат отключён':''].filter(Boolean).join(' · '):''
+    const muted=m?[inVoice&&connected&&m.voiceMuted?'Голос отключён':'',m.textMuted?'Чат отключён':''].filter(Boolean).join(' · '):''
     const tag=m?roleName(server,m.role):'Покинул сервер'
-    const profile=`<section class="member-card" data-user="${id}">
-      ${avatar(id,true)}<div><strong>${escape(users.get(id).name)}</strong>
-      <small>${escape(tag)} · №${id}</small>${muted?`<small class="danger">${muted}</small>`:''}</div></section>`
+    const user=users.get(id)
+    const profile=`<div class="card-cover"></div><section class="member-card" data-user="${id}" data-voice="${inVoice}">
+      ${avatar(id,true)}<div><strong>${escape(user.name)}</strong>
+      <small>${cards.statusLabel(user)} · ${escape(tag)}</small>${muted?`<small class="danger">${muted}</small>`:''}</div></section>
+      ${user.bio?`<p class="about">${escape(user.bio)}</p>`:''}`
     const roles=server.roles?.filter(r=>r.assignable)||[]
     const assign=m?.canAssign && roles.length>0
     const selected=roles.some(r=>r.id===keep)?keep:m?.role
     const picker=assign?`<label>Роль на сервере<select name="role">${roles.map(r=>
       `<option value="${r.id}" ${r.id===selected?'selected':''}>${escape(r.name)}</option>`).join('')}</select></label>`:''
     modal('Участник',profile+picker,assign?'role':'','Сохранить роль')
+    cards.mount(dialog.querySelector('.card-cover'),'user',user).catch(()=>{})
+    cards.decorate()
     if(assign) {
       const form=dialog.querySelector('form')
       form.dataset.user=id
@@ -132,10 +170,10 @@ export function roleControls({context,dialog,modal,avatar,escape,api,refresh,not
     const toggle=(action,pressed,symbol,off,on)=>`<button class="secondary" data-action="${action}" data-id="${id}" aria-pressed="${pressed}">
       ${icon(symbol,17)}${pressed?on:off}</button>`
     const controls=m.canMute?`<div class="mute-actions">
-      ${toggle('muteVoice',m.voiceMuted,'muted','Мут голоса','Вернуть голос')}
+      ${inVoice&&connected?toggle('muteVoice',m.voiceMuted,'muted','Мут голоса','Вернуть голос'):''}
       ${toggle('muteText',m.textMuted,'chatOff','Мут чата','Вернуть чат')}
     </div>`:''
-    const kick=m.canKick?`${connected?`<button class="row" data-action="disconnect" data-id="${id}">${icon('phone',18)}Отключить от голоса</button>`:''}
+    const kick=m.canKick?`${inVoice&&connected?`<button class="row" data-action="disconnect" data-id="${id}">${icon('phone',18)}Отключить от голоса</button>`:''}
       <button class="row danger" data-action="kick" data-id="${id}">${icon('removeUser',18)}Исключить с сервера</button>`:''
     dialog.insertAdjacentHTML('beforeend',controls||kick?
       `<section class="moderation">${controls}${kick}<div class="dialog-error" role="alert"></div></section>`:
@@ -150,7 +188,7 @@ export function roleControls({context,dialog,modal,avatar,escape,api,refresh,not
     if(info(id).key===signature) return
     const select=dialog.querySelector('select[name=role]')
     const focus=dialog.querySelector(':focus')?.dataset.action
-    member(id,select && !dialog.querySelector('#edit .primary').hidden?select.value:undefined)
+    member(id,select && !dialog.querySelector('#edit .primary').hidden?select.value:undefined,card.dataset.voice==='true')
     if(focus) dialog.querySelector(`[data-action="${focus}"]`)?.focus()
   }
 
@@ -179,8 +217,17 @@ export function roleControls({context,dialog,modal,avatar,escape,api,refresh,not
     if(type==='kick') await api('kick',server.id,target)
     if(type==='roleDelete') await api('role_delete',server.id,target)
     if(type==='roleRestore') await api('role_restore',server.id,target)
-    if(type==='roleSave') await api('role_save',server.id,role,data.get('name').trim(),data.getAll('permission').join(','))
-    const showList=type==='roleSave'||type==='roleDelete'||type==='roleRestore'
+    if(type==='roleSave'||type==='roleColor') {
+      const {color}=form.dataset
+      let id=role
+      if(type==='roleSave') {
+        const result=await api('role_save',server.id,role,data.get('name').trim(),data.getAll('permission').join(','))
+        id=result.id
+        form.dataset.role=id
+      }
+      if(color!==undefined && color!==(roleOf(server,id)?.color||'')) await api('role_color',server.id,id,color)
+    }
+    const showList=type==='roleColor'||type==='roleSave'||type==='roleDelete'||type==='roleRestore'
     if(!showList && form.isConnected) dialog.close()
     await refresh()
     if(showList && dialog.open && form.isConnected && server.id===context().server?.id) list()

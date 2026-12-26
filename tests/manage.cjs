@@ -47,7 +47,8 @@ async function save(page,name) {
 async function main() {
   const browser=await chromium.launch({
     executablePath:process.env.MORTCORD_CHROMIUM||undefined,chromiumSandbox:true,
-    args:['--use-fake-device-for-media-stream','--disable-background-networking','--disable-component-update',
+    args:['--use-fake-device-for-media-stream','--use-fake-ui-for-media-stream','--mute-audio',
+      '--disable-background-networking','--disable-component-update',
       '--no-default-browser-check','--disable-sync','--metrics-recording-only']
   })
   try {
@@ -78,13 +79,23 @@ async function main() {
 
     stage='Отключение и возврат голоса без диалога'
     const voice=peer.locator('#channels .channel[data-action=voice]').first()
+    await voice.click()
+    const listener=owner.locator('#channels .listener').filter({hasText:'Борис'})
+    await listener.waitFor()
+    await person.click({button:'right'})
+    await owner.locator('#actions [data-action=member]').waitFor()
+    assert.equal(await owner.locator('#actions :is(#listenVolume,[data-action=muteVoice],[data-action=disconnect])').count(),0)
+    await owner.keyboard.press('Escape')
     for(const muted of [true,false]) {
-      await menu(owner,person,'muteVoice')
+      await menu(owner,listener,'muteVoice')
       const state=muted?'[data-listen-only=true]':':not([data-listen-only=true])'
       await peer.locator('#channels .channel[data-action=voice]'+state).first().waitFor()
       assert.equal(await owner.locator('#dialog').isVisible(),false)
       assert.notEqual(await voice.getAttribute('aria-disabled'),'true')
     }
+    await menu(owner,listener,'disconnect')
+    await hidden(peer.locator('#call [data-action=leave]'))
+    await hidden(listener)
 
     stage='Назначение роли и отдельная группа участников'
     await menu(owner,person,'member')

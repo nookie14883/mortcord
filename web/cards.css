@@ -1,0 +1,48 @@
+/* Профиль, статус и оформление */
+.avatar i.dnd {background:#ed5365}
+.message .avatar {cursor:pointer}
+.avatar i.dnd::after {content:"";position:absolute;inset:40% 15%;min-height:1.5px;border-radius:4px;background:var(--panel)}
+.avatar i.away {background:#f4b84e}
+.avatar i.away::after {content:"";position:absolute;inset:-1px 3px 3px -1px;border-radius:50%;background:var(--panel)}
+#dialog:has(.art-picker,.card-cover) {width:min(434px,94vw);max-height:94dvh;padding:18px}
+#dialog:has(.art-picker,.card-cover) header {margin-bottom:13px}
+.art-picker,.card-cover {position:relative;display:flex;justify-content:end;align-items:start;gap:6px;padding:10px;border-radius:15px;aspect-ratio:3;background:var(--art,url(/horizon.svg)) center 54%/cover}
+.art-picker button {background:#14132bbb;color:white;font-size:13px;height:31px;padding:0 10px;border-radius:9px;backdrop-filter:blur(8px)}
+.art-picker button:hover {background:#14132b}
+.art-picker .erase {padding:0;width:31px}
+#edit[data-type=serverBanner] .art-picker {aspect-ratio:2}
+.portrait-row {display:flex;align-items:end;justify-content:space-between;margin:-40px 0 12px 12px;position:relative}
+#edit .portrait-row [data-action=userAvatar] {position:relative;border-radius:50%;margin:0;box-shadow:0 0 0 5px var(--panel)}
+#edit .portrait-row [data-action=userAvatar] .avatar,.member-card .avatar {width:76px;font-size:26px}
+.portrait-row .avatar i,.member-card .avatar i {width:19px;height:19px}
+.portrait-row [data-action=userAvatar] svg {position:absolute;top:-2px;right:-3px;background:var(--field);color:var(--fg);padding:5px;width:25px;height:25px;border:2px solid var(--panel);border-radius:50%}
+.copy-id,.profile-tools button {color:var(--muted);font-size:13px;padding:6px 8px;gap:7px}
+.copy-id {font:12px Consolas,monospace}
+.profile-tools {display:flex;justify-content:space-between;margin-top:12px}
+.name-status {display:grid;grid-template-columns:1fr minmax(150px,43%);gap:10px;margin-bottom:12px}
+.name-status label {min-width:0}
+.name-status :is(input,select) {height:43px}
+#edit textarea[name=bio] {width:100%;margin-top:7px;display:block;resize:vertical;min-height:68px;max-height:135px;padding:10px 12px;font-weight:400;background:var(--field);border-radius:var(--radius);border:1px solid var(--line);line-height:1.5}
+#edit textarea[name=bio]:focus-visible {outline-color:var(--accent)}
+#edit:has(.art-picker,.role-colors,.member-card) #error:empty {min-height:0;margin:13px 0}
+.member-card {position:relative;align-items:start;margin:-36px 0 14px;padding-left:13px}
+.member-card .avatar {box-shadow:0 0 0 5px var(--panel)}
+.member-card>div {padding-top:43px;line-height:1.35}
+dialog .about {margin:8px 0 16px;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere}
+.mute-actions:has(button:only-child) {grid-template-columns:1fr}
+.role-colors {padding:0;margin:15px 0;border:none;display:flex;align-items:center;justify-content:space-between;gap:5px;min-width:0}
+.role-colors legend {color:var(--soft);font-size:14px;font-weight:600;margin-bottom:10px}
+.role-colors button,.role-colors input[type=color] {display:grid;place-items:center;flex:none;border-radius:50%;width:clamp(22px,6.6vw,29px);height:auto;aspect-ratio:1;margin:0;padding:0;border:1px solid var(--line);cursor:pointer}
+.role-colors input[type=color]::-webkit-color-swatch-wrapper {padding:3px}
+.role-colors input[type=color]::-webkit-color-swatch {border:0;border-radius:50%}
+.role-colors :is(button[aria-pressed=true],.picked) {outline:2px solid var(--fg);outline-offset:2px}
+@media(max-height:740px) {
+  .art-picker,.card-cover {max-height:106px;width:100%}
+  #edit[data-type=serverBanner] .art-picker {max-height:none}
+  #dialog:has(.art-picker,.card-cover) {padding:14px}
+}
+@media(max-width:420px) {
+  .copy-id {font-size:10px;padding:6px 0}
+  .name-status {grid-template-columns:1fr 140px}
+  .role-colors {gap:3px}
+}
