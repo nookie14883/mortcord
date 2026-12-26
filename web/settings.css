@@ -40,6 +40,9 @@
 #pttOptions small {margin-top:4px}
 #micKey {min-width:78px}
 .mic-filters {border-top:1px solid var(--line);border-bottom:1px solid var(--line);margin:14px 0;padding:7px 0}
+.cue-volume {display:flex;align-items:center;gap:14px;margin-bottom:12px}
+.cue-volume .mic-range {flex:1;min-width:0;margin:0}
+#cuePreview[hidden] {display:none}
 #micPanel .mic-toggle {display:flex;min-height:36px;font-weight:500;cursor:pointer}
 .mic-toggle input {appearance:none;margin:0;width:36px;height:21px;border-radius:14px;padding:3px;background:var(--muted);cursor:pointer}
 .mic-toggle input::before {content:"";display:block;width:15px;height:15px;border-radius:50%;background:var(--panel);transition:transform .12s}

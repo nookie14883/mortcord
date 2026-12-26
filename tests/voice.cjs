@@ -85,8 +85,12 @@ async function received(page, matches, label) {
 
 const silent = (p,label) => received(p, rms=>rms < .003, label)
 const audible = (p,label) => received(p, rms=>rms > .05, label)
-const speaking = (page, active) => page.locator('#people .member').filter({hasText:'Борис'})
-  .locator('.avatar[data-user-id]' + (active ? '.speaking' : ':not(.speaking)')).waitFor({state:'attached'})
+const listener = page => page.locator('#channels .listener').filter({hasText:'Борис'})
+async function speaking(page, active) {
+  // При отключении из канала исчезает вся строка участника.
+  await listener(page).locator('.avatar.speaking').waitFor({state:active?'attached':'detached'})
+  assert.equal(await page.locator('.avatar.speaking:not(#channels .listener .avatar)').count(),0)
+}
 const click = (p, action, id) => p.locator('[data-action="' + action + '"]'
   + (id ? '[data-id="' + id + '"]' : '') + ':visible').first().click()
 
@@ -100,6 +104,7 @@ async function checkMicSetup(page) {
   assert.equal(await page.evaluate(()=>!!window.mic),false)
   await page.click('#micTest')
   await page.locator('#micTest[aria-pressed=true]').waitFor()
+  assert.equal(await page.isDisabled('#cuePreview'),true)
   await page.waitForFunction(()=>document.querySelector('#micMeter').value > -40)
   assert.equal(await page.evaluate(()=>window.call instanceof RTCPeerConnection || !!window.cues.length),false)
   assert.equal(await page.locator('#call [data-action=leave]').count(),0)
@@ -138,6 +143,34 @@ async function checkMicSetup(page) {
   await page.waitForFunction(()=>window.mic.readyState === 'ended')
 }
 
+async function checkSpeakingAvatars(sender,receiver) {
+  const message = 'Проверка индикации речи'
+  const input = sender.locator('#composer textarea')
+  await input.fill(message)
+  await input.press('Enter')
+  async function check(page, image) {
+    const own = page===sender ? '.own' : ':not(.own)'
+    const avatar = image ? '.avatar img' : '.avatar b'
+    await page.locator('#messages .message'+own).filter({hasText:message}).locator(avatar).waitFor()
+    await page.locator('#people .member').filter({hasText:'Борис'}).locator(avatar).waitFor()
+    if (page===sender) await page.locator('#profile '+avatar).waitFor()
+    await listener(page).locator(avatar).waitFor()
+    await speaking(page,true)
+    assert.notEqual(await listener(page).locator('.avatar').evaluate(node=>getComputedStyle(node).boxShadow),'none')
+    assert.equal(await page.locator('#messages .avatar, #people .avatar, #profile .avatar')
+      .evaluateAll(nodes=>nodes.every(node=>getComputedStyle(node).boxShadow==='none')),true)
+  }
+  await Promise.all([check(sender,false),check(receiver,false)])
+
+  // Смена аватара во время непрерывной речи заново отрисовывает канал, профиль и чат.
+  const buffer = await sender.locator('#server .cover').screenshot()
+  await click(sender,'profile')
+  await click(sender,'userAvatar')
+  await sender.locator('#avatarFile').setInputFiles({name:'avatar.png',mimeType:'image/png',buffer})
+  await sender.click('#edit .primary')
+  await Promise.all([check(sender,true),check(receiver,true)])
+}
+
 async function checkTransmission(sender,receiver) {
   assert.deepEqual(await sender.evaluate(()=>{
     const c = window.constraints
@@ -145,6 +178,7 @@ async function checkTransmission(sender,receiver) {
   }),[false,false,true])
   const normal = await audible(receiver,'Голос не слышен')
   await Promise.all([speaking(sender,true),speaking(receiver,true)])
+  await checkSpeakingAvatars(sender,receiver)
   await sender.evaluate(()=>{ window.amplitude.value = .02 })
   await silent(receiver,'Голос ниже порога пропущен')
   await Promise.all([speaking(sender,false),speaking(receiver,false)])
@@ -152,6 +186,7 @@ async function checkTransmission(sender,receiver) {
   await audible(receiver,'Голос выше порога не открыл передачу')
   await audioPanel(sender)
   assert.equal(await sender.locator('#micTest').isVisible(),true)
+  assert.equal(await sender.isVisible('#cuePreview'),false)
   await sender.fill('#micGain','50')
   await received(receiver,rms=>rms > normal*.35 && rms < normal*.65,'Усиление 50%')
   await sender.click('#micTest')
@@ -220,7 +255,7 @@ async function setServerMute(owner,peer,muted) {
 }
 
 // Длительности служат отпечатками восьми локальных эффектов.
-const cueLength = {join:168, leave:152, mute:78, unmute:93, deafen:132, undeafen:142, peerIn:118, peerOut:106}
+const cueLength = {join:350, leave:320, mute:120, unmute:134, deafen:200, undeafen:235, peerIn:215, peerOut:195}
 const history = new WeakMap()
 async function checkCues(page, ...events) {
   const expected = [...(history.get(page) || []), ...events.map(e => cueLength[e])]
@@ -229,6 +264,24 @@ async function checkCues(page, ...events) {
   const cues = await page.evaluate(() => window.cues)
   assert.deepEqual(cues.map(c => c.duration),expected)
   assert.ok(cues.every(c => c.peak > 0.08 && c.peak < 0.2))
+}
+
+async function checkCueVolume(page) {
+  await audioPanel(page)
+  assert.equal(await page.inputValue('#micCues'),'75')
+  await page.fill('#micCues','0')
+  assert.equal(await page.isDisabled('#cuePreview'),true)
+  await page.reload()
+  await audioPanel(page)
+  assert.equal(await page.inputValue('#micCues'),'0')
+  await page.fill('#micCues','42')
+  assert.equal(await page.textContent('#readCues'),'42 %')
+  await page.click('#cuePreview')
+  await checkCues(page,'join')
+  assert.equal(await page.evaluate(()=>!!window.mic || window.call instanceof RTCPeerConnection),false)
+  await page.click('#micReset')
+  await page.locator('#readCues').filter({hasText:'75 %'}).waitFor()
+  await page.keyboard.press('Escape')
 }
 
 // Только разбор настроек. Синтетические адреса не передаются в RTCPeerConnection.
@@ -344,6 +397,7 @@ async function main() {
     }
     assert.equal(await otherTab.evaluate(() => !!window.mic), false)
     assert.equal(await otherTab.evaluate(() => window.cues.length), 0)
+    await checkCueVolume(otherTab)
     await otherTab.close()
     await checkCues(peer,'join')
     await checkCues(owner,'peerIn')
@@ -416,6 +470,15 @@ async function main() {
     await speaking(owner,false)
     await checkCues(peer,'leave')
     await checkCues(owner,'peerOut')
+    await audioPanel(owner)
+    await owner.fill('#micCues','0')
+    await owner.keyboard.press('Escape')
+    await click(owner,'mute')
+    assert.equal(await owner.evaluate(()=>window.mic.enabled),false)
+    await checkCues(owner)
+    await audioPanel(owner)
+    await owner.fill('#micCues','75')
+    await owner.keyboard.press('Escape')
     await click(owner, 'leave')
     assert.equal(await owner.evaluate(() => window.mic.readyState), 'ended')
     await checkCues(owner,'leave')

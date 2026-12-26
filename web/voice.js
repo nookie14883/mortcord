@@ -1,48 +1,5 @@
 import {createMic, SPEECH_POWER} from './mic.js';
-
-// Duration (ms), filter sweep (Hz), damping, peak. Each cue is a single
-// noise impulse with a short resonant body, never mixed into the send track.
-const cues = {
-  join:     [168, 360, 1850, 0.20, 0.18],
-  leave:    [152, 1250, 280, 0.24, 0.16],
-  mute:     [78, 1180, 440, 0.48, 0.14],
-  unmute:   [93, 720, 2040, 0.32, 0.14],
-  deafen:   [132, 2100, 250, 0.62, 0.15],
-  undeafen: [142, 480, 2350, 0.55, 0.15],
-  peerIn:   [118, 540, 1390, 0.17, 0.11],
-  peerOut:  [106, 1040, 390, 0.22, 0.11],
-};
-
-function playCue(context, kind) {
-  if (context?.state !== 'running') return;
-  try {
-    const [ms, from, to, damping, peak] = cues[kind];
-    const rate = context.sampleRate;
-    const buffer = context.createBuffer(1, Math.round(rate * ms / 1000), rate);
-    const samples = buffer.getChannelData(0);
-    let low = 0, band = 0, max = 0, seed = ms;
-    for (let i = 0; i < samples.length; i++) {
-      const t = i / (samples.length - 1);
-      const hz = from + (to - from) * (1 - (1 - t) ** 3);
-      const f = 2 * Math.sin(Math.PI * Math.min(hz / rate, 0.16));
-      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
-      low += f * band;
-      band += f * (seed / 2147483648 - 1 - low - damping * band);
-      const shape = Math.min(1, i / (rate * 0.003)) * (1 - t) ** 2;
-      samples[i] = (band + 0.45 * low) * shape;
-      max = Math.max(max, Math.abs(samples[i]));
-    }
-    for (let i = 0; i < samples.length; i++) samples[i] *= peak / max;
-    const source = context.createBufferSource();
-    source.buffer = buffer;
-    source.connect(context.destination);
-    source.onended = () => source.disconnect();
-    source.start();
-    return source;
-  } catch {
-    // Audio feedback is optional, even if the device was just disconnected.
-  }
-}
+import {createSounds} from './sounds.js';
 
 const MAX_SDP = 16 * 1024;
 const MAX_ROOM = 8;
@@ -128,11 +85,13 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
   const samples = new Float32Array(2048);
   let stream, session, timeout, options, selfId, meterTimer, generation = 0;
   let lastPeerCue = -Infinity;
+  const sounds = createSounds(storagePrefix);
   const capture = createMic(storagePrefix, () => voice.connecting || voice.channelId !== null, message => {
     leave();
     onError(message);
   }, speaking => highlight(selfId, speaking));
   const voice = {
+    sounds,
     mic: capture.mic,
     channelId: null, connecting: false, muted: false, deafened: false, serverMuted: false,
     get session() { return session ?? null; },
@@ -144,13 +103,13 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
       voice.muted = !(voice.muted || voice.deafened);
       voice.deafened = false;
       syncAudio();
-      if (session) playCue(capture.context, voice.muted ? 'mute' : 'unmute');
+      if (session) sounds.play(capture.context, voice.muted ? 'mute' : 'unmute');
     },
     toggleDeafen() {
       voice.deafened = !voice.deafened;
       if (voice.deafened) voice.mic.test(false);
       syncAudio();
-      if (session) playCue(capture.context, voice.deafened ? 'deafen' : 'undeafen');
+      if (session) sounds.play(capture.context, voice.deafened ? 'deafen' : 'undeafen');
     },
   };
 
@@ -207,7 +166,7 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
     const now = performance.now();
     if (!session || voice.deafened || now - lastPeerCue < 150) return;
     lastPeerCue = now;
-    playCue(capture.context, kind);
+    sounds.play(capture.context, kind);
   }
 
   function watchdog() {
@@ -244,7 +203,7 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
     generation++;
     clearTimeout(timeout);
     for (const id of peers.keys()) closePeer(id);
-    const tail = notify && session && !voice.deafened ? playCue(capture.context, 'leave') : null;
+    const tail = notify && session && !voice.deafened ? sounds.play(capture.context, 'leave') : null;
     capture.stop(tail);
     highlight(selfId, false);
     selfId = stream = session = options = null;
@@ -299,7 +258,7 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
       voice.channelId = channelId;
       voice.connecting = false;
       syncAudio();
-      if (!voice.deafened) playCue(capture.context, 'join');
+      if (!voice.deafened) sounds.play(capture.context, 'join');
     } catch (error) {
       if (attempt !== generation) return;
       reset();

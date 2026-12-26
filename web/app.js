@@ -49,8 +49,9 @@ const files=fileControls({api,modal,dialog,notify,network,current:()=>channel?.i
     if(id===channelId) feed.scrollTop=feed.scrollHeight
   }
 })
+const listenerAvatar='#channels .listener .avatar'
 voice.onSpeakingChange=(id,speaking)=>{
-  for(const node of document.querySelectorAll(`.avatar[data-user-id="${id}"]`))
+  for(const node of document.querySelectorAll(`${listenerAvatar}[data-user-id="${id}"]`))
     node.classList.toggle('speaking',speaking)
 }
 const savedTheme=localStorage.getItem('mortcord.theme')
@@ -136,7 +137,7 @@ function avatar(id, dot=false) {
 function paintAvatars(root) {
   for(const node of root.querySelectorAll('.avatar[data-user-id]')) {
     const id=Number(node.dataset.userId)
-    node.classList.toggle('speaking',voice.speaking(id))
+    if(node.matches(listenerAvatar)) node.classList.toggle('speaking',voice.speaking(id))
     const img=node.querySelector('img')
     if(img && users.get(id)?.avatar) img.src='data:image/jpeg;base64,'+users.get(id).avatar
   }

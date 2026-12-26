@@ -2,7 +2,7 @@
 
 Текстовые и голосовые каналы для Windows. Чтобы зайти на сервер, хватит ника и приглашения. Почта и пароль не нужны.
 
-**[Скачать Mortcord 0.6.1 для Windows x64](https://github.com/nookie14883/mortcord/releases/download/v0.6.1/Mortcord-0.6.1-win-x64.zip)** · [Все версии](https://github.com/nookie14883/mortcord/releases) · [Памятка](TESTING.txt)
+**[Скачать Mortcord 0.6.2 для Windows x64](https://github.com/nookie14883/mortcord/releases/download/v0.6.2/Mortcord-0.6.2-win-x64.zip)** · [Все версии](https://github.com/nookie14883/mortcord/releases) · [Памятка](TESTING.txt)
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="designs/white.png">
@@ -13,7 +13,8 @@
 
 1. Распакуйте ZIP в папку, где можно сохранять файлы. Нужны Windows 10 или 11 x64 и Microsoft Edge WebView2 Runtime.
 2. Запустите `Mortcord.exe`. Введите ник и вставьте приглашение целиком. В закрытой бете новые серверы создаёт владелец установки.
-3. Выберите текстовый канал или нажмите на голосовой, чтобы подключиться. Кнопка с волной рядом с профилем открывает настройки микрофона. Там можно послушать свой голос и настроить рацию на F8.
+3. Выберите текстовый канал или нажмите на голосовой, чтобы подключиться. Когда человек говорит, его аватар подсвечивается только под голосовым каналом.
+4. Нажмите волну рядом с профилем, чтобы проверить микрофон, настроить рацию на F8 или изменить громкость звуков звонка. Вне звонка кнопка динамика воспроизводит звук входа.
 
 В меню сервера можно создать одноразовое приглашение и настроить роли. Чтобы отключить участнику микрофон или сменить ему роль, нажмите на его имя. Для поиска по текущему чату нажмите Ctrl+K.
 
@@ -53,7 +54,7 @@ cargo run --locked
 | Сетевой API и служба Windows | [src/beta.rs](src/beta.rs), [src/service.rs](src/service.rs) |
 | Контроль размера ответов и проверка данных перед отрисовкой | [web/protocol.js](web/protocol.js) |
 | Профиль, шифрование и вложения | [src/privacy.rs](src/privacy.rs), [web/sealed.js](web/sealed.js), [web/files.js](web/files.js), [src/files.rs](src/files.rs) |
-| Звонки и микрофон | [src/voice.rs](src/voice.rs), [web/voice.js](web/voice.js), [web/mic.js](web/mic.js) |
+| Звонки и микрофон | [src/voice.rs](src/voice.rs), [web/voice.js](web/voice.js), [web/mic.js](web/mic.js). [Звуки звонка](web/sounds.js) синтезируются на устройстве |
 | Обновления из GitHub | [web/updates.js](web/updates.js), [загрузка](src/desktop/github.rs), [проверка SHA-256](src/desktop/update.rs), [замена EXE](src/desktop/install.rs) |
 
 Клиент сверяет SHA-256 с данными релиза на GitHub. Отдельной подписи автора нет. В режиме отладки `cargo run --locked -- --server` журнал `data/mortcord.log` хранится открытым текстом. Этот режим занимает тот же порт, что и приложение.
@@ -75,10 +76,13 @@ cargo test --locked
 cargo build --locked
 node tests/sealed.cjs
 node tests/mic.cjs
+node tests/sounds.cjs
 node tests/updates.cjs
 node tests/beta.cjs
 node tests/check.cjs
 ```
+
+Команда `node tests/sounds.cjs --preview` сохраняет восемь сигналов в одном WAV в `dist/`. Для прослушивания громкость в файле увеличена в 3,5 раза.
 
 </details>
 

@@ -78,7 +78,8 @@ h3 span {margin-left:4px;font-variant-numeric:tabular-nums}
 .channel.selected svg {color:inherit}
 .listener,.call-name,.controls,.person {display:flex;align-items:center;gap:9px}
 .listener {margin:6px 6px 6px 38px;font-size:13px;color:var(--soft)}
-.listener .avatar {width:23px}
+#channels .listener .avatar {width:23px;transition:box-shadow .16s ease-out}
+#channels .listener .avatar.speaking {box-shadow:0 0 0 2.5px var(--positive),0 0 13px color-mix(in srgb,var(--positive) 48%,transparent)}
 #call:not(:empty) {padding:10px 15px;border-top:1px solid var(--line);color:var(--positive)}
 #call .controls {margin-top:5px}
 .controls .icon {width:auto;flex:1;background:var(--field);color:var(--fg)}
@@ -94,9 +95,6 @@ h3 span {margin-left:4px;font-variant-numeric:tabular-nums}
 .avatar {display:inline-flex;position:relative;flex:none;width:40px;aspect-ratio:1;border-radius:50%;background:var(--active);color:var(--accent);align-items:center;justify-content:center}
 .avatar b {max-width:100%;white-space:nowrap;overflow:hidden}
 .avatar img {position:absolute;inset:0;width:100%;height:100%;border-radius:50%;object-fit:cover}
-.avatar {transition:box-shadow .16s ease-out}
-.avatar.speaking {box-shadow:0 0 0 2.5px var(--positive),0 0 13px color-mix(in srgb,var(--positive) 48%,transparent)}
-.avatar.speaking i {background:var(--positive)}
 .avatar i {background:var(--muted);position:absolute;right:-1px;bottom:-1px;width:13px;height:13px;border-radius:50%;border:2.5px solid var(--panel)}
 .avatar i.online {background:var(--positive)}
 #top {justify-content:space-between;border-bottom:1px solid var(--line);padding:0 var(--gutter)}

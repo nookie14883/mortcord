@@ -19,6 +19,30 @@ export function audioControls(voice,dialog,modal,notify,network=()=>false) {
   const byId=id=>document.getElementById(id)
   const panel=()=>byId('micPanel')
   const testBlocked=()=>voice.connecting || Boolean(voice.channelId && voice.deafened)
+  let cueContext
+  function stopCue() {
+    cueContext?.close().catch(()=>{})
+    cueContext=null
+  }
+  async function listen() {
+    if(voice.channelId || voice.connecting || mic.testing || !voice.sounds.volume) return
+    stopCue()
+    error('')
+    let context
+    try {
+      context=new AudioContext()
+      cueContext=context
+      await context.resume()
+      if(context!==cueContext) return
+      const cue=voice.sounds.play(context,'join')
+      if(!cue) throw new Error()
+      cue.addEventListener('ended',()=>{if(context===cueContext) stopCue()},{once:true})
+    } catch {
+      if(context && context!==cueContext) return
+      stopCue()
+      error('Не удалось воспроизвести звук входа.')
+    }
+  }
   const active=()=>voice.channelId && mic.settings.mode==='ptt' && !voice.muted && !voice.deafened
     && !voice.serverMuted && !mic.testing && !dialog.open
   function register(next) {
@@ -141,6 +165,8 @@ export function audioControls(voice,dialog,modal,notify,network=()=>false) {
       byId('read'+id).textContent=val+(id==='Gain'?' %':' дБ')
     }
     byId('micDevice').value=s.deviceId
+    byId('micCues').value=voice.sounds.volume
+    byId('readCues').textContent=voice.sounds.volume+' %'
     preview(el)
   }
   function preview(el) {
@@ -153,6 +179,8 @@ export function audioControls(voice,dialog,modal,notify,network=()=>false) {
     byId('micDevice').disabled=mic.testing
     byId('micOptions').disabled=mic.testing
     byId('micReset').disabled=mic.testing
+    byId('cuePreview').hidden=Boolean(voice.channelId || voice.connecting)
+    byId('cuePreview').disabled=!voice.sounds.volume
     byId('micProgress').hidden=phase!=='playing'
     byId('micMeter').hidden=phase==='playing'
     const hint=byId('micHint')
@@ -217,6 +245,9 @@ export function audioControls(voice,dialog,modal,notify,network=()=>false) {
       </section>
       ${range('Gain','Усиление',0,200)}
       <div class="mic-filters">${toggle('Noise','Подавление шума')}${toggle('Echo','Устранение эха')}${toggle('Agc','Автогромкость')}</div>
+      <div class="cue-volume">${range('Cues','Звуки звонка',0,100)}
+        <button type="button" class="secondary" id="cuePreview" title="Послушать звук входа" aria-label="Послушать звук входа">${icon('volume',18)}</button>
+      </div>
       </fieldset>
       ${network()?'<small>В звонке звук идёт напрямую. Ваш IP виден собеседникам и Google STUN.</small>':''}
       <div id="micError" role="alert"></div>
@@ -229,8 +260,14 @@ export function audioControls(voice,dialog,modal,notify,network=()=>false) {
       if(button.id==='micKey') {capturing=!capturing;draw();return}
       capturing=false
       if(button.dataset.mode) await apply({mode:button.dataset.mode})
-      if(button.id==='micReset') await apply({mode:'voice',gain:100,threshold:-45,key:'F8',noise:true,echo:true,agc:false,deviceId:'',global:false})
+      if(button.id==='cuePreview') await listen()
+      if(button.id==='micReset') {
+        stopCue()
+        voice.sounds.setVolume()
+        await apply({mode:'voice',gain:100,threshold:-45,key:'F8',noise:true,echo:true,agc:false,deviceId:'',global:false})
+      }
       if(button.id==='micTest') {
+        stopCue()
         error('')
         try {
           const change=mic.test(!mic.testing)
@@ -245,6 +282,12 @@ export function audioControls(voice,dialog,modal,notify,network=()=>false) {
     el.addEventListener('input',e=>{
       const t=e.target
       if(!t.matches('input,select')) return
+      if(t.id==='micCues') {
+        stopCue()
+        voice.sounds.setVolume(t.valueAsNumber)
+        draw()
+        return
+      }
       const name=t.id.slice(3).toLowerCase()
       const key=name==='device'?'deviceId':name
       apply({[key]:t.type==='checkbox'?t.checked:t.type==='range'?Number(t.value):t.value})
@@ -255,6 +298,7 @@ export function audioControls(voice,dialog,modal,notify,network=()=>false) {
     navigator.mediaDevices?.addEventListener('devicechange',devices)
   }
   dialog.addEventListener('close',()=>{
+    stopCue()
     capturing=false
     navigator.mediaDevices?.removeEventListener('devicechange',devices)
     if(mic.testing) mic.test(false).catch(e=>notify(e.message))
