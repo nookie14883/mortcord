@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="ru" data-theme="polaris">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <title>Mortcord</title>
+  <link rel="icon" href="/mark.svg">
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/setup.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <div id="loading" role="status">Открываем Mortcord…</div>
+  <section id="start" hidden>
+    <header class="start-header">
+      <span class="brand"><img src="/mark.svg" alt="">mortcord</span>
+      <div id="start-tools"></div>
+    </header>
+    <div class="start-content">
+      <div class="panorama"></div>
+      <section id="welcome" hidden>
+        <h1>Как вас называть?</h1>
+        <p id="welcomeHint">Нужен только ник. Его можно поменять в профиле.</p>
+        <form autocomplete="off">
+          <label for="nickname">Ник</label>
+          <input id="nickname" name="name" maxlength="32" required placeholder="Ваш ник" spellcheck="false">
+          <div id="inviteField" hidden>
+            <label for="firstInvite">Приглашение</label>
+            <input id="firstInvite" type="password" maxlength="97" autocomplete="off" placeholder="Вставьте код целиком" spellcheck="false">
+          </div>
+          <p role="alert" id="nameError"></p>
+          <button type="submit" class="primary">Продолжить</button>
+        </form>
+        <small>Профиль сохраняется на этом компьютере.</small>
+      </section>
+      <section id="home" hidden></section>
+    </div>
+  </section>
+  <div id="app" hidden>
+    <nav id="servers" aria-label="Серверы"></nav>
+    <aside id="sidebar" aria-label="Каналы сервера">
+      <header id="server"></header>
+      <div id="channels"></div>
+      <div id="call"></div>
+      <footer id="profile"></footer>
+    </aside>
+    <main>
+      <header id="top"></header>
+      <div id="search" hidden>
+        <input type="search" placeholder="Поиск в этом канале" aria-label="Поиск в этом канале" maxlength="120">
+        <button data-action="search">Закрыть</button>
+      </div>
+      <section id="feed" aria-label="Чат" tabindex="0">
+        <div id="messages"></div>
+      </section>
+      <footer id="board">
+        <div id="emoji" hidden></div>
+        <form id="composer" autocomplete="off">
+          <button type="button" class="icon" data-action="emoji" aria-label="Эмодзи"></button>
+          <textarea rows="1" name="text" maxlength="2000" aria-label="Сообщение" required></textarea>
+          <button type="submit" class="send icon" aria-label="Отправить"></button>
+        </form>
+        <div id="readonly" hidden></div>
+      </footer>
+    </main>
+    <aside id="people" aria-label="Участники"></aside>
+    <button id="veil" aria-label="Закрыть панель" data-action="dismiss"></button>
+  </div>
+  <dialog id="dialog"></dialog>
+  <div role="status" id="notice" hidden></div>
+  <noscript>Для чата нужен JavaScript.</noscript>
+</body>
+</html>

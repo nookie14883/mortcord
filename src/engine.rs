@@ -1,0 +1,1714 @@
+use crate::{quote, voice::Voice};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    fs::File,
+    io::{self, BufRead, BufReader, Write},
+    path::Path,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+const DENIED: &str = "Нет доступа";
+const INVALID: &str = "Неверные параметры";
+const HISTORY: usize = 80;
+const INVITE_TTL: u64 = 7 * 24 * 60 * 60;
+const MAX_INVITES: usize = 10;
+const FIRST_USER: u64 = 7;
+const FIRST_MESSAGE: u64 = 6;
+const EMOJI: [&str; 4] = ["🔥", "💜", "👍", "👀"];
+
+const BETA_PROFILES: usize = 64;
+const BETA_SERVERS: usize = 24;
+const BETA_MEMBERS: usize = 32;
+const BETA_CHANNELS: usize = 24;
+const BETA_BYTES: u64 = 64 * 1024 * 1024;
+const BETA_STATE_BYTES: usize = 2 * 1024 * 1024;
+const BETA_MESSAGE_BYTES: usize = 8200;
+const BETA_FULL: &str = "Журнал беты заполнен (64 МиБ). Обратитесь к владельцу установки";
+const INVITE_REQUIRED: &str = "Для входа в закрытую бету нужен код приглашения";
+
+struct Beta {
+    owner_key: String,
+    writes: HashMap<u64, VecDeque<(Instant, &'static str)>>,
+}
+
+impl Beta {
+    // Учитываем и неудачные попытки. Воспроизведение журнала и чтение
+    // состояния не расходуют лимит. Число очередей ограничено числом профилей.
+    fn admit(&mut self, user: u64, op: &str) -> Result<(), String> {
+        let class = match op {
+            "role" => "role",
+            "avatar" => "avatar",
+            _ => "other",
+        };
+        let writes = self.writes.entry(user).or_default();
+        let now = Instant::now();
+        while writes
+            .front()
+            .is_some_and(|(t, _)| now.duration_since(*t) >= Duration::from_secs(60))
+        {
+            writes.pop_front();
+        }
+        let count = writes.iter().filter(|(_, key)| *key == class).count();
+        if writes.len() >= 60
+            || (class == "role" && count >= 10)
+            || (class == "avatar" && count >= 3)
+        {
+            return Err("Слишком много изменений. Повторите через минуту".into());
+        }
+        writes.push_back((now, class));
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Role {
+    Owner,
+    Admin,
+    Member,
+    Guest,
+}
+
+impl Role {
+    fn manages(self) -> bool {
+        matches!(self, Self::Owner | Self::Admin)
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::Admin => "admin",
+            Self::Member => "member",
+            Self::Guest => "guest",
+        }
+    }
+}
+
+struct User {
+    name: String,
+    needs_name: bool,
+    seen: Option<Instant>,
+}
+
+struct Server {
+    id: u64,
+    name: String,
+    invites: BTreeMap<String, u64>,
+    avatar: Option<String>,
+    archived_for: Option<u64>,
+    left_guests: BTreeSet<u64>,
+    members: BTreeMap<u64, Role>,
+    channels: Vec<Channel>,
+}
+
+impl Server {
+    fn new(id: u64, name: &str, owner: u64, channels: Vec<Channel>) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            invites: BTreeMap::new(),
+            avatar: None,
+            archived_for: None,
+            left_guests: BTreeSet::new(),
+            members: BTreeMap::from([(owner, Role::Owner)]),
+            channels,
+        }
+    }
+
+    fn owned_by(&self, user: u64) -> bool {
+        self.members.get(&user) == Some(&Role::Owner)
+    }
+
+    fn active_invites(&self, now: u64) -> impl Iterator<Item = (&String, &u64)> {
+        self.invites
+            .iter()
+            .filter(move |&(_, &expiry)| expiry == 0 || expiry > now)
+    }
+
+    // Первая версия автоматически включала реальные профили в сервер 1.
+    fn legacy(owner: u64) -> Self {
+        Self::new(
+            1,
+            "Полярис",
+            owner,
+            vec![
+                Channel::new(1, "общий", false, false),
+                Channel::new(2, "анонсы", false, false),
+                Channel::new(3, "дизайн", false, false),
+                Channel::new(4, "музыка", false, false),
+                Channel::new(5, "штаб", false, true),
+                Channel::new(6, "Лобби", true, false),
+                Channel::new(7, "Студия", true, false),
+            ],
+        )
+    }
+}
+
+struct Channel {
+    id: u64,
+    name: String,
+    voice: bool,
+    private: bool,
+    messages: VecDeque<Message>,
+}
+
+struct Message {
+    id: u64,
+    author: u64,
+    time: u64,
+    text: String,
+    reactions: BTreeMap<&'static str, BTreeSet<u64>>,
+}
+
+impl Message {
+    fn json(&self, me: u64) -> String {
+        let reactions = EMOJI
+            .iter()
+            .filter_map(|emoji| {
+                let voters = self.reactions.get(emoji)?;
+                Some(format!(
+                    r#"{{"emoji":"{emoji}","count":{},"mine":{}}}"#,
+                    voters.len(),
+                    voters.contains(&me)
+                ))
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            r#"{{"id":{},"author":{},"text":{},"time":{},"reactions":[{reactions}]}}"#,
+            self.id,
+            self.author,
+            quote(&self.text),
+            self.time
+        )
+    }
+}
+
+impl Channel {
+    fn new(id: u64, name: &str, voice: bool, private: bool) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            voice,
+            private,
+            messages: VecDeque::new(),
+        }
+    }
+
+    fn visible(&self, role: Role) -> bool {
+        !self.private || role.manages()
+    }
+
+    fn json(&self, me: u64, skip: usize) -> String {
+        let messages = self
+            .messages
+            .iter()
+            .skip(skip)
+            .map(|m| m.json(me))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            r#"{{"id":{},"name":{},"kind":"{}","private":{},"messages":[{}]}}"#,
+            self.id,
+            quote(&self.name),
+            if self.voice { "voice" } else { "text" },
+            self.private,
+            messages
+        )
+    }
+}
+
+fn id(s: &str) -> Result<u64, String> {
+    s.parse().map_err(|_| INVALID.into())
+}
+
+fn valid_key(s: &str, len: usize) -> bool {
+    s.len() == len && s.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+fn name(s: &str, limit: usize) -> Result<&str, String> {
+    let s = s.trim();
+    if s.is_empty() || s.chars().count() > limit || s.contains(char::is_control) {
+        return Err(format!("Введите название от 1 до {limit} символов"));
+    }
+    Ok(s)
+}
+
+// Проверяем формат base64 и маркеры JPEG. Для проверки FF D9 достаточно
+// удерживать последние биты, не выделяя буфер под декодированное изображение.
+fn valid_avatar(value: &str) -> bool {
+    if !value.starts_with("/9j/") || value.len() > 60 * 1024 || !value.len().is_multiple_of(4) {
+        return false;
+    }
+    let raw = value.trim_end_matches('=');
+    let padding = value.len() - raw.len();
+    if padding > 2 {
+        return false;
+    }
+    let mut bits = 0u32;
+    for byte in raw.bytes() {
+        let digit = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return false,
+        };
+        bits = bits << 6 | u32::from(digit);
+    }
+    let shift = padding * 2;
+    bits & ((1 << (16 + shift)) - 1) == 0xffd9 << shift
+}
+
+fn response(id: u64) -> String {
+    format!(r#"{{"id":{id}}}"#)
+}
+
+// До изменения состояния фиксируем команду. Ключ хранится только в записи
+// регистрации, последующие команды ссылаются на профиль по ID.
+struct Entry<'a> {
+    actor: u64,
+    time: u64,
+    op: &'a str,
+    args: &'a [&'a str],
+}
+
+#[derive(Default)]
+struct Journal {
+    file: Option<File>,
+    failed: bool,
+    protected: bool,
+    remaining: Option<u64>,
+}
+
+impl Journal {
+    fn append(&mut self, e: &Entry<'_>) -> Result<(), String> {
+        let Some(file) = &mut self.file else {
+            return Ok(());
+        }; // replay
+        const ERROR: &str = "Не удалось записать журнал. Проверьте диск и перезапустите Mortcord";
+        if self.failed {
+            return Err(ERROR.into());
+        }
+        let mut line = format!("{}\t{}\t{}", e.actor, e.time, e.op);
+        for arg in e.args {
+            line.push('\t');
+            line.push_str(
+                &arg.replace('%', "%25")
+                    .replace('\t', "%09")
+                    .replace('\r', "%0D")
+                    .replace('\n', "%0A"),
+            );
+        }
+        line.push('\n');
+        let record = if self.protected {
+            crate::privacy::encode_record(&line).map_err(|_| ERROR)?
+        } else {
+            line
+        };
+        if let Some(remaining) = &mut self.remaining {
+            *remaining = remaining
+                .checked_sub(record.len() as u64)
+                .ok_or(BETA_FULL)?;
+        }
+        if file
+            .write_all(record.as_bytes())
+            .and_then(|_| file.sync_data())
+            .is_err()
+        {
+            self.failed = true;
+            return Err(ERROR.into());
+        }
+        Ok(())
+    }
+}
+
+pub struct Engine {
+    beta: Option<Beta>,
+    profiles: HashMap<String, u64>,
+    users: BTreeMap<u64, User>,
+    servers: Vec<Server>,
+    issued: BTreeSet<String>,
+    next_channel: u64,
+    next_message: u64,
+    voice: Voice,
+    journal: Journal,
+}
+
+impl Engine {
+    fn empty() -> Self {
+        Self {
+            beta: None,
+            profiles: HashMap::new(),
+            users: BTreeMap::new(),
+            servers: Vec::new(),
+            issued: BTreeSet::new(),
+            next_channel: 8,
+            next_message: FIRST_MESSAGE,
+            voice: Voice::default(),
+            journal: Journal::default(),
+        }
+    }
+
+    // В раннем журнале ID 1–6 обозначали вымышленных участников, а ID
+    // сообщений 1–5 — примеры. Их роли и реакции не влияли на реальные данные.
+    fn replay(&mut self, e: Entry<'_>) -> Result<(), String> {
+        if let Some(server) = self.servers.first().filter(|s| s.id == 1) {
+            match (e.op, e.args) {
+                ("role", ["1", target, "admin" | "member" | "guest"])
+                    if server.owned_by(e.actor) && (1..FIRST_USER).contains(&id(target)?) =>
+                {
+                    return Ok(());
+                }
+                ("react", ["1", message, emoji])
+                    if EMOJI.contains(emoji) && (1..FIRST_MESSAGE).contains(&id(message)?) =>
+                {
+                    self.allowed(e.actor, 1, false)?;
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+        self.change(e).map(|_| ())
+    }
+
+    pub fn open(path: &Path) -> io::Result<Self> {
+        Self::open_journal(path, None)
+    }
+
+    pub fn open_beta(path: &Path, owner_key: &str) -> io::Result<Self> {
+        if !valid_key(owner_key, 64) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Неверный ключ владельца беты",
+            ));
+        }
+        Self::open_journal(
+            path,
+            Some(Beta {
+                owner_key: owner_key.to_ascii_lowercase(),
+                writes: HashMap::new(),
+            }),
+        )
+    }
+
+    fn open_journal(path: &Path, beta: Option<Beta>) -> io::Result<Self> {
+        let file = File::options()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(path)?;
+        file.try_lock()?;
+        let mut engine = Self::empty();
+        if beta.is_some() {
+            let size = file.metadata()?.len();
+            engine.journal.remaining = Some(
+                BETA_BYTES
+                    .checked_sub(size)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, BETA_FULL))?,
+            );
+        }
+        engine.beta = beta;
+        engine.journal.protected = path.extension().is_some_and(|x| x == "secure");
+        let mut reader = BufReader::new(&file);
+        let mut line = String::new();
+        let mut n = 0;
+        while reader.read_line(&mut line)? > 0 {
+            n += 1;
+            let invalid = || {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Повреждён журнал Mortcord, строка {n}"),
+                )
+            };
+            if engine.journal.protected {
+                line = crate::privacy::decode_record(&line)?;
+            }
+            let fields: Vec<_> = line
+                .strip_suffix('\n')
+                .ok_or_else(invalid)?
+                .split('\t')
+                .map(|s| {
+                    s.replace("%0A", "\n")
+                        .replace("%0D", "\r")
+                        .replace("%09", "\t")
+                        .replace("%25", "%")
+                })
+                .collect();
+            let [actor, time, op, args @ ..] = fields.as_slice() else {
+                return Err(invalid());
+            };
+            let args: Vec<_> = args.iter().map(String::as_str).collect();
+            if n == 1
+                && let Some(beta) = &engine.beta
+            {
+                if op != "beta_start" || args.len() != 2 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Для беты нужен отдельный журнал",
+                    ));
+                }
+                if args[0] != beta.owner_key {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "Ключ владельца не совпадает с журналом беты",
+                    ));
+                }
+            }
+            engine
+                .replay(Entry {
+                    actor: actor.parse().map_err(|_| invalid())?,
+                    time: time.parse().map_err(|_| invalid())?,
+                    op,
+                    args: &args,
+                })
+                .map_err(|_| invalid())?;
+            line.clear();
+        }
+        engine.journal.file = Some(file);
+        Ok(engine)
+    }
+
+    pub fn execute(&mut self, token: &str, op: &str, args: &[&str]) -> Result<String, String> {
+        self.voice.expire();
+        if !valid_key(token, 64) {
+            return Err(DENIED.into());
+        }
+        let canonical;
+        let token = if self.beta.is_some() {
+            canonical = token.to_ascii_lowercase();
+            &canonical
+        } else {
+            token
+        };
+        let time = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        if op == "start" {
+            let registration = match args {
+                [nick] => vec![token, *nick],
+                [nick, code] if self.beta.is_some() => vec![token, *nick, *code],
+                _ => return Err(INVALID.into()),
+            };
+            self.change(Entry {
+                actor: 0,
+                time,
+                op: if self.beta.is_some() {
+                    "beta_start"
+                } else {
+                    "start"
+                },
+                args: &registration,
+            })?;
+        }
+        let Some(&me) = self.profiles.get(token) else {
+            return match op {
+                "state" if self.beta.as_ref().is_some_and(|b| token != b.owner_key) => {
+                    Ok(r#"{"me":null,"requiresInvite":true}"#.into())
+                }
+                "state" => Ok(r#"{"me":null}"#.into()),
+                _ => Err(DENIED.into()),
+            };
+        };
+        self.users.get_mut(&me).unwrap().seen = Some(Instant::now());
+        match (op, args) {
+            ("start", _) => Ok(self.state(me, None, time)),
+            // Аргумент с постоянным кодом допустим лишь при чтении старого журнала.
+            ("create_server", _) if args.len() != 1 => Err(INVALID.into()),
+            ("state", [] | [_]) => {
+                self.check_voice(me);
+                let session = args.first().map(|value| id(value)).transpose()?;
+                Ok(self.state(me, session, time))
+            }
+            ("voice_leave", [] | [_]) => self.voice.execute(me, op, args),
+            ("voice_join", [channel]) | ("voice_signal", [channel, _, _]) => {
+                self.allowed(me, id(channel)?, true)?;
+                self.voice.execute(me, op, args)
+            }
+            _ => {
+                if let Some(beta) = &mut self.beta {
+                    beta.admit(me, op)?;
+                }
+                self.change(Entry {
+                    actor: me,
+                    time,
+                    op,
+                    args,
+                })
+            }
+        }
+    }
+
+    fn allowed(&self, user: u64, channel: u64, voice: bool) -> Result<(usize, usize), String> {
+        for (i, server) in self.servers.iter().enumerate() {
+            let Some(&role) = server.members.get(&user) else {
+                continue;
+            };
+            if role == Role::Guest {
+                continue;
+            }
+            if let Some(j) = server
+                .channels
+                .iter()
+                .position(|c| c.id == channel && c.voice == voice && c.visible(role))
+            {
+                return Ok((i, j));
+            }
+        }
+        Err(DENIED.into())
+    }
+
+    fn check_voice(&mut self, user: u64) {
+        if let Some(channel) = self.voice.active(user)
+            && self.allowed(user, channel, true).is_err()
+        {
+            self.voice.leave(user);
+        }
+    }
+
+    fn invitation(&self, code: &str, time: u64, user: u64) -> Result<usize, String> {
+        let code = code.trim().to_ascii_lowercase();
+        let index = self
+            .servers
+            .iter()
+            .position(|s| {
+                s.invites
+                    .get(&code)
+                    .is_some_and(|&expiry| expiry == 0 || expiry > time)
+            })
+            .ok_or("Недействительный код приглашения")?;
+        let server = &self.servers[index];
+        if self.beta.is_some()
+            && server.members.len() >= BETA_MEMBERS
+            && !server.members.contains_key(&user)
+        {
+            return Err("Сервер заполнен (32 участника)".into());
+        }
+        Ok(index)
+    }
+
+    fn can_create(&self, user: u64) -> bool {
+        self.beta
+            .as_ref()
+            .is_none_or(|b| self.profiles.get(&b.owner_key) == Some(&user))
+    }
+
+    fn change(&mut self, e: Entry<'_>) -> Result<String, String> {
+        let me = e.actor;
+        if me != 0 && !self.users.contains_key(&me) {
+            return Err(DENIED.into());
+        }
+        if self.beta.is_some() {
+            // Лимиты на исходные аргументы, включая пробелы до trim и ведущие нули ID.
+            // Большое поле допустимо только для JPEG или текста сообщения.
+            for (i, arg) in e.args.iter().enumerate() {
+                let max = match (e.op, i) {
+                    ("avatar", 1) => 60 * 1024,
+                    ("send", 1) => BETA_MESSAGE_BYTES,
+                    _ => 256,
+                };
+                if arg.len() > max {
+                    return Err("Слишком длинное значение".into());
+                }
+            }
+        }
+        match (e.op, e.args) {
+            ("beta_start", [token, _] | [token, _, _]) if me == 0 && self.beta.is_some() => {
+                if !valid_key(token, 64) || self.profiles.contains_key(*token) {
+                    return Err("Профиль уже существует".into());
+                }
+                if self.users.len() >= BETA_PROFILES {
+                    return Err("Лимит профилей закрытой беты исчерпан".into());
+                }
+                let nick = name(e.args[1], 32)?;
+                let id = self.users.len() as u64 + FIRST_USER;
+                let invited = match e.args.get(2) {
+                    Some(code) => Some(self.invitation(code, e.time, id)?),
+                    None if self.beta.as_ref().is_some_and(|b| b.owner_key == *token) => None,
+                    None => return Err(INVITE_REQUIRED.into()),
+                };
+                // Один подтверждённый факт регистрации включает вступление в сервер.
+                // Восстановление сверяет приглашение на момент этой записи.
+                self.journal.append(&e)?;
+                self.profiles.insert((*token).into(), id);
+                self.users.insert(
+                    id,
+                    User {
+                        name: nick.to_owned(),
+                        needs_name: false,
+                        seen: None,
+                    },
+                );
+                if let Some(index) = invited {
+                    self.servers[index].members.insert(id, Role::Member);
+                }
+            }
+            ("register", [token]) | ("start", [token, _]) if me == 0 && self.beta.is_none() => {
+                if !valid_key(token, 64) || self.profiles.contains_key(*token) {
+                    return Err("Профиль уже существует".into());
+                }
+                let legacy = e.op == "register";
+                if legacy
+                    && !self.profiles.is_empty()
+                    && self.servers.first().is_none_or(|s| s.id != 1)
+                {
+                    return Err(INVALID.into());
+                }
+                let name = if legacy {
+                    if self.profiles.is_empty() {
+                        "Макс".into()
+                    } else {
+                        format!("Гость {}", self.profiles.len() + 1)
+                    }
+                } else {
+                    name(e.args[1], 32)?.to_owned()
+                };
+                self.journal.append(&e)?;
+                let id = self.users.len() as u64 + FIRST_USER;
+                if legacy {
+                    if self.profiles.is_empty() {
+                        self.servers.push(Server::legacy(id));
+                    } else {
+                        self.servers[0].members.insert(id, Role::Member);
+                    }
+                }
+                self.profiles.insert((*token).into(), id);
+                self.users.insert(
+                    id,
+                    User {
+                        name,
+                        needs_name: legacy,
+                        seen: None,
+                    },
+                );
+            }
+            ("rename", [value]) => {
+                let name = name(value, 32)?;
+                let user = self.users.get_mut(&me).ok_or(DENIED)?;
+                self.journal.append(&e)?;
+                user.name = name.into();
+                user.needs_name = false;
+            }
+            ("create_server", [value] | [value, _]) if me != 0 => {
+                if !self.can_create(me) || (self.beta.is_some() && e.args.len() != 1) {
+                    return Err("В закрытой бете серверы создаёт владелец установки".into());
+                }
+                if self.beta.is_some() && self.servers.len() >= BETA_SERVERS {
+                    return Err("Достигнут лимит серверов закрытой беты".into());
+                }
+                let name = name(value, 48)?;
+                let legacy_invite = e.args.get(1).map(|code| code.to_ascii_lowercase());
+                if let Some(code) = &legacy_invite
+                    && (!valid_key(code, 32) || self.issued.contains(code))
+                {
+                    return Err(INVALID.into());
+                }
+                self.journal.append(&e)?;
+                let id = self.servers.last().map_or(2, |s| s.id + 1);
+                let mut server = Server::new(
+                    id,
+                    name,
+                    me,
+                    vec![
+                        Channel::new(self.next_channel, "общий", false, false),
+                        Channel::new(self.next_channel + 1, "Лобби", true, false),
+                    ],
+                );
+                self.next_channel += 2;
+                if let Some(code) = legacy_invite {
+                    self.issued.insert(code.clone());
+                    server.invites.insert(code, 0);
+                }
+                self.servers.push(server);
+                return Ok(response(id));
+            }
+            ("invite" | "revoke", [server, code]) => {
+                let server_id = id(server)?;
+                let server = self
+                    .servers
+                    .iter_mut()
+                    .find(|s| s.id == server_id && s.owned_by(me))
+                    .ok_or(DENIED)?;
+                let code = code.to_ascii_lowercase();
+                if e.op == "invite" {
+                    if !valid_key(&code, 32) || self.issued.contains(&code) {
+                        return Err("Создайте другой код приглашения".into());
+                    }
+                    if server.active_invites(e.time).count() >= MAX_INVITES {
+                        return Err("На сервере уже 10 действующих приглашений".into());
+                    }
+                    self.journal.append(&e)?;
+                    server
+                        .invites
+                        .retain(|_, expiry| *expiry == 0 || *expiry > e.time);
+                    self.issued.insert(code.clone());
+                    server
+                        .invites
+                        .insert(code, e.time.saturating_add(INVITE_TTL));
+                } else {
+                    if !server.invites.contains_key(&code) {
+                        return Err("Приглашение уже недействительно".into());
+                    }
+                    self.journal.append(&e)?;
+                    server.invites.remove(&code);
+                }
+            }
+            ("avatar", [server, value]) => {
+                let server_id = id(server)?;
+                let server = self
+                    .servers
+                    .iter_mut()
+                    .find(|s| s.id == server_id && s.owned_by(me))
+                    .ok_or(DENIED)?;
+                if !value.is_empty() && !valid_avatar(value) {
+                    return Err("Некорректное изображение сервера".into());
+                }
+                self.journal.append(&e)?;
+                server.avatar = (!value.is_empty()).then(|| (*value).to_owned());
+            }
+            ("join_server", [code]) if me != 0 => {
+                let index = self.invitation(code, e.time, me)?;
+                let server = &mut self.servers[index];
+                if let std::collections::btree_map::Entry::Vacant(slot) = server.members.entry(me) {
+                    self.journal.append(&e)?;
+                    let role = if server.left_guests.remove(&me) {
+                        Role::Guest
+                    } else {
+                        Role::Member
+                    };
+                    slot.insert(role);
+                }
+                return Ok(response(server.id));
+            }
+            ("leave", [server, successor]) => {
+                let server_id = id(server)?;
+                let server = self
+                    .servers
+                    .iter_mut()
+                    .find(|s| s.id == server_id)
+                    .ok_or(DENIED)?;
+                let role = *server.members.get(&me).ok_or(DENIED)?;
+                if role == Role::Owner && server.members.len() > 1 {
+                    let target = id(successor).map_err(|_| "Выберите нового владельца")?;
+                    if target == me || !server.members.contains_key(&target) {
+                        return Err("Выберите другого участника".into());
+                    }
+                    self.journal.append(&e)?;
+                    server.members.insert(target, Role::Owner);
+                } else {
+                    if !successor.is_empty() {
+                        return Err(INVALID.into());
+                    }
+                    self.journal.append(&e)?;
+                    if role == Role::Owner {
+                        server.archived_for = Some(me);
+                    } else if role == Role::Guest {
+                        server.left_guests.insert(me);
+                    }
+                }
+                if role == Role::Owner {
+                    server.invites.clear();
+                }
+                server.members.remove(&me);
+                self.check_voice(me);
+            }
+            ("restore", [server]) => {
+                let server_id = id(server)?;
+                let server = self
+                    .servers
+                    .iter_mut()
+                    .find(|s| s.id == server_id && s.archived_for == Some(me))
+                    .ok_or(DENIED)?;
+                self.journal.append(&e)?;
+                server.members.insert(me, Role::Owner);
+                server.archived_for = None;
+                return Ok(response(server_id));
+            }
+            ("create_channel", [server, kind, value, private]) => {
+                let server = id(server)?;
+                let server = self
+                    .servers
+                    .iter_mut()
+                    .find(|s| s.id == server && s.members.get(&me).is_some_and(|r| r.manages()))
+                    .ok_or(DENIED)?;
+                if self.beta.is_some() && server.channels.len() >= BETA_CHANNELS {
+                    return Err("На сервере уже 24 канала".into());
+                }
+                let name = name(value, 48)?;
+                let voice = match *kind {
+                    "voice" => true,
+                    "text" => false,
+                    _ => return Err(INVALID.into()),
+                };
+                let private = match *private {
+                    "1" => true,
+                    "0" => false,
+                    _ => return Err(INVALID.into()),
+                };
+                if server
+                    .channels
+                    .iter()
+                    .any(|c| c.voice == voice && c.name.to_lowercase() == name.to_lowercase())
+                {
+                    return Err("Такой канал уже существует".into());
+                }
+                self.journal.append(&e)?;
+                let id = self.next_channel;
+                self.next_channel += 1;
+                server.channels.push(Channel::new(id, name, voice, private));
+                return Ok(response(id));
+            }
+            ("send", [channel, text]) => {
+                let (i, j) = self.allowed(me, id(channel)?, false)?;
+                let text = if self.beta.is_some() {
+                    // Сервер проверяет лишь формат конверта. Подлинность проверяет клиент.
+                    if !(42..=BETA_MESSAGE_BYTES).contains(&text.len())
+                        || !text.starts_with("mc1.")
+                        || !text
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"+/_=-.".contains(&b))
+                    {
+                        return Err(
+                            "В закрытой бете требуется зашифрованное сообщение формата mc1".into(),
+                        );
+                    }
+                    *text
+                } else {
+                    let text = text.trim();
+                    if text.is_empty() || text.chars().count() > 2000 {
+                        return Err("Сообщение должно содержать от 1 до 2000 символов".into());
+                    }
+                    text
+                };
+                self.journal.append(&e)?;
+                let messages = &mut self.servers[i].channels[j].messages;
+                if messages.len() == HISTORY {
+                    messages.pop_front();
+                }
+                messages.push_back(Message {
+                    id: self.next_message,
+                    author: me,
+                    text: text.into(),
+                    time: e.time,
+                    reactions: BTreeMap::new(),
+                });
+                self.next_message += 1;
+            }
+            ("react", [channel, message, value]) => {
+                let (i, j) = self.allowed(me, id(channel)?, false)?;
+                let emoji = EMOJI.into_iter().find(|e| e == value).ok_or(INVALID)?;
+                let message = id(message)?;
+                let m = self.servers[i].channels[j]
+                    .messages
+                    .iter_mut()
+                    .find(|m| m.id == message)
+                    .ok_or("Сообщение уже недоступно")?;
+                self.journal.append(&e)?;
+                let voters = m.reactions.entry(emoji).or_default();
+                if !voters.insert(me) {
+                    voters.remove(&me);
+                    if voters.is_empty() {
+                        m.reactions.remove(emoji);
+                    }
+                }
+            }
+            ("role", [server, target, role]) => {
+                let server = id(server)?;
+                let target = id(target)?;
+                let server = self
+                    .servers
+                    .iter_mut()
+                    .find(|s| s.id == server && s.owned_by(me))
+                    .ok_or(DENIED)?;
+                let member = server.members.get_mut(&target).ok_or(DENIED)?;
+                if *member == Role::Owner {
+                    return Err(DENIED.into());
+                }
+                let role = match *role {
+                    "admin" => Role::Admin,
+                    "member" => Role::Member,
+                    "guest" => Role::Guest,
+                    _ => return Err(INVALID.into()),
+                };
+                self.journal.append(&e)?;
+                *member = role;
+                self.check_voice(target);
+            }
+            _ => return Err(INVALID.into()),
+        }
+        Ok("{}".into())
+    }
+
+    // Считаем объём до сериализации. В пределах квот беты 256 КиБ покрывают
+    // метаданные (24 × 24 канала, участники и коды), 128 КиБ — сигналы голоса.
+    // В строке mc1 нет экранирования, до 320 байт добавляют ID, поля и 4 реакции.
+    fn beta_history(&self, me: u64) -> HashMap<u64, usize> {
+        let mut budget = BETA_STATE_BYTES - 384 * 1024;
+        let mut channels = Vec::new();
+        for server in &self.servers {
+            let Some(&role) = server.members.get(&me) else {
+                continue;
+            };
+            budget = budget.saturating_sub(server.avatar.as_ref().map_or(0, String::len));
+            for c in &server.channels {
+                if c.visible(role) && !c.messages.is_empty() {
+                    channels.push((c, 0usize));
+                }
+            }
+        }
+        channels.sort_unstable_by_key(|(c, _)| std::cmp::Reverse(c.messages.back().unwrap().id));
+        // По одному сообщению на канал за проход, всегда начиная с самого свежего.
+        // Пропускать можно только старую часть истории, без дыр в середине.
+        for depth in 0..HISTORY {
+            let mut progress = false;
+            for (c, kept) in &mut channels {
+                if *kept != depth || c.messages.len() <= depth {
+                    continue;
+                }
+                let next = &c.messages[c.messages.len() - depth - 1];
+                if let Some(left) = budget.checked_sub(next.text.len() + 320) {
+                    budget = left;
+                    *kept += 1;
+                    progress = true;
+                }
+            }
+            if !progress {
+                break;
+            }
+        }
+        channels
+            .into_iter()
+            .map(|(c, kept)| (c.id, c.messages.len() - kept))
+            .collect()
+    }
+
+    fn state(&mut self, me: u64, session: Option<u64>, now: u64) -> String {
+        let history = self.beta.as_ref().map(|_| self.beta_history(me));
+        let mut known = BTreeSet::from([me]);
+        let mut shared = BTreeSet::from([me]);
+        let mut visible = Vec::new();
+        let mut servers = Vec::new();
+        let mut archived = Vec::new();
+        for s in &self.servers {
+            if s.archived_for == Some(me) {
+                archived.push(format!(r#"{{"id":{},"name":{}}}"#, s.id, quote(&s.name)));
+            }
+            let Some(&role) = s.members.get(&me) else {
+                continue;
+            };
+            let invites = if role == Role::Owner {
+                s.active_invites(now)
+                    .map(|(code, expires)| {
+                        format!(r#"{{"code":{},"expires":{expires}}}"#, quote(code))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",")
+            } else {
+                String::new()
+            };
+            let avatar = s
+                .avatar
+                .as_deref()
+                .map(quote)
+                .unwrap_or_else(|| "null".into());
+            let members = s
+                .members
+                .iter()
+                .map(|(&id, role)| {
+                    shared.insert(id);
+                    known.insert(id);
+                    format!(r#"{{"id":{id},"role":"{}"}}"#, role.name())
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            let channels = s
+                .channels
+                .iter()
+                .filter(|c| c.visible(role))
+                .map(|c| {
+                    if c.voice {
+                        visible.push(c.id);
+                    }
+                    let skip = history
+                        .as_ref()
+                        .and_then(|h| h.get(&c.id))
+                        .copied()
+                        .unwrap_or(0);
+                    known.extend(c.messages.iter().skip(skip).map(|m| m.author));
+                    c.json(me, skip)
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            servers.push(format!(r#"{{"id":{},"name":{},"avatar":{avatar},"invites":[{invites}],"members":[{members}],"channels":[{channels}]}}"#,
+                s.id, quote(&s.name)));
+        }
+        let users = known
+            .into_iter()
+            .map(|id| {
+                let user = &self.users[&id];
+                let online = shared.contains(&id)
+                    && user
+                        .seen
+                        .is_some_and(|t| t.elapsed() < Duration::from_secs(15));
+                format!(
+                    r#"{{"id":{id},"name":{},"online":{online}}}"#,
+                    quote(&user.name)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let voice = self.voice.state(me, &visible, session);
+        let needs_name = if self.users[&me].needs_name {
+            r#","needsName":true"#
+        } else {
+            ""
+        };
+        let create = if self.beta.is_some() {
+            format!(r#","canCreateServer":{}"#, self.can_create(me))
+        } else {
+            String::new()
+        };
+        format!(
+            r#"{{"me":{me}{needs_name}{create},"users":[{users}],"servers":[{}],"archived":[{}],"voice":{voice}}}"#,
+            servers.join(","),
+            archived.join(",")
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const CODE: &str = "1234567890abcdef1234567890abcdef";
+    const FRAME: &str = "mc1.0123456789abcdef.0123456789abcdef012345+/_=-";
+
+    const C: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+    fn profiles() -> Engine {
+        let mut engine = Engine::empty();
+        engine.execute(A, "start", &["Лина"]).unwrap();
+        engine.execute(B, "start", &["Тим"]).unwrap();
+        engine
+    }
+
+    fn setup() -> Engine {
+        let mut e = profiles();
+        e.execute(A, "create_server", &["Команда"]).unwrap();
+        e.execute(A, "invite", &["2", CODE]).unwrap();
+        e.execute(B, "join_server", &[CODE]).unwrap();
+        e
+    }
+
+    #[test]
+    fn beta_start_and_join_are_a_single_durable_operation() {
+        let path = temp_journal("beta");
+        assert!(Engine::open_beta(&path, "bad").is_err());
+        {
+            let mut e = Engine::open_beta(&path, A).unwrap();
+            assert_eq!(e.execute(A, "state", &[]).unwrap(), r#"{"me":null}"#);
+            assert_eq!(
+                e.execute(B, "state", &[]).unwrap(),
+                r#"{"me":null,"requiresInvite":true}"#
+            );
+            assert!(e.execute(B, "start", &["Тим"]).is_err());
+            assert!(e.execute(B, "start", &["Тим", CODE]).is_err());
+            assert!(e.execute(B, "beta_start", &[B, "Тим"]).is_err());
+            assert!(e.users.is_empty());
+            let owner = e.execute(A, "start", &["Лина"]).unwrap();
+            assert!(owner.contains(r#""canCreateServer":true"#));
+            e.execute(A, "create_server", &["Закрытый"]).unwrap();
+            e.execute(A, "create_server", &["Друзья"]).unwrap();
+            e.execute(A, "invite", &["3", CODE]).unwrap();
+            assert!(e.execute(B, "start", &[" ", CODE]).is_err());
+            let prior = e.journal.remaining.replace(1);
+            assert_eq!(
+                e.execute(B, "start", &["Тим", CODE]).unwrap_err(),
+                BETA_FULL
+            );
+            assert!(!e.profiles.contains_key(B) && e.servers[1].members.len() == 1);
+            e.journal.remaining = prior;
+            let member = e.execute(B, "start", &["Тим", CODE]).unwrap();
+            assert!(member.contains(r#""canCreateServer":false"#));
+            assert!(member.contains("Друзья") && !member.contains("Закрытый"));
+            assert!(!member.contains(CODE) && !member.contains(A) && !member.contains(B));
+            assert!(e.servers[1].members[&8] == Role::Member);
+            assert!(e.execute(B, "start", &["Замена", CODE]).is_err());
+            assert!(e.execute(B, "create_server", &["Чужой"]).is_err());
+            assert!(e.execute(B, "avatar", &["3", ""]).is_err());
+            assert!(e.execute(B, "role", &["3", "8", "admin"]).is_err());
+            e.execute(A, "revoke", &["3", CODE]).unwrap();
+            assert!(e.execute(C, "start", &["Анна", CODE]).is_err());
+        }
+        let log = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(log.matches(A).count(), 1);
+        assert_eq!(log.matches(B).count(), 1);
+        assert!(!log.contains(C) && !log.contains("join_server"));
+        assert!(Engine::open(&path).is_err());
+        assert!(
+            matches!(Engine::open_beta(&path,C), Err(e) if e.kind()==io::ErrorKind::PermissionDenied)
+        );
+        {
+            let mut e = Engine::open_beta(&path, A).unwrap();
+            assert_eq!(e.journal.remaining, Some(BETA_BYTES - log.len() as u64));
+            assert!(e.execute(B, "state", &[]).unwrap().contains("Друзья"));
+            e.execute(B, "send", &["10", FRAME]).unwrap();
+            assert!(e.execute(C, "start", &["Анна", CODE]).is_err());
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn beta_rejects_local_journals_and_expired_codes() {
+        let path = temp_journal("beta-local");
+        Engine::open(&path)
+            .unwrap()
+            .execute(A, "start", &["Владелец"])
+            .unwrap();
+        assert!(Engine::open_beta(&path, A).is_err());
+        std::fs::remove_file(path).unwrap();
+
+        let mut e = beta();
+        e.servers[0].invites.insert(CODE.into(), 1);
+        assert!(e.execute(B, "start", &["Тим", CODE]).is_err());
+        assert_eq!(e.users.len(), 1);
+        assert!(
+            e.execute(A, "send", &["8", &format!("{}x", " ".repeat(8000))])
+                .is_err()
+        );
+    }
+
+    fn beta() -> Engine {
+        let mut e = Engine::empty();
+        e.beta = Some(Beta {
+            owner_key: A.into(),
+            writes: HashMap::new(),
+        });
+        e.execute(A, "start", &["Владелец"]).unwrap();
+        e.execute(A, "create_server", &["Первый"]).unwrap();
+        e.execute(A, "invite", &["2", CODE]).unwrap();
+        e
+    }
+
+    #[test]
+    fn beta_only_accepts_bounded_ascii_frames_without_trimming() {
+        let mut e = beta();
+        let frame = |len: usize| format!("mc1.{}", "a".repeat(len - 4));
+        for invalid in [
+            "Обычный текст".to_owned(),
+            "x".repeat(42),
+            frame(41),
+            frame(8201),
+            format!(" {FRAME}"),
+            format!("{FRAME}\n"),
+            format!("{FRAME}:"),
+            format!("{FRAME}я"),
+        ] {
+            assert!(e.execute(A, "send", &["8", &invalid]).is_err());
+        }
+        assert!(e.servers[0].channels[0].messages.is_empty());
+        for valid in [frame(42), FRAME.to_owned(), frame(8200)] {
+            e.execute(A, "send", &["8", &valid]).unwrap();
+            assert_eq!(
+                e.servers[0].channels[0].messages.back().unwrap().text,
+                valid
+            );
+        }
+    }
+
+    #[test]
+    fn beta_state_reserves_avatar_space_and_keeps_recent_messages_across_channels() {
+        let mut e = beta();
+        for n in 1..BETA_SERVERS {
+            e.execute(A, "create_server", &[&format!("Сервер {n}")])
+                .unwrap();
+        }
+        for server in &mut e.servers {
+            server.avatar = Some(format!("/9j/{}2Q==", "a".repeat(60 * 1024 - 8)));
+            let messages = &mut server.channels[0].messages;
+            for label in ["old", "new"] {
+                let mut text = format!("mc1.{label}.{}.", server.id);
+                text.push_str(&"A".repeat(BETA_MESSAGE_BYTES - text.len()));
+                messages.push_back(Message {
+                    id: e.next_message,
+                    author: FIRST_USER,
+                    time: 1,
+                    text,
+                    reactions: BTreeMap::new(),
+                });
+                e.next_message += 1;
+            }
+            for _ in 2..BETA_CHANNELS {
+                server
+                    .channels
+                    .push(Channel::new(e.next_channel, &"🦀".repeat(48), false, false));
+                e.next_channel += 1;
+            }
+        }
+        let state = e.execute(A, "state", &[]).unwrap();
+        assert!(state.len() <= BETA_STATE_BYTES);
+        assert_eq!(state.matches("mc1.new.").count(), BETA_SERVERS);
+        assert!(state.matches("mc1.old.").count() < BETA_SERVERS);
+        assert!(e.servers.iter().all(|s| s.channels[0].messages.len() == 2));
+    }
+
+    #[test]
+    fn beta_caps_mutations_and_preserves_role_and_avatar_on_rejection() {
+        let mut e = beta();
+        e.execute(B, "start", &["Тим", CODE]).unwrap();
+        for i in 0..10 {
+            let role = if i % 2 == 0 { "member" } else { "admin" };
+            e.execute(A, "role", &["2", "8", role]).unwrap();
+        }
+        assert!(e.execute(A, "role", &["2", "8", "guest"]).is_err());
+        assert!(e.servers[0].members[&8] == Role::Admin);
+        for _ in 0..3 {
+            e.execute(A, "avatar", &["2", ""]).unwrap();
+        }
+        assert!(
+            e.execute(A, "avatar", &["2", "/9j/2Q=="])
+                .unwrap_err()
+                .contains("минуту")
+        );
+        assert!(e.servers[0].avatar.is_none());
+        for n in 2..BETA_CHANNELS {
+            e.execute(
+                B,
+                "create_channel",
+                &["2", "text", &format!("Канал {n}"), "0"],
+            )
+            .unwrap();
+        }
+        assert!(
+            e.execute(B, "create_channel", &["2", "voice", "Нет", "0"])
+                .is_err()
+        );
+        for _ in 0..60 {
+            let _ = e.execute(B, "send", &["8", FRAME]);
+        }
+        assert!(e.execute(B, "send", &["8", FRAME]).is_err());
+        assert!(e.execute(B, "state", &[]).is_ok());
+        assert!(e.execute(A, "send", &["8", FRAME]).is_ok());
+    }
+
+    #[test]
+    fn beta_caps_members_servers_and_profiles() {
+        let mut e = beta();
+        for n in 1..BETA_SERVERS {
+            e.execute(A, "create_server", &[&format!("Сервер {n}")])
+                .unwrap();
+        }
+        assert!(e.execute(A, "create_server", &["Лишний"]).is_err());
+        let second = "2".repeat(32);
+        let third = "3".repeat(32);
+        e.execute(A, "invite", &["3", &second]).unwrap();
+        e.execute(A, "invite", &["4", &third]).unwrap();
+        for n in 1..BETA_PROFILES {
+            let code = match (n - 1) / (BETA_MEMBERS - 1) {
+                0 => CODE,
+                1 => &second,
+                _ => &third,
+            };
+            e.execute(&format!("{n:064x}"), "start", &["Тим", code])
+                .unwrap();
+            if n == BETA_MEMBERS - 1 {
+                assert!(e.execute(B, "start", &["Ася", CODE]).is_err());
+                assert!(!e.profiles.contains_key(B));
+            }
+        }
+        assert!(e.execute(C, "start", &["Ася", &third]).is_err());
+        let last = format!("{:064x}", BETA_PROFILES - 1);
+        assert!(e.execute(&last, "join_server", &[CODE]).is_err());
+        assert_eq!(e.users.len(), BETA_PROFILES);
+    }
+
+    #[test]
+    fn registration_requires_a_name_and_starts_without_servers() {
+        let mut e = Engine::empty();
+        assert_eq!(e.execute(A, "state", &[]).unwrap(), r#"{"me":null}"#);
+        assert!(e.execute(A, "register", &[A]).is_err());
+        assert!(e.execute(A, "create_server", &["Чат"]).is_err());
+        assert!(e.execute(A, "start", &["  "]).is_err());
+        assert!(e.users.is_empty());
+        let state = e.execute(A, "start", &["  Лина  "]).unwrap();
+        assert!(state.contains(r#""me":7"#) && state.contains(r#""servers":[]"#));
+        assert!(state.contains("Лина") && !state.contains("needsName"));
+        assert!(e.execute(A, "start", &["Другое имя"]).is_err());
+        assert_eq!(e.users[&7].name, "Лина");
+        assert!(e.execute(A, "create_server", &["Команда", CODE]).is_err());
+        assert_eq!(
+            e.execute(A, "create_server", &["Команда"]).unwrap(),
+            response(2)
+        );
+        let other = e.execute(B, "start", &["Тим"]).unwrap();
+        assert!(!other.contains("Лина") && !other.contains("Команда"));
+    }
+
+    #[test]
+    fn membership_is_scoped_and_rejoining_cannot_reset_roles() {
+        let mut e = profiles();
+        e.execute(A, "create_server", &["Команда"]).unwrap();
+        e.execute(A, "invite", &["2", CODE]).unwrap();
+        assert!(e.execute(A, "state", &[]).unwrap().contains(CODE));
+        assert!(!e.execute(B, "state", &[]).unwrap().contains("Команда"));
+        assert!(e.execute(B, "join_server", &["bad"]).is_err());
+        assert!(e.execute(B, "send", &["8", "чужой сервер"]).is_err());
+        assert!(e.execute(B, "voice_join", &["9"]).is_err());
+        assert_eq!(e.execute(B, "join_server", &[CODE]).unwrap(), response(2));
+        assert!(!e.execute(B, "state", &[]).unwrap().contains(CODE));
+        e.execute(B, "send", &["8", "Привет"]).unwrap();
+        e.execute(A, "role", &["2", "8", "guest"]).unwrap();
+        e.execute(B, "join_server", &[CODE]).unwrap();
+        assert!(e.execute(B, "send", &["8", "запрещено"]).is_err());
+        e.execute(B, "leave", &["2", ""]).unwrap();
+        e.execute(B, "join_server", &[CODE]).unwrap();
+        assert!(e.execute(B, "send", &["8", "запрещено"]).is_err());
+        assert!(e.execute(B, "voice_join", &["9"]).is_err());
+        assert!(e.execute(B, "state", &[]).unwrap().contains("Привет"));
+        e.execute(B, "create_server", &["Свой сервер"]).unwrap();
+        e.execute(B, "send", &["10", "другой сервер"]).unwrap();
+    }
+
+    #[test]
+    fn changing_roles_revokes_private_access_and_disconnects_voice() {
+        let mut e = setup();
+        e.execute(A, "create_channel", &["2", "text", "штаб", "1"])
+            .unwrap();
+        assert!(!e.execute(B, "state", &[]).unwrap().contains("штаб"));
+        assert!(e.execute(B, "send", &["10", "скрыто"]).is_err());
+        let private = ["2", "voice", "Совет", "1"];
+        assert!(e.execute(B, "create_channel", &private).is_err());
+        e.execute(A, "role", &["2", "8", "admin"]).unwrap();
+        assert!(e.execute(B, "role", &["2", "7", "guest"]).is_err());
+        assert!(e.execute(A, "role", &["2", "7", "admin"]).is_err());
+        assert!(e.execute(A, "role", &["2", "8", "owner"]).is_err());
+        assert!(e.execute(B, "revoke", &["2", CODE]).is_err());
+        assert!(e.execute(B, "invite", &["2", &"a".repeat(32)]).is_err());
+        assert!(!e.execute(B, "state", &[]).unwrap().contains(CODE));
+        e.execute(B, "send", &["10", "скрыто"]).unwrap();
+        e.execute(B, "create_channel", &private).unwrap();
+        e.execute(B, "voice_join", &["11"]).unwrap();
+        assert_eq!(e.voice.active(8), Some(11));
+        e.execute(A, "role", &["2", "8", "member"]).unwrap();
+        assert_eq!(e.voice.active(8), None);
+        assert!(e.execute(B, "voice_join", &["11"]).is_err());
+        assert!(e.execute(B, "voice_signal", &["11", "7", "offer"]).is_err());
+        let state = e.execute(B, "state", &[]).unwrap();
+        assert!(!state.contains("Совет") && !state.contains("скрыто"));
+        e.execute(B, "voice_join", &["9"]).unwrap();
+        e.execute(A, "role", &["2", "8", "guest"]).unwrap();
+        assert_eq!(e.voice.active(8), None);
+        e.execute(A, "send", &["8", "сообщение"]).unwrap();
+        assert!(e.execute(B, "react", &["8", "7", "🔥"]).is_err());
+    }
+
+    #[test]
+    fn invitations_expire_at_event_time_and_revocation_is_final() {
+        let mut e = profiles();
+        e.execute(A, "create_server", &["Тест"]).unwrap();
+        let code = |n| format!("{n:032x}");
+        for n in 0..MAX_INVITES {
+            e.change(Entry {
+                actor: 7,
+                time: 100,
+                op: "invite",
+                args: &["2", &code(n)],
+            })
+            .unwrap();
+        }
+        let extra = code(MAX_INVITES);
+        assert!(
+            e.change(Entry {
+                actor: 7,
+                time: 101,
+                op: "invite",
+                args: &["2", &extra]
+            })
+            .is_err()
+        );
+        e.execute(A, "revoke", &["2", &code(0)]).unwrap();
+        assert!(
+            e.change(Entry {
+                actor: 8,
+                time: 101,
+                op: "join_server",
+                args: &[&code(0)]
+            })
+            .is_err()
+        );
+        assert!(e.execute(A, "invite", &["2", &code(0)]).is_err());
+        let expires = 100 + INVITE_TTL;
+        assert!(e.state(7, None, expires - 1).contains(&code(1)));
+        assert!(!e.state(7, None, expires).contains(&code(1)));
+        assert!(
+            e.change(Entry {
+                actor: 8,
+                time: expires,
+                op: "join_server",
+                args: &[&code(1)]
+            })
+            .is_err()
+        );
+        e.change(Entry {
+            actor: 8,
+            time: expires - 1,
+            op: "join_server",
+            args: &[&code(1)],
+        })
+        .unwrap();
+        e.change(Entry {
+            actor: 7,
+            time: expires,
+            op: "invite",
+            args: &["2", &extra],
+        })
+        .unwrap();
+        assert_eq!(e.servers[0].invites.len(), 1);
+    }
+
+    #[test]
+    fn transfer_archive_restore_and_restricted_history() {
+        let mut e = setup();
+        e.execute(C, "start", &["Ася"]).unwrap();
+        e.execute(C, "join_server", &[CODE]).unwrap();
+        e.execute(A, "create_channel", &["2", "text", "тайны", "1"])
+            .unwrap();
+        e.execute(A, "role", &["2", "9", "admin"]).unwrap();
+        e.execute(C, "send", &["10", "Для админов"]).unwrap();
+        e.execute(C, "leave", &["2", ""]).unwrap();
+        assert!(!e.execute(B, "state", &[]).unwrap().contains("Ася"));
+        e.execute(A, "voice_join", &["9"]).unwrap();
+        e.execute(A, "send", &["8", "До встречи"]).unwrap();
+        for invalid in ["", "7", "9", "99"] {
+            assert!(e.execute(A, "leave", &["2", invalid]).is_err());
+        }
+        assert!(e.execute(B, "leave", &["2", "7"]).is_err());
+        e.execute(A, "leave", &["2", "8"]).unwrap();
+        assert!(e.voice.active(7).is_none());
+        assert!(e.execute(A, "join_server", &[CODE]).is_err());
+        assert!(e.execute(A, "send", &["8", "нет"]).is_err());
+        let state = e.execute(B, "state", &[]).unwrap();
+        assert!(state.contains("Лина") && state.contains("До встречи"));
+        assert!(state.contains("Ася") && state.contains("Для админов"));
+        assert!(!state.contains(CODE));
+        let fresh = "1".repeat(32);
+        e.execute(B, "invite", &["2", &fresh]).unwrap();
+        e.execute(B, "leave", &["2", ""]).unwrap();
+        let archive = e.execute(B, "state", &[]).unwrap();
+        assert!(archive.contains(r#""archived":[{"id":2,"name":"Команда"}]"#));
+        assert!(archive.contains(r#""servers":[]"#) && !archive.contains("До встречи"));
+        assert!(!e.execute(A, "state", &[]).unwrap().contains("Команда"));
+        assert!(e.execute(A, "join_server", &[&fresh]).is_err());
+        assert!(e.execute(A, "restore", &["2"]).is_err());
+        assert_eq!(e.execute(B, "restore", &["2"]).unwrap(), response(2));
+        assert!(e.execute(B, "state", &[]).unwrap().contains("До встречи"));
+        assert!(e.execute(A, "join_server", &[&fresh]).is_err());
+    }
+
+    #[test]
+    fn only_owners_can_set_or_clear_a_bounded_jpeg_avatar() {
+        let mut e = setup();
+        for jpeg in ["/9j/2Q==", "/9j//9k=", "/9j/AP/Z"] {
+            e.execute(A, "avatar", &["2", jpeg]).unwrap();
+            assert!(e.execute(B, "state", &[]).unwrap().contains(jpeg));
+        }
+        assert!(e.execute(B, "avatar", &["2", ""]).is_err());
+        let too_large = format!("/9j/{}2Q==", "A".repeat(60 * 1024));
+        for invalid in [
+            "abc", "/9j/!Q==", "/9j/2Q=", "/9j/2Q=A", "/9j/2R==", "/9j/AAAA", &too_large,
+        ] {
+            assert!(e.execute(A, "avatar", &["2", invalid]).is_err());
+        }
+        e.execute(A, "avatar", &["2", ""]).unwrap();
+        assert!(
+            e.execute(A, "state", &[])
+                .unwrap()
+                .contains(r#""avatar":null"#)
+        );
+    }
+
+    #[test]
+    fn other_tabs_do_not_consume_signals_or_drop_the_active_session() {
+        let mut e = setup();
+        e.execute(A, "voice_join", &["9"]).unwrap();
+        e.execute(B, "voice_join", &["9"]).unwrap();
+        e.execute(
+            A,
+            "voice_signal",
+            &["9", "8", &crate::voice::test_offer(1, 2)],
+        )
+        .unwrap();
+        assert!(!e.execute(B, "state", &[]).unwrap().contains("offer"));
+        assert!(!e.execute(B, "state", &["1"]).unwrap().contains("offer"));
+        e.execute(B, "voice_leave", &["1"]).unwrap();
+        assert!(e.execute(B, "state", &["2"]).unwrap().contains("offer"));
+        assert!(!e.execute(B, "state", &["2"]).unwrap().contains("offer"));
+        e.execute(B, "voice_leave", &["2"]).unwrap();
+        assert_eq!(e.voice.active(8), None);
+    }
+
+    #[test]
+    fn input_and_message_history_are_bounded() {
+        let mut e = setup();
+        assert!(e.execute(A, "register", &[B]).is_err());
+        assert!(e.execute(A, "rename", &["  "]).is_err());
+        assert!(e.execute(A, "voice_join", &["8"]).is_err());
+        assert!(e.execute(A, "send", &["9", "не тот канал"]).is_err());
+        assert!(e.execute(A, "send", &["8", &"ю".repeat(2001)]).is_err());
+        assert!(
+            e.execute(A, "create_channel", &["2", "text", "Общий", "1"])
+                .is_err()
+        );
+        assert!(
+            e.execute(A, "create_channel", &["2", "video", "Фильм", "0"])
+                .is_err()
+        );
+        e.execute(A, "send", &["8", "Старт"]).unwrap();
+        assert!(e.execute(A, "react", &["8", "6", "?"]).is_err());
+        e.execute(A, "react", &["8", "6", "🔥"]).unwrap();
+        assert!(
+            e.execute(A, "state", &[])
+                .unwrap()
+                .contains(r#""count":1,"mine":true"#)
+        );
+        assert!(
+            e.execute(B, "state", &[])
+                .unwrap()
+                .contains(r#""count":1,"mine":false"#)
+        );
+        e.execute(A, "react", &["8", "6", "🔥"]).unwrap();
+        assert!(
+            e.execute(A, "state", &[])
+                .unwrap()
+                .contains(r#""reactions":[]"#)
+        );
+        for i in 0..HISTORY {
+            e.execute(A, "send", &["8", &i.to_string()]).unwrap();
+        }
+        let messages = &e.servers[0].channels[0].messages;
+        assert_eq!(messages.len(), HISTORY);
+        assert_eq!(messages[0].text, "0");
+        assert!(e.execute(A, "react", &["8", "6", "🔥"]).is_err());
+    }
+
+    fn temp_journal(ext: &str) -> std::path::PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("engine-test-{stamp}-{}.{ext}", std::process::id()));
+        File::create_new(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn legacy_journal_discards_examples_but_preserves_real_data_and_ids() {
+        let path = temp_journal("log");
+        let fixture = format!(
+            "0\t1\tregister\t{A}\n0\t2\tregister\t{B}\n\
+             7\t3\trole\t1\t1\tmember\n8\t4\treact\t1\t3\t🔥\n\
+             7\t5\tsend\t1\tНастоящее\n8\t6\treact\t1\t6\t💜\n\
+             8\t7\trename\tЛев\n7\t8\tcreate_server\tКлуб\t{CODE}\n\
+             8\t9\tjoin_server\t{CODE}\n7\t10\trole\t2\t8\tguest\n"
+        );
+        std::fs::write(&path, fixture).unwrap();
+        {
+            let mut e = Engine::open(&path).unwrap();
+            assert_eq!(e.users.len(), 2);
+            assert_eq!(e.servers[0].members.len(), 2);
+            assert_eq!(e.servers[0].channels[0].messages.len(), 1);
+            let one = e.execute(A, "state", &[]).unwrap();
+            assert!(one.contains(r#""needsName":true"#) && one.contains(r#""expires":0"#));
+            assert!(one.contains("Настоящее") && !one.contains("Mira") && !one.contains("🔥"));
+            let two = e.execute(B, "state", &[]).unwrap();
+            assert!(!two.contains("needsName") && two.contains("Лев"));
+            assert!(two.contains(r#""emoji":"💜","count":1,"mine":true"#));
+            assert!(e.execute(B, "send", &["8", "нарушение"]).is_err());
+            e.execute(A, "rename", &["Лина"]).unwrap();
+            e.execute(A, "send", &["8", "Следующее"]).unwrap();
+            assert_eq!(e.servers[1].channels[0].messages[0].id, 7);
+            assert!(
+                e.execute(C, "start", &["Ася"])
+                    .unwrap()
+                    .contains(r#""servers":[]"#)
+            );
+            assert!(e.execute(C, "send", &["1", "не участник"]).is_err());
+            e.execute(C, "join_server", &[CODE]).unwrap();
+        }
+        {
+            let mut e = Engine::open(&path).unwrap();
+            assert!(!e.execute(A, "state", &[]).unwrap().contains("needsName"));
+            let state = e.execute(C, "state", &[]).unwrap();
+            assert!(state.contains("Следующее") && !state.contains("Полярис"));
+            assert_eq!(e.profiles[C], 9);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn protected_journal_reopens_the_same_profile() {
+        let path = temp_journal("secure");
+        Engine::open(&path)
+            .unwrap()
+            .execute(A, "start", &["Профиль"])
+            .unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("Профиль") && !raw.contains(A));
+        let state = Engine::open(&path)
+            .unwrap()
+            .execute(A, "state", &[])
+            .unwrap();
+        assert!(state.contains("Профиль"));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn journal_restores_persistent_data_without_voice_or_failed_operations() {
+        let path = temp_journal("log");
+        let text = "один\nдва\r\n100%\t%0A";
+        {
+            let mut e = Engine::open(&path).unwrap();
+            for token in [A, B] {
+                e.execute(token, "start", &["Пользователь"]).unwrap();
+            }
+            e.execute(B, "rename", &["Гость №2"]).unwrap();
+            e.execute(A, "create_server", &["Команда"]).unwrap();
+            e.execute(A, "invite", &["2", CODE]).unwrap();
+            e.execute(B, "join_server", &[CODE]).unwrap();
+            e.execute(A, "create_channel", &["2", "text", "третий", "0"])
+                .unwrap();
+            e.execute(B, "send", &["10", text]).unwrap();
+            e.execute(B, "react", &["10", "6", "👍"]).unwrap();
+            e.execute(A, "role", &["2", "8", "guest"]).unwrap();
+            e.execute(A, "voice_join", &["9"]).unwrap();
+            assert!(e.execute(B, "send", &["10", "отказ"]).is_err());
+        }
+        let journal = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(journal.matches(B).count(), 1);
+        assert!(!journal.contains("voice_join") && !journal.contains("отказ"));
+        {
+            let mut e = Engine::open(&path).unwrap();
+            assert!(e.voice.active(7).is_none());
+            assert!(e.users[&8].seen.is_none());
+            let state = e.execute(B, "state", &[]).unwrap();
+            assert!(!state.contains(A) && !state.contains(B));
+            assert!(state.contains("Гость №2") && state.contains(&quote(text)));
+            assert!(state.contains(r#""emoji":"👍","count":1,"mine":true"#));
+            assert!(e.execute(B, "send", &["10", "отказ"]).is_err());
+        }
+        File::options()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"partial")
+            .unwrap();
+        assert!(matches!(Engine::open(&path), Err(e) if e.kind() == io::ErrorKind::InvalidData));
+        std::fs::remove_file(path).unwrap();
+    }
+}

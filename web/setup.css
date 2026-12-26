@@ -1,0 +1,52 @@
+#loading {display:grid;place-items:center;min-height:100dvh;color:var(--soft);text-align:center;padding:24px}
+#start {display:flex;flex-direction:column;min-height:100dvh}
+.start-header,#start-tools,.profile-id,.invite-code,.avatar-picker {display:flex;align-items:center;gap:12px}
+.start-header {justify-content:space-between;padding:18px clamp(16px,3vw,54px)}
+.start-header .brand {display:flex;font-size:24px}
+.start-header .brand img {display:block;width:35px}
+#start-tools .row {max-width:180px}
+#start-tools .avatar {width:32px}
+.start-content {width:min(500px,92vw);margin:auto;padding:12px 0 clamp(35px,10vh,115px);text-align:center}
+.panorama {height:clamp(112px,20vh,188px);background:url(/horizon.svg) center 65%/cover;border-radius:20px;margin-bottom:26px}
+.start-content h1 {margin:0 0 7px;font:750 clamp(25px,3vw,32px)/1.2 var(--display);letter-spacing:-.7px;overflow-wrap:anywhere}
+.start-content p {color:var(--soft);font-size:15px;margin-bottom:24px}
+#welcome form {max-width:360px;margin:0 auto 17px;text-align:left}
+#welcome label {display:block;font-weight:600;margin-bottom:7px}
+#inviteField {margin-top:14px}
+.version {margin:14px 0 0;color:var(--soft);font-size:13px}
+#welcome input,#welcome button {height:47px}
+#nameError:not(:empty),.dialog-error:not(:empty) {margin:10px 0;color:var(--danger)}
+#nameError:empty {margin-bottom:16px}
+#welcome small {font-size:13px;color:var(--muted)}
+.start-actions {display:flex;gap:12px;flex-wrap:wrap}
+.start-actions button {flex:1 1 190px}
+.secondary {font-weight:600;color:var(--fg);height:44px;background:var(--field);border:1px solid var(--line);padding:0 15px}
+.secondary:hover {color:var(--accent);border-color:var(--accent)}
+#home .archive {margin-top:24px;border-top:1px solid var(--line);padding:18px 0;text-align:left}
+.archive h3 {padding:0 10px 6px}
+.archive .row svg:last-child {margin-left:auto}
+.profile-id {font:13px Consolas,monospace;color:var(--muted);gap:8px;margin:6px 0 2px}
+.profile-id button {margin-left:auto}
+.invite-code {gap:5px}
+.invites article {border-top:1px solid var(--line);padding:14px 0}
+.invites footer {display:flex;justify-content:space-between;align-items:center;gap:12px;margin:8px 0;color:var(--muted);font-size:13px}
+.invites input[readonly] {font:13px Consolas,monospace}
+.invites [data-action=newInvite] {margin:10px 0}
+.danger,[data-action=leaveServer].option,[data-action=revoke] {color:var(--danger)}
+.primary.danger {background:var(--danger);color:var(--danger-ink)}
+.avatar-picker {margin-bottom:15px;flex-wrap:wrap}
+.avatar-picker img,.avatar-picker b {width:78px;height:78px;object-fit:cover;border-radius:22px;background:var(--active);color:var(--accent);font-size:28px;display:grid;place-content:center}
+.avatar-picker button {padding:9px}
+#avatarFile {font-size:13px;overflow:hidden}
+#avatarFile::file-selector-button {color:var(--accent);background:var(--active);border:0;padding:6px 9px;border-radius:6px;cursor:pointer;margin-right:8px}
+.empty button {padding:0 15px;max-width:fit-content;margin:6px auto}
+#dialog button:disabled {opacity:.55;cursor:progress}
+@media(max-width:520px) {
+  .start-content {padding-inline:7px}
+  .start-header .brand {font-size:20px}
+  #start-tools {gap:4px}
+  #start-tools .row {padding:4px}
+  #start-tools .cut {display:none}
+  .profile-id {font-size:12px;gap:4px}
+  .avatar-picker {gap:5px}
+}

@@ -1,0 +1,485 @@
+//! Ephemeral WebRTC signalling. The engine checks membership and channel permissions.
+use crate::quote;
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
+use std::time::{Duration, Instant};
+
+const TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_SDP: usize = 16 * 1024;
+const MAX_ROOM: usize = 8;
+const MAX_ACTIVE: usize = 128;
+const WINDOW: Duration = Duration::from_secs(10);
+const MAX_JOINS: u8 = 8;
+const INVALID: &str = "Некорректный голосовой сигнал";
+
+fn id(raw: &str) -> Result<u64, &'static str> {
+    if raw.starts_with('0') || raw.len() > 16 || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(INVALID);
+    }
+    raw.parse().ok().filter(|n| *n < (1 << 53)).ok_or(INVALID)
+}
+
+fn valid_candidate(line: &str) -> bool {
+    let fields = line.split_ascii_whitespace().collect::<Vec<_>>();
+    let [
+        _,
+        component,
+        transport,
+        priority,
+        host,
+        port,
+        "typ",
+        kind,
+        ..,
+    ] = fields.as_slice()
+    else {
+        return false;
+    };
+    let address = match host.parse::<IpAddr>().map(|ip| ip.to_canonical()) {
+        Ok(IpAddr::V4(ip)) => {
+            !ip.is_loopback()
+                && !ip.is_link_local()
+                && (1..224).contains(&ip.octets()[0])
+                && !ip.is_broadcast()
+        }
+        Ok(IpAddr::V6(ip)) => {
+            !ip.is_loopback()
+                && !ip.is_multicast()
+                && !ip.is_unspecified()
+                && !ip.is_unicast_link_local()
+        }
+        Err(_) => {
+            *kind == "host"
+                && host.strip_suffix(".local").is_some_and(|label| {
+                    (16..=63).contains(&label.len())
+                        && label.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-')
+                })
+        }
+    };
+    matches!(*component, "1" | "2")
+        && transport.eq_ignore_ascii_case("udp")
+        && priority.parse::<u32>().is_ok()
+        && address
+        && port.parse::<u16>().is_ok_and(|n| n >= 1024)
+        && matches!(*kind, "host" | "srflx" | "relay")
+        && fields
+            .windows(2)
+            .all(|pair| pair[0] != "raddr" || pair[1].parse::<IpAddr>().is_ok())
+}
+
+fn ice_value(value: &str, min: usize) -> bool {
+    (min..=256).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'+'))
+}
+
+// Accept the canonical JSON frame emitted by voice.js only. The SDP is ASCII
+// with escaped CRLF separators. Quotes or other escapes cannot add JSON fields.
+fn valid_signal(payload: &str, from: u64, to: u64) -> bool {
+    let kind = if from < to { "offer" } else { "answer" };
+    let prefix = format!(r#"{{"from":{from},"to":{to},"description":{{"type":"{kind}","sdp":""#);
+    let Some(sdp) = payload
+        .strip_prefix(&prefix)
+        .and_then(|s| s.strip_suffix(r#"\r\n"}}"#))
+    else {
+        return false;
+    };
+    if !sdp.starts_with(r"v=0\r\no=") {
+        return false;
+    }
+    let mut audio = false;
+    let mut candidates = 0;
+    let mut ufrag = false;
+    let mut pwd = false;
+    let mut fingerprint = false;
+    for (index, line) in sdp.split(r"\r\n").enumerate() {
+        if index >= 192
+            || line.len() > 1024
+            || line.as_bytes().get(1) != Some(&b'=')
+            || !line.as_bytes()[0].is_ascii_lowercase()
+            || !line
+                .bytes()
+                .all(|b| (32..=126).contains(&b) && !matches!(b, b'"' | b'\\'))
+        {
+            return false;
+        }
+        if line.starts_with("c=") || line.starts_with("a=rtcp:") && line.contains(" IN ") {
+            if !line
+                .split_ascii_whitespace()
+                .next_back()
+                .is_some_and(|host| host.parse::<IpAddr>().is_ok())
+            {
+                return false;
+            }
+        } else if line.starts_with("m=") {
+            if audio || !line.starts_with("m=audio ") || !line.contains(" UDP/TLS/RTP/SAVPF ") {
+                return false;
+            }
+            audio = true;
+        } else if line.starts_with("a=candidate:") {
+            candidates += 1;
+            if candidates > 32 || !valid_candidate(line) {
+                return false;
+            }
+        } else if let Some(value) = line.strip_prefix("a=ice-ufrag:") {
+            if ufrag || !ice_value(value, 4) {
+                return false;
+            }
+            ufrag = true;
+        } else if let Some(value) = line.strip_prefix("a=ice-pwd:") {
+            if pwd || !ice_value(value, 22) {
+                return false;
+            }
+            pwd = true;
+        } else if let Some(value) = line.strip_prefix("a=fingerprint:sha-256 ") {
+            if fingerprint {
+                return false;
+            }
+            fingerprint = value.len() == 95
+                && value
+                    .split(':')
+                    .all(|part| part.len() == 2 && part.bytes().all(|b| b.is_ascii_hexdigit()));
+        } else if line.starts_with("a=remote-candidates:") || line.starts_with("a=crypto:") {
+            return false;
+        }
+    }
+    audio && candidates > 0 && ufrag && pwd && fingerprint
+}
+
+#[derive(Default)]
+pub struct Voice {
+    peers: BTreeMap<u64, Peer>,
+    joins: BTreeMap<u64, (Instant, u8)>,
+    next_session: u64,
+}
+
+struct Peer {
+    channel: u64,
+    session: u64,
+    last_seen: Instant,
+    inbox: Vec<Signal>,
+    // At most one offer and one answer per pair, even after draining the inbox.
+    received: BTreeSet<u64>,
+}
+
+struct Signal {
+    from: u64,
+    session: u64,
+    payload: String,
+}
+
+impl Voice {
+    pub fn expire(&mut self) {
+        self.joins.retain(|_, (start, _)| start.elapsed() < WINDOW);
+        let expired: Vec<_> = self
+            .peers
+            .iter()
+            .filter(|(_, p)| p.last_seen.elapsed() >= TIMEOUT)
+            .map(|(&id, _)| id)
+            .collect();
+        for id in expired {
+            self.leave(id);
+        }
+    }
+
+    pub fn active(&self, user: u64) -> Option<u64> {
+        self.peers.get(&user).map(|p| p.channel)
+    }
+
+    pub fn leave(&mut self, user: u64) {
+        if self.peers.remove(&user).is_some() {
+            for peer in self.peers.values_mut() {
+                peer.inbox.retain(|s| s.from != user);
+                peer.received.remove(&user);
+            }
+        }
+    }
+
+    pub fn execute(&mut self, user: u64, op: &str, args: &[&str]) -> Result<String, String> {
+        match (op, args) {
+            ("voice_join", [channel]) => {
+                let channel = id(channel)?;
+                if (!self.peers.contains_key(&user) && self.peers.len() >= MAX_ACTIVE)
+                    || self
+                        .peers
+                        .iter()
+                        .filter(|(id, p)| **id != user && p.channel == channel)
+                        .count()
+                        >= MAX_ROOM
+                {
+                    return Err("Голосовой канал или сервер заполнен".into());
+                }
+                if !self.joins.contains_key(&user) && self.joins.len() >= 2 * MAX_ACTIVE {
+                    return Err("Слишком много подключений, повторите позже".into());
+                }
+                let (_, count) = self
+                    .joins
+                    .entry(user)
+                    .or_insert_with(|| (Instant::now(), 0));
+                if *count >= MAX_JOINS {
+                    return Err("Слишком частая смена каналов, подождите 10 секунд".into());
+                }
+                *count += 1;
+                self.leave(user);
+                self.next_session += 1;
+                let session = self.next_session;
+                self.peers.insert(
+                    user,
+                    Peer {
+                        channel,
+                        session,
+                        last_seen: Instant::now(),
+                        inbox: Vec::new(),
+                        received: BTreeSet::new(),
+                    },
+                );
+                Ok(format!(r#"{{"session":{session}}}"#))
+            }
+            ("voice_leave", []) => {
+                self.leave(user);
+                Ok("{}".into())
+            }
+            ("voice_leave", [session]) => {
+                let session = id(session)?;
+                if self.peers.get(&user).is_some_and(|p| p.session == session) {
+                    self.leave(user);
+                }
+                Ok("{}".into())
+            }
+            ("voice_signal", [channel, to, payload]) => {
+                let channel = id(channel)?;
+                let to = id(to)?;
+                if user == to || payload.is_empty() || payload.len() > MAX_SDP {
+                    return Err(INVALID.into());
+                }
+                let sender = self
+                    .peers
+                    .get(&user)
+                    .filter(|p| p.channel == channel)
+                    .ok_or("Сначала войдите в голосовой канал")?;
+                let session = sender.session;
+                let got_offer =
+                    sender.received.contains(&to) && !sender.inbox.iter().any(|s| s.from == to);
+                let peer = self
+                    .peers
+                    .get_mut(&to)
+                    .filter(|p| p.channel == channel)
+                    .ok_or("Участник вышел из канала")?;
+                if peer.received.contains(&user)
+                    || (session > peer.session && !got_offer)
+                    || !valid_signal(payload, session, peer.session)
+                {
+                    return Err(INVALID.into());
+                }
+                peer.received.insert(user);
+                peer.inbox.push(Signal {
+                    from: user,
+                    session,
+                    payload: (*payload).into(),
+                });
+                Ok("{}".into())
+            }
+            _ => Err("Неверная голосовая команда".into()),
+        }
+    }
+
+    pub fn state(&mut self, user: u64, visible: &[u64], session: Option<u64>) -> String {
+        let members = self
+            .peers
+            .iter()
+            .filter(|(_, p)| visible.contains(&p.channel))
+            .map(|(id, p)| {
+                format!(
+                    r#"{{"id":{id},"channel":{},"session":{}}}"#,
+                    p.channel, p.session
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut signals = Vec::new();
+        // Other tabs for the same profile must not consume this call's SDP or
+        // keep its membership alive after the active tab is gone.
+        if let Some(peer) = self.peers.get_mut(&user)
+            && visible.contains(&peer.channel)
+            && session == Some(peer.session)
+        {
+            peer.last_seen = Instant::now();
+            for s in peer.inbox.drain(..) {
+                signals.push(format!(
+                    r#"{{"from":{},"session":{},"payload":{}}}"#,
+                    s.from,
+                    s.session,
+                    quote(&s.payload)
+                ));
+            }
+        }
+        let requested = session.map_or_else(|| "null".into(), |id| id.to_string());
+        format!(
+            r#"{{"members":[{members}],"signals":[{}],"requested":{requested}}}"#,
+            signals.join(",")
+        )
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_offer(from: u64, to: u64) -> String {
+    let sdp = format!(
+        "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n\
+        m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=ice-ufrag:test\r\n\
+        a=ice-pwd:fakeTestPasswordForIceOnly\r\na=fingerprint:sha-256 {}FF\r\n\
+        a=candidate:1 1 udp 123 192.0.2.1 9999 typ host\r\n",
+        "00:".repeat(31)
+    );
+    format!(
+        r#"{{"from":{from},"to":{to},"description":{{"type":"offer","sdp":{}}}}}"#,
+        quote(&sdp)
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pair() -> Voice {
+        let mut v = Voice::default();
+        v.execute(10, "voice_join", &["5"]).unwrap();
+        v.execute(20, "voice_join", &["5"]).unwrap();
+        v
+    }
+
+    #[test]
+    fn private_signals_are_delivered_once() {
+        let mut v = pair();
+        v.execute(10, "voice_signal", &["5", "20", &test_offer(1, 2)])
+            .unwrap();
+        assert_eq!(
+            v.state(30, &[6], None),
+            r#"{"members":[],"signals":[],"requested":null}"#
+        );
+        assert!(!v.state(10, &[5], Some(1)).contains("offer"));
+        assert!(!v.state(30, &[5], Some(2)).contains("offer"));
+        assert!(!v.state(20, &[5], None).contains("offer"));
+        assert!(!v.state(20, &[5], Some(1)).contains("offer"));
+        assert!(v.state(20, &[5], Some(2)).contains("offer"));
+        assert!(!v.state(20, &[5], Some(2)).contains("offer"));
+    }
+
+    #[test]
+    fn stale_tab_cannot_end_a_new_call_or_renew_it() {
+        let mut v = pair();
+        v.execute(10, "voice_join", &["6"]).unwrap();
+        v.execute(10, "voice_leave", &["1"]).unwrap();
+        assert_eq!(v.active(10), Some(6));
+        v.peers.get_mut(&10).unwrap().last_seen -= TIMEOUT;
+        v.state(10, &[6], Some(1));
+        v.state(10, &[6], None);
+        v.expire();
+        assert_eq!(v.active(10), None);
+        v.execute(20, "voice_leave", &["2"]).unwrap();
+        assert_eq!(v.active(20), None);
+    }
+
+    #[test]
+    fn moving_and_expiring_remove_pending_signals() {
+        let mut v = pair();
+        let offer = test_offer(1, 2);
+        let args = ["5", "20", offer.as_str()];
+        v.execute(10, "voice_signal", &args).unwrap();
+        v.execute(10, "voice_join", &["6"]).unwrap();
+        assert!(v.execute(10, "voice_signal", &args).is_err());
+        assert!(
+            v.execute(10, "voice_signal", &["6", "20", "offer"])
+                .is_err()
+        );
+        assert!(!v.state(20, &[5], Some(2)).contains("offer"));
+        v.execute(10, "voice_join", &["5"]).unwrap();
+        assert!(v.execute(10, "voice_signal", &args).is_err());
+        v.execute(20, "voice_signal", &["5", "10", &test_offer(2, 4)])
+            .unwrap();
+        v.peers.get_mut(&10).unwrap().last_seen -= TIMEOUT;
+        v.expire();
+        assert_eq!(v.active(10), None);
+        assert!(!v.state(20, &[5], Some(2)).contains("offer"));
+        v.execute(20, "voice_leave", &[]).unwrap();
+        assert_eq!(v.active(20), None);
+    }
+
+    #[test]
+    fn invalid_signals_are_rejected_before_delivery() {
+        let mut v = pair();
+        for args in [
+            ["5", "10", "x"],
+            ["5", "20", ""],
+            ["5", "20", &"x".repeat(MAX_SDP + 1)],
+        ] {
+            assert!(v.execute(10, "voice_signal", &args).is_err());
+        }
+        let offer = test_offer(1, 2);
+        for bad in [
+            "offer".into(),
+            test_offer(2, 1),
+            test_offer(1, 9),
+            offer.replace("offer", "answer"),
+            offer.replace("m=audio", "m=video"),
+            offer.replace(
+                "m=audio",
+                r"m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nm=audio",
+            ),
+            offer.replace("192.0.2.1", "domain.invalid"),
+            offer.replace("192.0.2.1", "127.0.0.1"),
+            offer.replace("192.0.2.1", "169.254.169.254"),
+            offer.replace("192.0.2.1", "ff02::1"),
+            offer.replace(" 9999 ", " 443 "),
+            offer.replace(" udp ", " tcp "),
+            offer.replace("v=0", r#"v=0","extra":"1"#),
+            offer.replace("a=ice-pwd", "a=ignored"),
+            offer.replace("a=candidate", "a=ignored"),
+        ] {
+            assert!(v.execute(10, "voice_signal", &["5", "20", &bad]).is_err());
+        }
+        assert!(v.peers[&20].inbox.is_empty());
+        for invalid in ["+5", "05", "0", "", "9007199254740992"] {
+            assert!(v.execute(10, "voice_join", &[invalid]).is_err());
+        }
+    }
+
+    #[test]
+    fn one_exchange_per_pair_and_only_after_delivery() {
+        let mut v = pair();
+        let offer = test_offer(1, 2);
+        let answer = test_offer(2, 1).replace("offer", "answer");
+        let send = ["5", "20", offer.as_str()];
+        let reply = ["5", "10", answer.as_str()];
+        assert!(v.execute(20, "voice_signal", &reply).is_err());
+        v.execute(10, "voice_signal", &send).unwrap();
+        assert!(v.execute(20, "voice_signal", &reply).is_err());
+        v.state(20, &[5], Some(2));
+        assert!(v.execute(10, "voice_signal", &send).is_err());
+        v.execute(20, "voice_signal", &reply).unwrap();
+        assert!(v.state(10, &[5], Some(1)).contains("answer"));
+        assert!(v.execute(20, "voice_signal", &reply).is_err());
+        v.execute(20, "voice_join", &["5"]).unwrap();
+        assert!(v.execute(10, "voice_signal", &send).is_err());
+        v.execute(10, "voice_signal", &["5", "20", &test_offer(1, 3)])
+            .unwrap();
+    }
+
+    #[test]
+    fn join_limits_preserve_the_existing_session() {
+        let mut v = Voice::default();
+        for n in 1..=MAX_ROOM as u64 {
+            v.execute(n, "voice_join", &["5"]).unwrap();
+        }
+        v.execute(42, "voice_join", &["6"]).unwrap();
+        assert!(v.execute(42, "voice_join", &["5"]).is_err());
+        assert_eq!(v.active(42), Some(6));
+        for _ in 1..MAX_JOINS {
+            v.execute(42, "voice_join", &["6"]).unwrap();
+        }
+        assert!(v.execute(42, "voice_join", &["6"]).is_err());
+        v.joins.get_mut(&42).unwrap().0 -= WINDOW;
+        v.expire();
+        v.execute(42, "voice_join", &["6"]).unwrap();
+    }
+}

@@ -1,0 +1,37 @@
+// Original stroke icons on a 24×24 grid.
+const paths = {
+  image:'M4 3h16q1 0 1 1v16q0 1-1 1H4q-1 0-1-1V4q0-1 1-1ZM3 17l6-6 4 4 3-3 5 5M16 7a1 1 0 1 0 0 2 1 1 0 1 0 0-2Z',
+  logout:'M10 4H4v16h6M9 12h12m-5-5 5 5-5 5',
+  restore:'M3 4v6h6M4 9a9 9 0 1 1 1 9M12 7v5l4 2',
+  hash: 'M10 3 6 21M18 3l-4 18M4 8h17M3 16h17',
+  plus: 'M5 12h14M12 5v14',
+  close: 'M6 6l12 12M6 18 18 6',
+  compass: 'M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0ZM16 8l-2.5 5.5L8 16l2.5-5.5Z',
+  palette: 'M13 21C7 22 2 17 2 12a10 10 0 0 1 20 0c0 3-2 4-5 4h-2c-4 0 2 4-2 5ZM6.5 12h.2M9 7.5h.2M14 6.5h.2M17.5 11h.2',
+  settings:'m9 4 1-2h4l1 2 2 1 2-.3 2 3.5-1.6 2 .3 3 1.5 2-2.2 3.9-2.4-.5-2 1.2L14 22h-4l-.7-2.3-2-1.1-2.3.5-2.2-3.9 1.5-2 .2-3-1.6-2 2-3.5L7 5ZM15.5 12a3.5 3.5 0 1 0-7 0 3.5 3.5 0 1 0 7 0Z',
+  volume:'M3 9h4l5-5v16l-5-5H3ZM16 8q3.5 4 0 8m3-11q6 7 0 14',
+  down:'m6 9 6 6 6-6',
+  right:'m9 6 6 6-6 6',
+  people:'M13.5 8a4 4 0 1 0-8 0 4 4 0 1 0 8 0ZM2 20v-1a5 5 0 0 1 5-5h5a5 5 0 0 1 5 5v1M17 5a3.5 3.5 0 0 1 0 6.5M19 14a5 5 0 0 1 3 5v1',
+  invite:'M12 8a4 4 0 1 0-8 0 4 4 0 1 0 8 0ZM1.5 20v-1A5 5 0 0 1 7 14h2a5 5 0 0 1 5.5 5v1M19 7v7m-3.5-3.5h7',
+  search:'M17 10a7 7 0 1 0-14 0 7 7 0 1 0 14 0Zm-2 5 6 6',
+  lock:'M6 10h12q2 0 2 2v7q0 2-2 2H6q-2 0-2-2v-7q0-2 2-2ZM7 10V7a5 5 0 0 1 10 0v3M12 14v3',
+  send:'M3 3.5 21 12 3 20.5 6 12ZM6 12h8',
+  smile:'M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0ZM8 14.5q4 5 8 0M9 9v1m6-1v1',
+  shield:'M12 2q4 3 9 3v6q0 7-9 11Q3 18 3 11V5q5 0 9-3Zm-4 9 3 3 5-5',
+  crown:'M3 7l5 4 4-7 4 7 5-4-2 10H5Zm3 13h12',
+  mic:'M9 5a3 3 0 0 1 6 0v6a3 3 0 0 1-6 0ZM5 11a7 7 0 0 0 14 0M12 18v4',
+  muted:'M9 5a3 3 0 0 1 6 0v5M5 11a7 7 0 0 0 11.5 5m2-3 0.5-2M12 18v4M3 3l18 18',
+  headphones:'M3 14v-2a9 9 0 0 1 18 0v2M3 14q0-1 1-1h4v8H5q-2 0-2-2Zm18 0q0-1-1-1h-4v8h3q2 0 2-2Z',
+  phone:'M2 14q0-5 10-5t10 5l-1 3-6-2v-3H9v3l-6 2Z',
+  menu:'M3 6h18M3 12h18M3 18h18',
+  expand:'M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6',
+  check:'m4 12 5 5L20 6',
+  star:'m12 1 2.4 8.6L23 12l-8.6 2.4L12 23l-2.4-8.6L1 12l8.6-2.4Z',
+  announcement:'M4 9h4l12-5v15L8 14H4q-2 0-2-2v-1q0-2 2-2Zm4 0v5l2 6H6l-2-6',
+  react:'M12 3a9 9 0 1 0 9 9M9 9v1m5-1v1m-6 4q4 5 8 0m3-13v7m-3.5-3.5h7',
+  copy:'M8 8h12v13H8ZM4 16V3h11',
+}
+export function icon(name, size = 20) {
+  return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${paths[name]}"/></svg>`
+}

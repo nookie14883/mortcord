@@ -1,0 +1,13 @@
+/target/
+/data/
+/Mortcord.exe
+*.log
+/dist/
+/Beta/
+/private/
+*.bin
+*.secure
+*.sha256
+*.pfx
+*.key
+.env*

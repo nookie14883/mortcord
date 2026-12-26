@@ -1,0 +1,3 @@
+# Portable beta clients and the Windows service must run without a VC++ install.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
