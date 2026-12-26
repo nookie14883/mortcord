@@ -1,34 +1,46 @@
-import {createMic} from './mic.js';
+import {createMic, SPEECH_POWER} from './mic.js';
 
-// Prepare on the click, before a microphone prompt can consume user activation.
-// One soft, filtered noise burst sent only to the local speakers.
-function prepareJoinSound() {
-  let context;
+// Duration (ms), filter sweep (Hz), damping, peak. Each cue is a single
+// noise impulse with a short resonant body, never mixed into the send track.
+const cues = {
+  join:     [168, 360, 1850, 0.20, 0.18],
+  leave:    [152, 1250, 280, 0.24, 0.16],
+  mute:     [78, 1180, 440, 0.48, 0.14],
+  unmute:   [93, 720, 2040, 0.32, 0.14],
+  deafen:   [132, 2100, 250, 0.62, 0.15],
+  undeafen: [142, 480, 2350, 0.55, 0.15],
+  peerIn:   [118, 540, 1390, 0.17, 0.11],
+  peerOut:  [106, 1040, 390, 0.22, 0.11],
+};
+
+function playCue(context, kind) {
+  if (context?.state !== 'running') return;
   try {
-    context = new AudioContext();
-    const source = context.createBufferSource();
-    const buffer = context.createBuffer(1, Math.round(context.sampleRate * 0.11), context.sampleRate);
+    const [ms, from, to, damping, peak] = cues[kind];
+    const rate = context.sampleRate;
+    const buffer = context.createBuffer(1, Math.round(rate * ms / 1000), rate);
     const samples = buffer.getChannelData(0);
-    let smooth = 0;
+    let low = 0, band = 0, max = 0, seed = ms;
     for (let i = 0; i < samples.length; i++) {
-      const t = i / samples.length;
-      smooth += (Math.random() * 2 - 1 - smooth) * (0.09 + 0.25 * t);
-      samples[i] = 0.24 * smooth * Math.min(t * 18, 1) * (1 - t) ** 4;
+      const t = i / (samples.length - 1);
+      const hz = from + (to - from) * (1 - (1 - t) ** 3);
+      const f = 2 * Math.sin(Math.PI * Math.min(hz / rate, 0.16));
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      low += f * band;
+      band += f * (seed / 2147483648 - 1 - low - damping * band);
+      const shape = Math.min(1, i / (rate * 0.003)) * (1 - t) ** 2;
+      samples[i] = (band + 0.45 * low) * shape;
+      max = Math.max(max, Math.abs(samples[i]));
     }
+    for (let i = 0; i < samples.length; i++) samples[i] *= peak / max;
+    const source = context.createBufferSource();
     source.buffer = buffer;
     source.connect(context.destination);
-    source.onended = close;
-    return {
-      play() {
-        try { source.start(); } catch { close(); }
-      },
-      close,
-    };
+    source.onended = () => source.disconnect();
+    source.start();
+    return source;
   } catch {
-    close();
-  }
-  function close() {
-    if (context && context.state !== 'closed') context.close().catch(() => {});
+    // Audio feedback is optional, even if the device was just disconnected.
   }
 }
 
@@ -112,32 +124,87 @@ function validSdp(sdp) {
 // Optional config object or async provider, evaluated once per explicit join.
 export function createVoice(api, onChange, onError, config = {}, storagePrefix = 'mortcord.') {
   const peers = new Map();
-  let stream, session, timeout, joinSound, options, generation = 0;
+  const speakers = new Set();
+  const samples = new Float32Array(2048);
+  let stream, session, timeout, options, selfId, meterTimer, generation = 0;
+  let lastPeerCue = -Infinity;
   const capture = createMic(storagePrefix, () => voice.connecting || voice.channelId !== null, message => {
     leave();
     onError(message);
-  });
+  }, speaking => highlight(selfId, speaking));
   const voice = {
     mic: capture.mic,
     channelId: null, connecting: false, muted: false, deafened: false,
     get session() { return session ?? null; },
+    speaking: id => speakers.has(Number(id)),
+    onSpeakingChange: null,
     join, leave, update,
     toggleMute() {
       voice.muted = !(voice.muted || voice.deafened);
       voice.deafened = false;
       syncAudio();
+      if (session) playCue(capture.context, voice.muted ? 'mute' : 'unmute');
     },
     toggleDeafen() {
       voice.deafened = !voice.deafened;
       syncAudio();
+      if (session) playCue(capture.context, voice.deafened ? 'deafen' : 'undeafen');
     },
   };
 
   function syncAudio() {
-    if (voice.deafened) joinSound?.close();
     capture.allow(!!session && !voice.muted && !voice.deafened);
     for (const { audio } of peers.values()) audio.muted = voice.deafened;
+    syncMeters();
     onChange();
+  }
+
+  function highlight(id, active) {
+    if (!id || speakers.has(id) === active) return;
+    if (active) speakers.add(id);
+    else speakers.delete(id);
+    queueMicrotask(() => voice.onSpeakingChange?.(id, active));
+  }
+
+  function samplePeers() {
+    const now = performance.now();
+    for (const peer of peers.values()) {
+      if (!peer.meter) continue;
+      if (peer.pc.connectionState !== 'connected' || peer.track.muted || peer.track.readyState !== 'live') {
+        peer.until = 0;
+      } else {
+        peer.meter.getFloatTimeDomainData(samples);
+        let energy = 0;
+        for (let i = 0; i < samples.length; i++) energy += samples[i] * samples[i];
+        if (energy / samples.length >= SPEECH_POWER) peer.until = now + 180;
+      }
+      highlight(peer.id, now < peer.until);
+    }
+  }
+
+  // One shared timer, one reusable buffer. The analyzer is never connected to
+  // the loudspeakers or the local capture output, so playback stays single-path.
+  function syncMeters() {
+    let active = false;
+    for (const peer of peers.values()) {
+      if (peer.meter && !voice.deafened && !document.hidden) active = true;
+      else {
+        peer.until = 0;
+        highlight(peer.id, false);
+      }
+    }
+    if (active && !meterTimer) meterTimer = setInterval(samplePeers, 50);
+    if (!active && meterTimer) {
+      clearInterval(meterTimer);
+      meterTimer = null;
+    }
+  }
+
+  function peerCue(kind) {
+    const now = performance.now();
+    if (!session || voice.deafened || now - lastPeerCue < 150) return;
+    lastPeerCue = now;
+    playCue(capture.context, kind);
   }
 
   function watchdog() {
@@ -148,23 +215,37 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
     }, 15000);
   }
 
-  function closePeer(id) {
-    const { pc, audio, timer } = peers.get(id);
+  function dispose(peer) {
+    const { pc, audio, timer } = peer;
     clearTimeout(timer);
-    peers.delete(id);
+    peer.finishIce?.();
+    peer.source?.disconnect();
+    peer.meter?.disconnect();
+    peer.meter = peer.source = peer.track = null;
+    pc.onconnectionstatechange = pc.ontrack = null;
     pc.close();
     audio.pause();
     audio.srcObject = null;
+    highlight(peer.id, false);
+    syncMeters();
   }
 
-  function reset() {
+  function closePeer(id, notify = false) {
+    const peer = peers.get(id);
+    peers.delete(id);
+    if (notify && peer.connected && !peer.failed) peerCue('peerOut');
+    dispose(peer);
+  }
+
+  function reset(notify = false) {
     generation++;
     clearTimeout(timeout);
-    joinSound?.close();
-    joinSound = null;
-    capture.stop();
-    stream = session = options = null;
     for (const id of peers.keys()) closePeer(id);
+    const tail = notify && session && !voice.deafened ? playCue(capture.context, 'leave') : null;
+    capture.stop(tail);
+    highlight(selfId, false);
+    selfId = stream = session = options = null;
+    lastPeerCue = -Infinity;
     voice.channelId = null;
     voice.connecting = false;
   }
@@ -173,9 +254,9 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
     if (id) return api('voice_leave', id).catch(() => {});
   }
 
-  function leave() {
+  function leave(silent = false) {
     const previous = session;
-    reset();
+    reset(!silent);
     onChange();
     return endSession(previous);
   }
@@ -192,7 +273,6 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
       if (!navigator.mediaDevices?.getUserMedia || !window.RTCPeerConnection) {
         throw new Error('Для голосовых каналов нужен браузер с WebRTC и доступ через localhost или HTTPS.');
       }
-      if (!voice.deafened) joinSound = prepareJoinSound();
       let ice;
       try {
         ice = iceOptions(typeof config === 'function' ? await config() : config);
@@ -212,7 +292,7 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
       voice.channelId = channelId;
       voice.connecting = false;
       syncAudio();
-      if (!voice.deafened) joinSound?.play();
+      if (!voice.deafened) playCue(capture.context, 'join');
     } catch (error) {
       if (attempt !== generation) return;
       reset();
@@ -227,14 +307,17 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
   async function describe(peer) {
     const { pc, id } = peer;
     await pc.setLocalDescription();
+    if (peers.get(id) !== peer || peer.failed) return;
     if (pc.iceGatheringState !== 'complete') {
       await new Promise(resolve => {
         const timer = setTimeout(done, options?.iceServers.length ? 9000 : 3500);
         function done() {
           clearTimeout(timer);
+          peer.finishIce = null;
           pc.onicegatheringstatechange = null;
           resolve();
         }
+        peer.finishIce = done;
         pc.onicegatheringstatechange = () => {
           if (pc.iceGatheringState === 'complete') done();
         };
@@ -251,9 +334,8 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
   function connectionError(peer) {
     if (peers.get(peer.id) !== peer || peer.failed) return;
     peer.failed = true;
-    clearTimeout(peer.timer);
-    peer.pc.close();
-    peer.audio.srcObject = null;
+    if (peer.connected) peerCue('peerOut');
+    dispose(peer);
     onError(options.iceTransportPolicy === 'relay'
       ? 'Нет голосовой связи через TURN. Проверьте сервер и переподключитесь.'
       : 'Нет голосовой связи с участником. Переподключитесь к каналу. Для другой сети может понадобиться TURN.');
@@ -270,9 +352,21 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
       if (track.kind !== 'audio' || peer.failed || peers.get(peer.id) !== peer) return;
       audio.srcObject = new MediaStream([track]);
       audio.play().catch(() => connectionError(peer));
+      peer.track = track;
+      peer.source?.disconnect();
+      peer.source = capture.context.createMediaStreamSource(audio.srcObject);
+      peer.meter = capture.context.createAnalyser();
+      peer.meter.fftSize = samples.length;
+      peer.source.connect(peer.meter);
+      syncMeters();
     };
     pc.onconnectionstatechange = () => {
-      if (pc.connectionState === 'connected') clearTimeout(peer.timer);
+      if (pc.connectionState === 'connected') {
+        clearTimeout(peer.timer);
+        // A new arrival should not hear a cue for everyone already in the room.
+        if (!peer.connected && member.session > session) peerCue('peerIn');
+        peer.connected = true;
+      }
       if (pc.connectionState === 'disconnected') {
         clearTimeout(peer.timer);
         peer.timer = setTimeout(() => connectionError(peer), 10000);
@@ -317,15 +411,17 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
       || room.some(m => !validId(m.id) || !validId(m.session))
       || new Set(room.map(m => m.id)).size !== room.length
       || new Set(room.map(m => m.session)).size !== room.length) {
-      reset();
+      reset(true);
       onChange();
       onError('Голосовая сессия завершена.');
       return;
     }
     watchdog();
+    selfId = meId;
+    highlight(selfId, capture.mic.speaking);
     const others = room.filter(m => m.id !== meId);
     for (const [id, peer] of peers) {
-      if (!others.some(m => m.id === id && m.session === peer.session)) closePeer(id);
+      if (!others.some(m => m.id === id && m.session === peer.session)) closePeer(id, true);
     }
     try {
       for (const member of others) {
@@ -339,6 +435,7 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
     for (const signal of signals) receive(signal);
   }
 
-  window.addEventListener('pagehide', leave);
+  document.addEventListener('visibilitychange', syncMeters);
+  window.addEventListener('pagehide', () => leave(true));
   return voice;
 }

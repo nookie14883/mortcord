@@ -12,6 +12,8 @@ Object.defineProperty(globalThis,'localStorage',{value:{
 }})
 globalThis.fetch = () => {throw new Error('В тесте сеть недоступна')}
 const randomKey = () => randomBytes(32).toString('hex')
+const webModule = file => import('data:text/javascript;base64,'+
+  readFileSync(join(__dirname,'..','web',file)).toString('base64'))
 
 async function open(ring,text,id=2,channel=7,author=12) {
   const message = {id:123,author,text}
@@ -19,9 +21,85 @@ async function open(ring,text,id=2,channel=7,author=12) {
   return message.text
 }
 
+async function desktopKeys(keyring,identity) {
+  const prefix='mortcord.1.', slot=prefix+'sealed.v1', master=randomKey()
+  const legacy=await keyring(master,prefix)
+  await legacy.create(2)
+  const original=storage.get(slot)
+  const oldMessage=await legacy.seal(2,7,12,'До обновления')
+  storage.delete(slot)
+  const different=await keyring(master,prefix)
+  await different.create(2)
+  const conflicting=storage.get(slot)
+  storage.set(slot,original)
+
+  const backup=new Map(), bridge=new EventTarget()
+  const requests=[]
+  let blocked=false
+  bridge.postMessage=request=>{
+    requests.push(request)
+    let data='keys:error'
+    if(request==='identity:') data=master+':'+randomBytes(8).toString('hex')
+    if(request==='keys:load') data='keys:data:' + Array.from(backup,([id,wrapped])=>id+':'+wrapped).join(',')
+    if(request.startsWith('keys:add:') && !blocked) {
+      const [,,id,wrapped]=request.split(':')
+      if(backup.has(id)) data='keys:conflict'
+      else {backup.set(id,wrapped); data='keys:ok:'+id}
+    }
+    queueMicrotask(()=>{
+      bridge.dispatchEvent(new MessageEvent('message',{data:'ptt:up'}))
+      bridge.dispatchEvent(new MessageEvent('message',{data}))
+    })
+  }
+  globalThis.window=globalThis
+  globalThis.chrome={webview:bridge}
+  assert.ok((await identity(prefix)).token===master)
+  await assert.rejects(identity('mortcord.2.'),/профиль/)
+  const migrated=await keyring(master,prefix)
+  assert.ok(backup.get('2')===JSON.parse(original)[2])
+  await migrated.create(3)
+  const code=randomBytes(16).toString('hex')
+  const invite=migrated.invite(3,code)
+  const copy=storage.get(slot)
+  for(const secret of [master,code,migrated.parse(invite).key]) {
+    assert.ok(!requests.some(request=>request.includes(secret)))
+  }
+
+  storage.delete(slot) // Новая распаковка без локального кеша WebView2.
+  const restored=await keyring(master,prefix)
+  assert.equal(await open(restored,oldMessage),'До обновления')
+  assert.ok(restored.invite(3,code)===invite)
+  assert.ok(storage.get(slot)===copy)
+  blocked=true
+  await assert.rejects(restored.create(4),/ключи серверов/)
+  assert.ok(storage.get(slot)===copy)
+  storage.set(slot,conflicting)
+  await assert.rejects(keyring(master,prefix),/не совпадает/)
+  assert.ok(storage.get(slot)===conflicting)
+  storage.set(slot,copy)
+  backup.set('2','invalid')
+  await assert.rejects(keyring(master,prefix),/ключи серверов/)
+  assert.ok(storage.get(slot)===copy)
+}
+
+async function avatars(prepareAvatar) {
+  const file={type:'image/png',size:1024}
+  const canvas={
+    getContext:()=>({fillRect(){},drawImage(){}}),
+    toDataURL:(type,q)=>'data:'+type+';base64,'+'A'.repeat(q>.6?9000:8192),
+  }
+  globalThis.document={createElement:()=>canvas}
+  globalThis.createImageBitmap=async()=>({width:320,height:180,close(){}})
+  assert.equal((await prepareAvatar(file)).length,9000)
+  assert.deepEqual([canvas.width,canvas.height],[192,192])
+  assert.equal(await prepareAvatar(file,true),'A'.repeat(8192))
+  assert.deepEqual([canvas.width,canvas.height],[96,96])
+  await assert.rejects(prepareAvatar({...file,type:'image/svg+xml'},true))
+}
+
 async function main() {
-  const src = readFileSync(join(__dirname,'..','web','sealed.js'))
-  const {keyring} = await import('data:text/javascript;base64,'+src.toString('base64'))
+  const {keyring} = await webModule('sealed.js')
+  const {identity,prepareAvatar} = await webModule('profile.js')
   const master = randomKey()
   const code = randomBytes(16).toString('hex')
   const a = await keyring(master,'first.')
@@ -98,6 +176,8 @@ async function main() {
   assert.match(await open(a,sealed),/Нет ключа/)
   await assert.rejects(a.create(4),/Хранилище/)
   assert.equal(storage.get(slot),'{')
-  console.log('OK: приглашения, защита ключей, перезагрузка, Unicode, AAD, целостность и лимиты текста')
+  await desktopKeys(keyring,identity)
+  await avatars(prepareAvatar)
+  console.log('OK: ключи, восстановление профиля, конфликт, миниатюры, Unicode, AAD и лимиты текста')
 }
 main().catch(e=>{console.error(e.message);process.exitCode=1})

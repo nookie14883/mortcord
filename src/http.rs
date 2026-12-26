@@ -15,6 +15,7 @@ fn asset(path: &str) -> Option<(&'static str, &'static str)> {
         "/setup.css" => ("text/css", include_str!("../web/setup.css")),
         "/profile.js" => ("text/javascript", include_str!("../web/profile.js")),
         "/sealed.js" => ("text/javascript", include_str!("../web/sealed.js")),
+        "/files.js" => ("text/javascript", include_str!("../web/files.js")),
         "/app.js" => ("text/javascript", include_str!("../web/app.js")),
         "/icons.js" => ("text/javascript", include_str!("../web/icons.js")),
         "/voice.js" => ("text/javascript", include_str!("../web/voice.js")),
@@ -103,13 +104,17 @@ fn reply(mut output: TcpStream, status: &str, mime: &str, data: &str) -> io::Res
         "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\nContent-Type: {mime}; charset=utf-8\r\n\
         Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\
         Cross-Origin-Resource-Policy: same-origin\r\nPermissions-Policy: camera=(), microphone=(self)\r\n\
-        Content-Security-Policy: default-src 'self'; connect-src 'self' {remote} https://api.github.com/repos/nookie14883/mortcord/releases/latest; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; object-src 'none'; form-action 'self'\r\n\r\n",
+        Content-Security-Policy: default-src 'self'; connect-src 'self' {remote} https://api.github.com/repos/nookie14883/mortcord/releases/latest; img-src 'self' data: blob:; base-uri 'none'; frame-ancestors 'none'; object-src 'none'; form-action 'self'\r\n\r\n",
         data.len()
     )?;
     output.write_all(data.as_bytes())
 }
 
-pub fn serve(socket: TcpStream, app: &Mutex<Engine>, remote: Option<&str>) -> io::Result<()> {
+pub fn serve(
+    socket: TcpStream,
+    app: Option<&Mutex<Engine>>,
+    remote: Option<&str>,
+) -> io::Result<()> {
     let timeout = Some(Duration::from_secs(5));
     socket.set_read_timeout(timeout)?;
     socket.set_write_timeout(timeout)?;
@@ -132,17 +137,20 @@ pub fn serve(socket: TcpStream, app: &Mutex<Engine>, remote: Option<&str>) -> io
         );
     }
     if let Some(token) = request.token {
-        if remote.is_some() {
+        let Some(app) = app.filter(|_| remote.is_none()) else {
             return reply(
                 socket,
                 "404 Not Found",
                 "text/plain",
                 "Локальный API отключён",
             );
-        }
-        let mut fields = request.body.split('\0');
+        };
+        let mut fields = request.body.splitn(7, '\0');
         let op = fields.next().unwrap_or_default();
         let args: Vec<_> = fields.collect();
+        if args.len() > 5 {
+            return reply(socket, "400 Bad Request", "application/json", "{}");
+        }
         let result = app
             .lock()
             .map_err(|_| io::Error::other("Ошибка состояния"))?

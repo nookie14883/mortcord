@@ -1,5 +1,7 @@
 // Original stroke icons on a 24×24 grid.
 const paths = {
+  attach:'M20 11 11 20a6 6 0 0 1-8-9l9-9a4 4 0 0 1 6 6L9 17a2 2 0 0 1-3-3l8-8',
+  file:'M14 2H5v20h14V7l-5-5v5h5M8 12h8M8 16h6',
   audio:'M3 10v4m4-8v12M12 3v18m5-13v8m4-6v4',
   download:'M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4',
   image:'M4 3h16q1 0 1 1v16q0 1-1 1H4q-1 0-1-1V4q0-1 1-1ZM3 17l6-6 4 4 3-3 5 5M16 7a1 1 0 1 0 0 2 1 1 0 1 0 0-2Z',

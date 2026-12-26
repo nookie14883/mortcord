@@ -3,9 +3,10 @@ export function randomHex(bytes) {
     x => x.toString(16).padStart(2,'0')).join('')
 }
 
-// Native windows keep their keys under Windows DPAPI. The browser-only test
-// mode stays independent, using one origin-scoped profile per slot.
-export async function identity(storage) {
+// The native bridge selects the Windows profile. The local browser fixture
+// keeps one identity per storage origin.
+export async function identity(storage = 'mortcord.1.', bind=false) {
+  if(storage !== 'mortcord.1.') throw new Error('Неизвестный профиль Mortcord.')
   const saved = localStorage.getItem(storage+'key')
   const bridge = window.chrome?.webview
   if (!bridge) {
@@ -18,10 +19,15 @@ export async function identity(storage) {
   return new Promise((resolve,reject)=>{
     const timer=setTimeout(()=>finish(null),10000)
     function finish(event) {
+      if(event && (typeof event.data!=='string' || !/^(?:[a-f0-9]{64}:|identity:)/.test(event.data))) return
       clearTimeout(timer)
       bridge.removeEventListener('message',finish)
+      if(event?.data==='identity:conflict') {
+        reject(new Error('В этой папке другой профиль Mortcord. Данные не перезаписаны. Откройте приложение из чистой папки.'))
+        return
+      }
       if(!/^[a-f0-9]{64}:[a-f0-9]{16}$/.test(event?.data)) {
-        reject(new Error('Не удалось открыть профиль. Проверьте учётную запись Windows и папку данных Mortcord.'))
+        reject(new Error('Не удалось прочитать профиль. Проверьте учётную запись Windows и данные Mortcord. Не удаляйте старую папку.'))
         return
       }
       const [token,id]=event.data.split(':')
@@ -29,12 +35,12 @@ export async function identity(storage) {
       resolve({token,id})
     }
     bridge.addEventListener('message',finish)
-    bridge.postMessage('identity:'+(saved||''))
+    try {bridge.postMessage(bind?'identity:bind':'identity:'+(saved||''))} catch {finish(null)}
   })
 }
 
 // The file never leaves the client. Only the square, re-encoded thumbnail is saved.
-export async function prepareAvatar(file) {
+export async function prepareAvatar(file, personal=false) {
   if(!['image/png','image/jpeg','image/webp'].includes(file.type) || file.size>8*1024*1024)
     throw new Error('Выберите PNG, JPEG или WebP до 8 МБ.')
   let image
@@ -46,15 +52,16 @@ export async function prepareAvatar(file) {
   try {
     const side=Math.min(image.width,image.height)
     const canvas=document.createElement('canvas')
-    canvas.width=canvas.height=192
+    const size=personal?96:192
+    canvas.width=canvas.height=size
     const ctx=canvas.getContext('2d',{alpha:false})
     ctx.fillStyle='#252736'
-    ctx.fillRect(0,0,192,192)
+    ctx.fillRect(0,0,size,size)
     ctx.imageSmoothingQuality='high'
-    ctx.drawImage(image,(image.width-side)/2,(image.height-side)/2,side,side,0,0,192,192)
-    for (const quality of [.86,.68,.5]) {
+    ctx.drawImage(image,(image.width-side)/2,(image.height-side)/2,side,side,0,0,size,size)
+    for (const quality of [.86,.68,.5,.35]) {
       const encoded=canvas.toDataURL('image/jpeg',quality).split(',')[1]
-      if(encoded?.length<=60*1024) return encoded
+      if(encoded && encoded.length<=(personal?8192:60*1024)) return encoded
     }
     throw new Error('Выберите изображение меньшего размера.')
   } finally {image.close()}

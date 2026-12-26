@@ -3,6 +3,7 @@ const decoder = new TextDecoder('utf-8', {fatal:true, ignoreBOM:true})
 const noKey = 'Нет ключа сервера. Войдите по полному приглашению.'
 const invalid = 'Не удалось проверить и расшифровать сообщение.'
 const conflict = 'Ключ не совпадает с сохранённым. Проверьте приглашение.'
+const vaultError = 'Не удалось прочитать или сохранить ключи серверов. Проверьте данные профиля Mortcord.'
 const hex = data => Array.from(data, b=>b.toString(16).padStart(2,'0')).join('')
 const validId = id => Number.isSafeInteger(id) && id > 0
 const importKey = bytes => crypto.subtle.importKey('raw', bytes, 'AES-GCM', false, ['encrypt','decrypt'])
@@ -43,9 +44,29 @@ function messageContext(server,channel,author) {
   return 'mc1:'+server+':'+channel+':'+author
 }
 
+// Only wrapped server keys cross this bridge. Ignore push-to-talk events.
+function syncKeys(bridge,request) {
+  return new Promise((resolve,reject)=>{
+    const timer=setTimeout(()=>finish(null),10000)
+    function finish(event) {
+      const reply=event?.data
+      if(event && (typeof reply!=='string' || !reply.startsWith('keys:'))) return
+      clearTimeout(timer)
+      bridge.removeEventListener('message',finish)
+      if(reply==='keys:conflict') return reject(new Error(conflict))
+      if(request==='keys:load' && reply?.startsWith('keys:data:')) return resolve(reply.slice(10))
+      if(request.startsWith('keys:add:') && reply==='keys:ok:'+request.split(':')[2]) return resolve()
+      reject(new Error(vaultError))
+    }
+    bridge.addEventListener('message',finish)
+    try {bridge.postMessage(request)} catch {finish(null)}
+  })
+}
+
 export async function keyring(masterHex,storagePrefix) {
   const master = await importKey(bytesOfKey(masterHex))
   const slot = storagePrefix+'sealed.v1'
+  const bridge = globalThis.chrome?.webview
   const keys = new Map()
   let cache = new Map()
 
@@ -73,7 +94,37 @@ export async function keyring(masterHex,storagePrefix) {
       // Повреждение одной записи не блокирует остальные серверы.
     }
   }
-  for(const [id,wrapped] of Object.entries(vault() ?? {})) await restore(Number(id),wrapped)
+  async function loadKeys() {
+    const local = vault()
+    if(!bridge) {
+      for(const [id,wrapped] of Object.entries(local ?? {})) await restore(Number(id),wrapped)
+      return
+    }
+    if(!local) throw new Error(vaultError)
+    const rows = await syncKeys(bridge,'keys:load')
+    const backup = new Map()
+    for(const row of rows ? rows.split(',') : []) {
+      const [id,wrapped,...extra] = row.split(':')
+      if(extra.length || backup.has(id) || String(Number(id))!==id || !await restore(Number(id),wrapped)) {
+        throw new Error(vaultError)
+      }
+      backup.set(id,wrapped)
+    }
+    // Validate both sources and compare unwrapped keys before writing either.
+    // The old storage prefix is authenticated, even after moving the app.
+    for(const [id,wrapped] of Object.entries(local)) {
+      if(String(Number(id))!==id || !await restore(Number(id),wrapped)) {
+        throw new Error(backup.has(id) ? conflict : vaultError)
+      }
+    }
+    for(const [id,wrapped] of Object.entries(local)) {
+      if(!backup.has(id)) await syncKeys(bridge,'keys:add:'+id+':'+wrapped)
+    }
+    if([...backup.keys()].some(id=>!Object.hasOwn(local,id))) {
+      localStorage.setItem(slot, JSON.stringify({...Object.fromEntries(backup),...local}))
+    }
+  }
+  await loadKeys()
 
   function required(id) {
     const entry = keys.get(id)
@@ -96,11 +147,12 @@ export async function keyring(masterHex,storagePrefix) {
         return
       }
       if(keys.has(id) && keys.get(id).secret !== normalized) throw new Error(conflict)
+      if(bridge) await syncKeys(bridge,'keys:add:'+id+':'+wrapped)
       saved[id] = wrapped
       localStorage.setItem(slot, JSON.stringify(saved))
       keys.set(id,{secret:normalized,wrapped,key})
     }
-    // Два окна одного профиля могут одновременно принять приглашения.
+    // В браузере приглашения могут открыть в нескольких вкладках.
     if(globalThis.navigator?.locks) await navigator.locks.request(slot,save)
     else await save()
   }

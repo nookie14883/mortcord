@@ -1,9 +1,15 @@
 [package]
 name = "mortcord"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 publish = false
 license-file = "LICENSE.txt"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = "symbols"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "=0.61.2", features = [

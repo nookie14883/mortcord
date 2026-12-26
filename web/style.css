@@ -93,6 +93,10 @@ h3 span {margin-left:4px;font-variant-numeric:tabular-nums}
 #profile .row>svg {margin-left:auto;color:var(--muted)}
 .avatar {display:inline-flex;position:relative;flex:none;width:40px;aspect-ratio:1;border-radius:50%;background:var(--active);color:var(--accent);align-items:center;justify-content:center}
 .avatar b {max-width:100%;white-space:nowrap;overflow:hidden}
+.avatar img {position:absolute;inset:0;width:100%;height:100%;border-radius:50%;object-fit:cover}
+.avatar {transition:box-shadow .16s ease-out}
+.avatar.speaking {box-shadow:0 0 0 2.5px var(--positive),0 0 13px color-mix(in srgb,var(--positive) 48%,transparent)}
+.avatar.speaking i {background:var(--positive)}
 .avatar i {background:var(--muted);position:absolute;right:-1px;bottom:-1px;width:13px;height:13px;border-radius:50%;border:2.5px solid var(--panel)}
 .avatar i.online {background:var(--positive)}
 #top {justify-content:space-between;border-bottom:1px solid var(--line);padding:0 var(--gutter)}
@@ -117,6 +121,17 @@ kbd {font:11px var(--body);border:1px solid var(--line);padding:1px 5px;border-r
 .meta button:hover {text-decoration:underline;background:none}
 time {font-variant-numeric:tabular-nums;color:var(--muted);font-size:12px}
 .text {margin-top:3px;white-space:pre-wrap;overflow-wrap:anywhere;font-size:15.5px;color:var(--fg);line-height:1.46}
+.file-card {margin-top:7px;max-width:100%;width:320px;padding:12px;gap:12px;text-align:left;background:var(--panel);border:1px solid var(--line);color:var(--accent)}
+.file-card:hover {border-color:var(--accent)}
+.file-card:disabled {opacity:.65;cursor:default;border-color:var(--line)}
+.file-card span {min-width:0;flex:1}
+.file-card strong {color:var(--fg);font-size:14px}
+.file-card small,.file-view small {display:block;margin-top:3px;color:var(--muted)}
+.file-view {overflow-wrap:anywhere}
+.file-view img {display:block;max-height:44vh;max-width:100%;border-radius:12px;margin:0 auto 16px}
+.file-view a.primary {display:flex;align-items:center;justify-content:center;text-decoration:none;border-radius:var(--radius);margin:0}
+.file-view progress {width:100%;accent-color:var(--accent)}
+.file-view [role=alert] {color:var(--danger)}
 .reactions {display:flex;align-items:center;gap:6px;flex-wrap:wrap}
 .reactions:not(:empty) {margin-top:10px}
 .reaction,.react-add {border:1px solid var(--line);background:var(--field);height:30px;border-radius:9px;padding:0 9px;display:inline-flex;gap:6px;align-items:center}
@@ -130,7 +145,9 @@ time {font-variant-numeric:tabular-nums;color:var(--muted);font-size:12px}
 .empty b {font-size:22px;color:var(--fg);max-width:100%}
 #board {padding:10px var(--gutter) 23px;position:relative}
 #composer {display:flex;align-items:center;gap:10px;padding:10px 11px;border:1px solid var(--composer-border);border-radius:17px;background:var(--field);box-shadow:0 5px 16px -10px #0005}
-#composer:focus-within {border-color:var(--accent)}
+#composer {transition:box-shadow .18s,border-color .18s}
+#composer:focus-within {border-color:var(--accent);box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 10%,transparent)}
+#composer [data-action=attach]:hover {background:var(--active);color:var(--accent)}
 #composer textarea {background:none;resize:none;flex:1;outline:none;border:none;padding:6px 0;line-height:24px;min-height:36px;max-height:140px;field-sizing:content}
 ::placeholder {color:var(--muted);opacity:1}
 #composer .send,.primary {color:var(--accent-ink);background:var(--accent)}
@@ -187,6 +204,12 @@ dialog .option {min-height:50px;color:var(--fg)}
 #notice {position:fixed;bottom:100px;left:50%;max-width:90%;transform:translateX(-50%);background:var(--fg);color:var(--bg);padding:12px 18px;font-size:14px;font-weight:600;border-radius:var(--radius);box-shadow:0 8px 26px #0003;z-index:10}
 @keyframes show {from{opacity:0;transform:translateY(6px)}}
 @keyframes slide {from{opacity:.6;transform:translateX(-12px)}}
+.arrive,#emoji:not([hidden]),#call:not(:empty),#home:not([hidden]),.file-view img {animation:show .18s ease-out}
+.server-tile,.icon,.send,.reaction {transition:transform .14s,background .15s,color .15s,border-radius .18s}
+.server-tile:hover {transform:translateY(-2px)}
+.icon:active,.server-tile:active,.reaction:active {transform:scale(.92)}
+@keyframes notice {from{opacity:0;transform:translate(-50%,6px)}}
+#notice:not([hidden]) {animation:notice .15s ease-out}
 
 /* На узких экранах список участников открывается поверх переписки. */
 @media(min-width:1071px) {

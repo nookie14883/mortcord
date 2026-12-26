@@ -4,6 +4,7 @@ import {identity,randomHex,prepareAvatar} from './profile.js'
 import {keyring} from './sealed.js'
 import {audioControls} from './audio.js'
 import {releaseCenter} from './updates.js'
+import {attachment,fileCard,fileControls} from './files.js'
 
 const $ = s => document.querySelector(s)
 const escape = s => String(s).replaceAll('&', '&amp;').replaceAll('<', '&lt;')
@@ -12,13 +13,13 @@ const roles = {owner:'Владелец', admin:'Админ', member:'Участ�
 const themes = {polaris:'Полярис', white:'Белое'}
 const defaultTheme = document.documentElement.dataset.theme
 const params = new URLSearchParams(location.search)
-const second = params.get('profile') === '2'
-const storage = second ? 'mortcord.2.' : 'mortcord.1.'
+const storage = 'mortcord.1.'
 let profile,client,ring
 const voice = createVoice(api, renderCall, notify, ()=>ring?
   {iceServers:[{urls:'stun:stun.l.google.com:19302'}],iceTransportPolicy:'all'}:{iceServers:[]},storage)
 const dialog = $('#dialog')
-const audio=audioControls(voice,dialog,modal,notify)
+const network=()=>Boolean(ring)
+const audio=audioControls(voice,dialog,modal,notify,network)
 const updates=releaseCenter(dialog,modal)
 const feed = $('#feed')
 const draft = $('#composer textarea')
@@ -28,6 +29,19 @@ const previous = new Map()
 let state, server, channel, role, users, timer, busy, offline
 let serverId = Number(localStorage.getItem(storage+'server'))
 let channelId = Number(localStorage.getItem(storage+'channel'))
+const files=fileControls({api,modal,dialog,notify,network,current:()=>channel?.id,
+  async send(id,value) {
+    const text=ring?await ring.seal(serverId,id,state.me,value):value
+    await api('send',id,text)
+    if(!$('#search').hidden) toggleSearch()
+    await refresh()
+    if(id===channelId) feed.scrollTop=feed.scrollHeight
+  }
+})
+voice.onSpeakingChange=(id,speaking)=>{
+  for(const node of document.querySelectorAll(`.avatar[data-user-id="${id}"]`))
+    node.classList.toggle('speaking',speaking)
+}
 const savedTheme=localStorage.getItem('mortcord.theme')
 let theme = [params.get('theme'),savedTheme==='mint'?'white':savedTheme].find(t => Object.hasOwn(themes,t)) || defaultTheme
 function applyTheme() {
@@ -62,7 +76,7 @@ function api(op,...args) {
       if(data.same && snapshot) return snapshot.data
       await ring.read(data)
       snapshot={data,hash:await sha256(raw)}
-    } else if(ring) snapshot=null
+    } else if(ring && !op.startsWith('file_')) snapshot=null
     return data
   }
   pending = pending.then(request,request)
@@ -75,9 +89,19 @@ function notify(text) {
   timer = setTimeout(()=>$('#notice').hidden=true,4000)
 }
 function put(id,html) {
-  if(previous.get(id)===html) return false
+  const old=previous.get(id)
+  if(old===html) return false
   previous.set(id,html)
-  $(id).innerHTML = html
+  const root=$(id)
+  if(id==='#messages' && old && html.startsWith(old)) {
+    const tail=document.createElement('template')
+    tail.innerHTML=html.slice(old.length)
+    paintAvatars(tail.content)
+    root.append(tail.content)
+    return true
+  }
+  root.innerHTML=html
+  paintAvatars(root)
   return true
 }
 function btn(action, glyph, label, id='', extra='') {
@@ -85,8 +109,17 @@ function btn(action, glyph, label, id='', extra='') {
 }
 function avatar(id, dot=false) {
   const u = users.get(id)
-  const face = `<b>${initial(u.name)}</b>`
-  return `<span class="avatar">${face}${dot?`<i class="${u.online?'online':''}"></i>`:''}</span>`
+  const face = u.avatar?'<img alt="" decoding="async">':`<b>${initial(u.name)}</b>`
+  return `<span class="avatar" data-user-id="${id}">${face}${dot?`<i class="${u.online?'online':''}"></i>`:''}</span>`
+}
+// Держим миниатюру один раз на пользователя, не копируем base64 в HTML всей истории.
+function paintAvatars(root) {
+  for(const node of root.querySelectorAll('.avatar[data-user-id]')) {
+    const id=Number(node.dataset.userId)
+    node.classList.toggle('speaking',voice.speaking(id))
+    const img=node.querySelector('img')
+    if(img && users.get(id)?.avatar) img.src='data:image/jpeg;base64,'+users.get(id).avatar
+  }
 }
 const initial=name=>escape(Array.from(name)[0].toUpperCase())
 const serverImage=img=>img?`<img alt="" src="data:image/jpeg;base64,${escape(img)}">`:''
@@ -112,8 +145,7 @@ function renderChannels(kind) {
     }).join('')}</section>`
 }
 function renderCall() {
-  audio.sync()
-  if(!state?.me) return
+  if(!state?.me) return audio.sync()
   const room = state.servers.flatMap(s=>s.channels).find(c=>c.id===voice.channelId)
   const active = voice.connecting || room
   put('#call',active?`<div class="call-name">${icon('volume',18)}<strong class="cut">${voice.connecting?'Подключение…':escape(room.name)}</strong>
@@ -121,6 +153,7 @@ function renderCall() {
     ${room?`<div class="transmission" id="transmission"></div><div class="controls">
     ${btn('mute',voice.muted||voice.deafened?'muted':'mic',voice.muted||voice.deafened?'Включить микрофон':'Отключить микрофон','',voice.muted||voice.deafened?'off':'')}
     ${btn('deafen','headphones',voice.deafened?'Включить звук':'Отключить звук','',voice.deafened?'off':'')}</div>`:''}`:'')
+  audio.sync()
 }
 function renderPeople() {
   const list = server.members.slice().sort((a,b)=> (b.id===state.me)-(a.id===state.me))
@@ -160,20 +193,23 @@ function renderNav() {
 function renderMessages(jump=false) {
   const nearEnd = feed.scrollHeight-feed.scrollTop-feed.clientHeight<70
   const filter = search.value.toLowerCase().trim()
-  const messages = channel.messages.filter(m=>m.text.toLowerCase().includes(filter))
+  const messages = channel.messages.filter(m=>!filter || (attachment(m.text)?.name??m.text).toLowerCase().includes(filter))
+  const today=new Date().toDateString()
+  const lastId=$('#messages article:last-child')?.dataset.message
   let day = ''
   const html = messages.map(m=>{
     const date=new Date(m.time*1000)
-    const label=date.toDateString()===new Date().toDateString()?'Сегодня':date.toLocaleDateString('ru-RU')
+    const label=date.toDateString()===today?'Сегодня':date.toLocaleDateString('ru-RU')
     const separator=day===label?'':`<div class="day">${label}</div>`
     day=label
-    const time=date.toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit'})
+    const time=clock.format(date)
+    const meta=attachment(m.text)
     const reactions=(m.reactions||[]).map(r=>`<button data-action="react" data-id="${m.id}" data-emoji="${escape(r.emoji)}" class="reaction ${r.mine?'mine':''}" aria-pressed="${r.mine}">${escape(r.emoji)} <span>${r.count}</span></button>`).join('')
     const add=role!=='guest' ? btn('addReaction','react','Добавить реакцию',m.id,'react-add'):''
-    return `${separator}<article class="message ${state.me===m.author?'own':''}">
+    return `${separator}<article data-message="${m.id}" class="message ${state.me===m.author?'own':''}">
       ${avatar(m.author)}<div class="copy">
         <div class="meta"><button data-action="member" data-id="${m.author}">${escape(users.get(m.author).name)}</button><time>${time}</time></div>
-        <div class="text">${escape(m.text)}</div>
+        ${meta?fileCard(m,meta,escape):`<div class="text">${escape(m.text)}</div>`}
         <div class="reactions">${reactions}${reactions?add:''}</div>
       </div>${reactions?'':add}</article>`
   }).join('')
@@ -181,6 +217,9 @@ function renderMessages(jump=false) {
   const changed=put('#messages',html || `<div class="empty">${icon(filter?'search':'hash',40)}<b>${filter?'Ничего не найдено':escape(channel.name)}</b>${filter?'Попробуйте другой запрос':'В этом канале пока нет сообщений'}
     ${invite?`<button class="primary" data-action="invite">${icon('invite')} Пригласить друзей</button>`:''}</div>`)
   if(jump || (changed && nearEnd && !filter)) feed.scrollTop=feed.scrollHeight
+  if(jump) feed.classList.add('arrive')
+  else if(changed && !filter && (!lastId || messages.at(-1)?.id>Number(lastId)))
+    $('#messages article:last-child')?.classList.add('arrive')
   const readonly=role==='guest'
   $('#composer').hidden=readonly
   $('#readonly').hidden=!readonly
@@ -218,7 +257,9 @@ function startScreen(welcome) {
 }
 function render() {
   if(!state) return
+  const oldUsers=users
   users=new Map((state.users||[]).map(u=>[u.id,u]))
+  if(oldUsers && [...users.values()].some(u=>u.avatar!==oldUsers.get(u.id)?.avatar)) paintAvatars(document)
   const onboarding=!state.me || state.needsName
   const start=onboarding || !state.servers.length
   $('#loading').hidden=true
@@ -240,6 +281,7 @@ function render() {
   serverId=server.id
   channelId=channel.id
   if(old!==channelId) {
+    if(dialog.querySelector('.file-view')) dialog.close()
     if(old) drafts.set(old,draft.value)
     draft.value=drafts.get(channelId)||''
     search.value=''
@@ -254,11 +296,13 @@ function render() {
 }
 async function refresh() {
   try {
-    state=await api('state', ...[voice.session].filter(Boolean))
+    const next=await api('state', ...[voice.session].filter(Boolean))
+    const changed=next!==state || offline
+    state=next
     if(offline) notify('Снова в сети')
     offline=false
     if(state.me) voice.update(state.me,state.voice)
-    render()
+    if(changed) render()
   } catch(e) {
     if(!(e instanceof TypeError && e.message.includes('fetch')) && e.name!=='TimeoutError') console.error(e)
     if(!offline) notify('Нет связи с Mortcord. Повторяем подключение…')
@@ -283,6 +327,7 @@ function modal(heading, content, form='', submit='Сохранить') {
   dialog.innerHTML=`<header><h2>${escape(heading)}</h2>${btn('close','close','Закрыть')}</header>
     ${form?`<form id="edit" data-type="${form}">${content}
     <p id="error" role="alert"></p><button class="primary" type="submit">${submit}</button></form>`:content}`
+  paintAvatars(dialog)
   if(!dialog.open) dialog.showModal()
   dialog.querySelector('[autofocus]')?.focus()
 }
@@ -311,25 +356,27 @@ function invitations(fresh) {
   const full=code=>escape(ring?ring.invite(server.id,code):code)
   modal('Приглашения',`<div class="invites">
     <p>${ring?'Передайте код лично. В нём есть ключ переписки. Отзыв кода закрывает новый вход, уже полученный ключ останется у участника.':'Передайте код участнику. Пока он работает только на этом компьютере.'}</p>
+    <label class="privacy"><input type="checkbox" id="singleInvite" ${ring?'checked':''}>Только для одного человека</label>
     <button class="primary" data-action="newInvite">${icon('plus')} Создать код на 7 дней</button>
     <p role="alert" class="dialog-error"></p>
-    ${codes.map(({code,expires})=>`<article>
+    ${codes.map(({code,expires,once})=>`<article>
       <div class="invite-code">
         <input aria-label="Код приглашения" value="${full(code)}" readonly>
         <button class="icon" data-action="copy" data-code="${full(code)}" aria-label="Скопировать код">${icon('copy')}</button>
       </div>
-      <footer>${expires?'До '+new Date(expires*1000).toLocaleString('ru-RU',{dateStyle:'short',timeStyle:'short'}):'Бессрочный'}
+      <footer><span>${once?'Одноразовый · ':''}${expires?'До '+new Date(expires*1000).toLocaleString('ru-RU',{dateStyle:'short',timeStyle:'short'}):'Бессрочный'}</span>
         <button data-action="revoke" data-id="${escape(code)}">Отозвать</button></footer>
     </article>`).join('')}
   </div>`)
 }
-function avatarDialog() {
-  modal('Аватар сервера',`<div class="avatar-picker">
-    <span id="avatarPreview">${serverImage(server.avatar)||`<b>${initial(server.name)}</b>`}</span>
-    <strong class="cut">${escape(server.name)}</strong>
+function avatarDialog(personal=false) {
+  const target=personal?users.get(state.me):server
+  modal(personal?'Мой аватар':'Аватар сервера',`<div class="avatar-picker ${personal?'personal':''}">
+    <span id="avatarPreview">${serverImage(target.avatar)||`<b>${initial(target.name)}</b>`}</span>
+    <strong class="cut">${escape(target.name)}</strong>
     <button type="button" class="danger" data-action="clearAvatar">Убрать</button>
     </div><label>Изображение<input type="file" id="avatarFile" accept="image/jpeg,image/png,image/webp"></label>
-    <p>PNG, JPEG или WebP до 8 МБ. Сохранится квадратная миниатюра без метаданных исходного файла.</p>`,'avatar')
+    <p>PNG, JPEG или WebP до 8 МБ. Сохранится миниатюра без метаданных исходного файла.${personal?' Её увидят на всех ваших серверах.':''}</p>`,personal?'userAvatar':'avatar')
   const form=$('#edit')
   const save=form.querySelector('.primary')
   save.disabled=true
@@ -340,13 +387,13 @@ function avatarDialog() {
     save.disabled=true
     form.querySelector('#error').textContent=''
     try {
-      const encoded=await prepareAvatar(selected)
+      const encoded=await prepareAvatar(selected,personal)
       if(file.files[0]!==selected || !form.isConnected) return
       form.thumbnail=encoded
       $('#avatarPreview').innerHTML=serverImage(encoded)
       save.disabled=false
     } catch(err) {
-      form.querySelector('#error').textContent=err.message
+      if(file.files[0]===selected) form.querySelector('#error').textContent=err.message
     }
   }
 }
@@ -412,10 +459,11 @@ async function action(button) {
       await refresh()
       break
     case 'avatar': avatarDialog(); break
+    case 'userAvatar': avatarDialog(true); break
     case 'clearAvatar':
       $('#avatarFile').value=''
       $('#edit').thumbnail=''
-      $('#avatarPreview').innerHTML=`<b>${initial(server.name)}</b>`
+      $('#avatarPreview').innerHTML=`<b>${initial($('#edit').dataset.type==='userAvatar'?users.get(state.me).name:server.name)}</b>`
       $('#edit .primary').disabled=false
       $('#error').textContent=''
       break
@@ -431,10 +479,10 @@ async function action(button) {
         <label class="privacy"><input type="checkbox" name="private"> Только владельцу и админам</label>`,'channel','Создать канал')
       break
     case 'profile':
-      modal('Мой профиль',input('Ник','',users.get(state.me).name,32)+
+      modal('Мой профиль',`<button type="button" class="row option" data-action="userAvatar">${avatar(state.me)}Изменить аватар${icon('right',16)}</button>`+
+        input('Ник','',users.get(state.me).name,32)+
         `<div class="profile-id">ID · ${profile.id.toUpperCase().match(/.{4}/g).join(' ')}
-          <button type="button" class="icon" data-action="copyId" aria-label="Скопировать ID">${icon('copy',17)}</button></div>
-        <a href="${second?'/':'/?profile=2'}" target="_blank" rel="noopener">Открыть ${second?'первый':'второй'} профиль</a>`,'profile')
+          <button type="button" class="icon" data-action="copyId" aria-label="Скопировать ID">${icon('copy',17)}</button></div>`,'profile')
       dialog.insertAdjacentHTML('beforeend',archiveList())
       dialog.insertAdjacentHTML('beforeend',`<p class="version">Mortcord ${escape(client.version)} · ${ring?'Закрытый тест':'Локально'}</p>
         ${option('audio','audio','Микрофон и звук')}${option('updates','download','Обновления')}`)
@@ -456,7 +504,8 @@ async function action(button) {
       button.disabled=true
       try {
         if(create && ring) ring.invite(current,code)
-        await api(create?'invite':'revoke',current,code)
+        const command=create?($('#singleInvite').checked?'invite_once':'invite'):'revoke'
+        await api(command,current,code)
         await refresh()
         if(dialog.open && $('.invites') && current===serverId) invitations(code)
       } catch(err) {
@@ -474,6 +523,12 @@ async function action(button) {
         ${server.members.map(m=>`<button class="row option" data-action="member" data-id="${m.id}">${avatar(m.id)}
           <span class="cut">${escape(users.get(m.id).name)}</span><small>${roles[m.role]}</small></button>`).join('')}`)
       break
+    case 'attach': if(role!=='guest') $('#attachment').click(); break
+    case 'file': {
+      const m=channel.messages.find(item=>item.id===n)
+      if(m) await files.open(m)
+      break
+    }
     case 'emoji': $('#emoji').hidden=!$('#emoji').hidden; break
     case 'insert':
       draft.setRangeText(emoji,draft.selectionStart,draft.selectionEnd,'end')
@@ -491,17 +546,6 @@ async function action(button) {
       break
     case 'voice':
       if(role==='guest') return notify('Гостям доступно только чтение')
-      if(ring && !sessionStorage.getItem('voiceConsent')) {
-        modal('Голосовая связь',`<p>Аудио идёт напрямую. Участники звонка и служба Google STUN увидят ваш IP-адрес. Звук через Google не передаётся.</p>
-          <button class="primary" data-action="voiceConsent" data-id="${n}">Подключиться</button>`)
-        break
-      }
-      await voice.join(n)
-      await refresh()
-      break
-    case 'voiceConsent':
-      dialog.close()
-      sessionStorage.setItem('voiceConsent','1')
       await voice.join(n)
       await refresh()
       break
@@ -515,6 +559,7 @@ async function edit(form) {
   const data = new FormData(form)
   const name = data.get('name')?.trim()
   const type = form.dataset.type
+  form.querySelector('#error').textContent=''
   if(data.has('name')&&!name) throw new Error('Заполните поле')
   let result
   switch(type) {
@@ -530,6 +575,10 @@ async function edit(form) {
       if(ring) await ring.accept(serverId,invite.key)
       break
     }
+    case 'userAvatar':
+      if(form.thumbnail===undefined) return
+      await api('user_avatar',form.thumbnail)
+      break
     case 'avatar':
       if(form.thumbnail===undefined) return
       await api('avatar',serverId,form.thumbnail)
@@ -563,6 +612,9 @@ document.addEventListener('submit',async e=>{
       $('#nameError').textContent=''
       if(state.requiresInvite) {
         const invite=ring.parse($('#firstInvite').value.trim())
+        const account=await identity(storage,true)
+        if(account.id!==profile.id || await sha256(account.token)!==profile.token)
+          throw new Error('Профиль изменился. Откройте Mortcord заново.')
         const joined=await api('start',nick,invite.code)
         await ring.accept(joined.servers[0].id,invite.key)
         $('#firstInvite').value=''
@@ -616,12 +668,30 @@ document.addEventListener('keydown',e=>{
   }
 })
 search.addEventListener('input',()=>renderMessages(false))
+const clock=new Intl.DateTimeFormat('ru-RU',{hour:'2-digit',minute:'2-digit'})
+feed.addEventListener('animationend',e=>e.target.classList.remove('arrive'))
+$('#attachment').onchange=e=>{
+  if(role!=='guest') files.upload(e.target.files[0])
+  e.target.value=''
+}
+draft.addEventListener('paste',e=>{
+  if(!e.clipboardData.files.length) return
+  e.preventDefault()
+  if(role!=='guest') files.upload(e.clipboardData.files[0])
+})
+for(const name of ['dragover','drop']) document.addEventListener(name,e=>{
+  if(!e.dataTransfer.types.includes('Files')) return
+  if(e.target.matches('input[type=file]')) return
+  e.preventDefault()
+  if(name==='drop' && server && role!=='guest' && e.target.closest('main')) files.upload(e.dataTransfer.files[0])
+})
 window.addEventListener('resize',()=>{
   if(!mobile()) $('#app').classList.remove('nav-open')
   if(!peoplePanel()) $('#app').classList.remove('members-open')
   if(server) renderPeople()
 })
 $('#composer [data-action=emoji]').innerHTML=icon('smile',23)
+$('#composer [data-action=attach]').innerHTML=icon('attach',21)
 $('.send').innerHTML=icon('send',21)
 $('#emoji').innerHTML=['🙂','😂','😍','🤔','👋','👀','👍','🔥','💜','🤝','🎉','🚀'].map(e=>
   `<button data-action="insert" data-emoji="${e}">${e}</button>`).join('')

@@ -41,11 +41,11 @@ async function main() {
       }
       const create = () => createMic('test.', () => false, message => { throw new Error(message) })
       const ctl = create()
-      Object.assign(window,{ctl, mic:ctl.mic, context, create})
+      Object.assign(window,{ctl, mic:ctl.mic, context, create, gain})
       await ctl.mic.test(true)
     })
     const wait = predicate => page.waitForFunction(predicate,null,{timeout:4000})
-    await wait(() => mic.testing && mic.level > -30 && !mic.transmitting)
+    await wait(() => mic.testing && mic.level > -30 && !mic.transmitting && !mic.speaking)
     await page.evaluate(() => mic.test(false))
     assert.equal(await page.evaluate(() => raw.readyState),'ended')
     await page.evaluate(async () => {
@@ -60,9 +60,9 @@ async function main() {
       }
       ctl.allow(true)
     })
-    await wait(() => mic.transmitting && amplitude() > 0.08)
+    await wait(() => mic.transmitting && mic.speaking && amplitude() > 0.08)
     await page.evaluate(() => mic.configure({threshold:-15}))
-    await wait(() => !mic.transmitting && amplitude() < 0.001)
+    await wait(() => !mic.transmitting && !mic.speaking && amplitude() < 0.001)
     await page.evaluate(() => mic.configure({mode:'ptt',gain:200,key:'KeyZ'}))
     await wait(() => !raw.enabled && !sent.enabled)
     await page.evaluate(() => mic.press(true))
@@ -96,7 +96,11 @@ async function main() {
     await page.evaluate(() => mic.configure({mode:'open',gain:0}))
     await wait(() => !raw.enabled && !sent.enabled)
     await page.evaluate(() => mic.configure({gain:50,deviceId:'second'}))
-    await wait(() => mic.transmitting && amplitude() > 0.04 && amplitude() < 0.065)
+    await wait(() => mic.transmitting && mic.speaking && amplitude() > 0.04 && amplitude() < 0.065)
+    await page.evaluate(() => { gain.gain.value = 0 })
+    await wait(() => mic.transmitting && !mic.speaking && amplitude() < 0.001)
+    await page.evaluate(() => { gain.gain.value = 0.1 })
+    await wait(() => mic.speaking)
     await assert.rejects(page.evaluate(() => mic.configure({deviceId:'missing'})))
     assert.equal(await page.evaluate(() => create().mic.settings.deviceId),'second')
     await page.evaluate(async () => {

@@ -17,7 +17,10 @@ async function enter(input, value) {
 }
 async function submit(p) {
   await p.click('#edit .primary')
-  await p.locator('#dialog').waitFor({state:'hidden'})
+  await p.locator('#dialog').waitFor({state:'hidden'}).catch(async e=>{
+    const error=await p.locator('#error').textContent()
+    throw new Error(error||e.message)
+  })
 }
 async function checkUpdates(p,scope) {
   await p.click(scope+' [data-action=updates]')
@@ -47,27 +50,30 @@ async function main() {
   let rejected = 0
   try {
     const desktop = {width:1440,height:890}
-    const context = await browser.newContext({viewport:desktop,locale:'ru-RU',reducedMotion:'reduce'})
-    await context.route('**/*', route=>{
-      if(new URL(route.request().url()).origin===host) return route.continue()
-      errors.push('External resource blocked')
-      return route.abort()
-    })
-    context.on('page',p=>{
-      p.on('pageerror',err=>errors.push(err.message))
-      p.on('console',msg=>{
-        if(msg.type()!=='error') return
-        // Chromium также сообщает об ожидаемом HTTP 400 для отозванного кода.
-        if(msg.location().url===host+'/api' && msg.text().includes('400')) return
-        errors.push(msg.text())
+    async function openUser() {
+      const context = await browser.newContext({viewport:desktop,locale:'ru-RU',reducedMotion:'reduce'})
+      await context.route('**/*', route=>{
+        if(new URL(route.request().url()).origin===host) return route.continue()
+        errors.push('External resource blocked')
+        return route.abort()
       })
-      p.on('response',res=>{
-        if(res.status()===400 && res.url()===host+'/api' && res.request().postData()?.startsWith('join_server\0')) rejected++
-        else if(res.status()>=400) errors.push('HTTP '+res.status()+' '+new URL(res.url()).pathname)
+      context.on('page',p=>{
+        p.on('pageerror',err=>errors.push(err.message))
+        p.on('console',msg=>{
+          if(msg.type()!=='error') return
+          // Chromium также сообщает об ожидаемом HTTP 400 для отозванного кода.
+          if(msg.location().url===host+'/api' && msg.text().includes('400')) return
+          errors.push(msg.text())
+        })
+        p.on('response',res=>{
+          if(res.status()===400 && res.url()===host+'/api' && res.request().postData()?.startsWith('join_server\0')) rejected++
+          else if(res.status()>=400) errors.push('HTTP '+res.status()+' '+new URL(res.url()).pathname)
+        })
       })
-    })
-    context.setDefaultTimeout(12500)
-    const page = await context.newPage()
+      context.setDefaultTimeout(12500)
+      return context.newPage()
+    }
+    const page = await openUser()
     await start(page,'Анна')
     assert.equal(await page.locator('html').getAttribute('data-theme'),'polaris')
     await click(page,'create')
@@ -82,6 +88,7 @@ async function main() {
     assert.equal(await channel(page,'Лобби').evaluate(el=>el===document.activeElement),true)
 
     await click(page,'profile')
+    assert.equal(await page.locator('#dialog a[target="_blank"]').count(),0)
     await checkUpdates(page,'#dialog')
     await click(page,'profile')
     await page.fill('#edit input[name=name]','   ')
@@ -116,8 +123,8 @@ async function main() {
     assert.notEqual(code,revoked)
     await page.keyboard.press('Escape')
 
-    const peer = await context.newPage()
-    await start(peer,'Макс','/?profile=2')
+    const peer = await openUser()
+    await start(peer,'Макс')
     await click(peer,'join')
     const invite = peer.locator('#edit input[name=name]')
     await enter(invite,revoked)
@@ -204,6 +211,31 @@ async function main() {
     assert.equal(await peer.locator('#composer textarea').isVisible(),false)
 
     const buffer = await page.locator('.cover').screenshot()
+    await click(page,'profile')
+    await click(page,'userAvatar')
+    await page.locator('#avatarFile').setInputFiles({name:'me.png',mimeType:'image/png',buffer})
+    await submit(page)
+    await member(peer,'Алиса').locator('.avatar img').evaluate(img=>img.decode())
+    await page.goto(host+'/?profile=2')
+    assert.equal(await page.locator('#profile img').evaluate(async img=>{await img.decode();return img.naturalWidth}),96)
+    await page.locator('#attachment').setInputFiles({name:'preview.png',mimeType:'image/png',buffer})
+    await page.click('.file-view button.primary')
+    await peer.locator('.file-card').click()
+    await peer.locator('.file-view img').evaluate(img=>img.decode())
+    const [download]=await Promise.all([peer.waitForEvent('download'),peer.locator('.file-view a[download]').click()])
+    assert.equal(download.suggestedFilename(),'preview.png')
+    const chunks=[]
+    for await(const part of await download.createReadStream()) chunks.push(part)
+    assert.ok(Buffer.concat(chunks).equals(buffer))
+    await peer.keyboard.press('Escape')
+    await page.locator('#attachment').setInputFiles({name:'large.bin',mimeType:'application/octet-stream',buffer:Buffer.alloc(5*1024*1024+1)})
+    await page.getByText('Выберите непустой файл до 5 МБ.').waitFor()
+    assert.equal(await page.locator('.file-card').count(),1)
+    await click(page,'profile')
+    await click(page,'userAvatar')
+    await click(page,'clearAvatar')
+    await submit(page)
+    await member(peer,'Алиса').locator('.avatar img').waitFor({state:'detached'})
     await click(page,'settings')
     await click(page,'avatar')
     await page.locator('#avatarFile').setInputFiles({name:'studio.png',mimeType:'image/png',buffer})

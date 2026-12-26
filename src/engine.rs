@@ -1,9 +1,10 @@
-use crate::{quote, voice::Voice};
+use crate::{files::Store, quote, voice::Voice};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     fs::File,
     io::{self, BufRead, BufReader, Write},
     path::Path,
+    sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -23,6 +24,7 @@ const BETA_CHANNELS: usize = 24;
 const BETA_BYTES: u64 = 64 * 1024 * 1024;
 const BETA_STATE_BYTES: usize = 2 * 1024 * 1024;
 const BETA_MESSAGE_BYTES: usize = 8200;
+const PROFILE_AVATAR: usize = 8192;
 const BETA_FULL: &str = "Журнал беты заполнен (64 МиБ). Обратитесь к владельцу установки";
 const INVITE_REQUIRED: &str = "Для входа в закрытую бету нужен код приглашения";
 
@@ -37,7 +39,7 @@ impl Beta {
     fn admit(&mut self, user: u64, op: &str) -> Result<(), String> {
         let class = match op {
             "role" => "role",
-            "avatar" => "avatar",
+            "avatar" | "user_avatar" => "avatar",
             _ => "other",
         };
         let writes = self.writes.entry(user).or_default();
@@ -85,14 +87,28 @@ impl Role {
 
 struct User {
     name: String,
+    avatar: Option<String>,
     needs_name: bool,
     seen: Option<Instant>,
+}
+
+#[derive(Default)]
+struct Invite {
+    expires: u64,
+    once: bool,
+    claimed: Option<u64>,
+}
+
+impl Invite {
+    fn valid_at(&self, now: u64) -> bool {
+        self.expires == 0 || self.expires > now
+    }
 }
 
 struct Server {
     id: u64,
     name: String,
-    invites: BTreeMap<String, u64>,
+    invites: BTreeMap<String, Invite>,
     avatar: Option<String>,
     archived_for: Option<u64>,
     left_guests: BTreeSet<u64>,
@@ -118,10 +134,20 @@ impl Server {
         self.members.get(&user) == Some(&Role::Owner)
     }
 
-    fn active_invites(&self, now: u64) -> impl Iterator<Item = (&String, &u64)> {
+    fn active_invites(&self, now: u64) -> impl Iterator<Item = (&String, &Invite)> {
         self.invites
             .iter()
-            .filter(move |&(_, &expiry)| expiry == 0 || expiry > now)
+            .filter(move |(_, invite)| invite.valid_at(now) && invite.claimed.is_none())
+    }
+
+    // Вступление записано в журнал одной операцией. Метка нужна лишь для
+    // повтора от того же профиля, если ответ не дошёл. При выходе метка исчезает.
+    fn claim(&mut self, code: &str, user: u64) {
+        if let Some(invite) = self.invites.get_mut(&code.trim().to_ascii_lowercase())
+            && invite.once
+        {
+            invite.claimed = Some(user);
+        }
     }
 
     // Первая версия автоматически включала реальные профили в сервер 1.
@@ -325,6 +351,7 @@ impl Journal {
 
 pub struct Engine {
     beta: Option<Beta>,
+    files: Option<Store>,
     profiles: HashMap<String, u64>,
     users: BTreeMap<u64, User>,
     servers: Vec<Server>,
@@ -339,6 +366,7 @@ impl Engine {
     fn empty() -> Self {
         Self {
             beta: None,
+            files: None,
             profiles: HashMap::new(),
             users: BTreeMap::new(),
             servers: Vec::new(),
@@ -374,6 +402,31 @@ impl Engine {
 
     pub fn open(path: &Path) -> io::Result<Self> {
         Self::open_journal(path, None)
+    }
+
+    pub fn enable_files(&mut self, path: &Path) -> io::Result<()> {
+        self.files = Some(Store::open(path)?);
+        Ok(())
+    }
+
+    pub fn start_file_cleanup(engine: &Arc<Mutex<Self>>) -> io::Result<()> {
+        let engine = Arc::downgrade(engine);
+        std::thread::Builder::new()
+            .name("mortcord-files".into())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(Duration::from_secs(60));
+                    let Some(engine) = engine.upgrade() else {
+                        break;
+                    };
+                    let Ok(mut engine) = engine.lock() else { break };
+                    let Some(files) = &mut engine.files else {
+                        break;
+                    };
+                    files.cleanup();
+                }
+            })?;
+        Ok(())
     }
 
     pub fn open_beta(path: &Path, owner_key: &str) -> io::Result<Self> {
@@ -527,6 +580,26 @@ impl Engine {
                 self.allowed(me, id(channel)?, true)?;
                 self.voice.execute(me, op, args)
             }
+            ("file_put" | "file_get", [raw, rest @ ..]) => {
+                let channel = id(raw)?;
+                if op == "file_put" {
+                    self.allowed(me, channel, false)?;
+                } else if !self.servers.iter().any(|server| {
+                    server.members.get(&me).is_some_and(|&role| {
+                        server
+                            .channels
+                            .iter()
+                            .any(|c| c.id == channel && !c.voice && c.visible(role))
+                    })
+                }) {
+                    return Err(DENIED.into());
+                }
+                self.files
+                    .as_mut()
+                    .ok_or("Хранилище вложений не подключено")?
+                    .execute(me, channel, op, rest)
+                    .map_err(String::from)
+            }
             _ => {
                 if let Some(beta) = &mut self.beta {
                     beta.admit(me, op)?;
@@ -574,9 +647,11 @@ impl Engine {
             .servers
             .iter()
             .position(|s| {
-                s.invites
-                    .get(&code)
-                    .is_some_and(|&expiry| expiry == 0 || expiry > time)
+                s.invites.get(&code).is_some_and(|invite| {
+                    invite.valid_at(time)
+                        && (invite.claimed.is_none()
+                            || (invite.claimed == Some(user) && s.members.contains_key(&user)))
+                })
             })
             .ok_or("Недействительный код приглашения")?;
         let server = &self.servers[index];
@@ -606,6 +681,7 @@ impl Engine {
             for (i, arg) in e.args.iter().enumerate() {
                 let max = match (e.op, i) {
                     ("avatar", 1) => 60 * 1024,
+                    ("user_avatar", 0) => PROFILE_AVATAR,
                     ("send", 1) => BETA_MESSAGE_BYTES,
                     _ => 256,
                 };
@@ -616,6 +692,22 @@ impl Engine {
         }
         match (e.op, e.args) {
             ("beta_start", [token, _] | [token, _, _]) if me == 0 && self.beta.is_some() => {
+                if let Some(&profile) = self.profiles.get(*token)
+                    && let Some(code) = e.args.get(2)
+                    && self.users[&profile].name == e.args[1].trim()
+                    && let Some(first) = self
+                        .servers
+                        .iter()
+                        .find(|s| s.members.contains_key(&profile))
+                    && first
+                        .invites
+                        .get(&code.trim().to_ascii_lowercase())
+                        .is_some_and(|invite| {
+                            invite.valid_at(e.time) && invite.claimed == Some(profile)
+                        })
+                {
+                    return Ok("{}".into());
+                }
                 if !valid_key(token, 64) || self.profiles.contains_key(*token) {
                     return Err("Профиль уже существует".into());
                 }
@@ -637,12 +729,14 @@ impl Engine {
                     id,
                     User {
                         name: nick.to_owned(),
+                        avatar: None,
                         needs_name: false,
                         seen: None,
                     },
                 );
                 if let Some(index) = invited {
                     self.servers[index].members.insert(id, Role::Member);
+                    self.servers[index].claim(e.args[2], id);
                 }
             }
             ("register", [token]) | ("start", [token, _]) if me == 0 && self.beta.is_none() => {
@@ -679,10 +773,21 @@ impl Engine {
                     id,
                     User {
                         name,
+                        avatar: None,
                         needs_name: legacy,
                         seen: None,
                     },
                 );
+            }
+            ("user_avatar", [value]) => {
+                let user = self.users.get_mut(&me).ok_or(DENIED)?;
+                if !value.is_empty() && (value.len() > PROFILE_AVATAR || !valid_avatar(value)) {
+                    return Err("Некорректное изображение профиля".into());
+                }
+                if user.avatar.as_deref().unwrap_or_default() != *value {
+                    self.journal.append(&e)?;
+                    user.avatar = (!value.is_empty()).then(|| (*value).to_owned());
+                }
             }
             ("rename", [value]) => {
                 let name = name(value, 32)?;
@@ -723,12 +828,12 @@ impl Engine {
                 self.next_channel += 2;
                 if let Some(code) = legacy_invite {
                     self.issued.insert(code.clone());
-                    server.invites.insert(code, 0);
+                    server.invites.insert(code, Invite::default());
                 }
                 self.servers.push(server);
                 return Ok(response(id));
             }
-            ("invite" | "revoke", [server, code]) => {
+            ("invite" | "invite_once" | "revoke", [server, code]) => {
                 let server_id = id(server)?;
                 let server = self
                     .servers
@@ -736,7 +841,7 @@ impl Engine {
                     .find(|s| s.id == server_id && s.owned_by(me))
                     .ok_or(DENIED)?;
                 let code = code.to_ascii_lowercase();
-                if e.op == "invite" {
+                if e.op != "revoke" {
                     if !valid_key(&code, 32) || self.issued.contains(&code) {
                         return Err("Создайте другой код приглашения".into());
                     }
@@ -744,13 +849,16 @@ impl Engine {
                         return Err("На сервере уже 10 действующих приглашений".into());
                     }
                     self.journal.append(&e)?;
-                    server
-                        .invites
-                        .retain(|_, expiry| *expiry == 0 || *expiry > e.time);
+                    server.invites.retain(|_, invite| invite.valid_at(e.time));
                     self.issued.insert(code.clone());
-                    server
-                        .invites
-                        .insert(code, e.time.saturating_add(INVITE_TTL));
+                    server.invites.insert(
+                        code,
+                        Invite {
+                            expires: e.time.saturating_add(INVITE_TTL),
+                            once: e.op == "invite_once",
+                            claimed: None,
+                        },
+                    );
                 } else {
                     if !server.invites.contains_key(&code) {
                         return Err("Приглашение уже недействительно".into());
@@ -786,6 +894,7 @@ impl Engine {
                         Role::Member
                     };
                     slot.insert(role);
+                    server.claim(code, me);
                 }
                 return Ok(response(server.id));
             }
@@ -817,6 +926,10 @@ impl Engine {
                 }
                 if role == Role::Owner {
                     server.invites.clear();
+                } else {
+                    server
+                        .invites
+                        .retain(|_, invite| invite.claimed != Some(me));
                 }
                 server.members.remove(&me);
                 self.check_voice(me);
@@ -954,18 +1067,31 @@ impl Engine {
     // Считаем объём до сериализации. В пределах квот беты 256 КиБ покрывают
     // метаданные (24 × 24 канала, участники и коды), 128 КиБ — сигналы голоса.
     // В строке mc1 нет экранирования, до 320 байт добавляют ID, поля и 4 реакции.
-    fn beta_history(&self, me: u64) -> HashMap<u64, usize> {
+    fn beta_history(&self, me: u64) -> (HashMap<u64, usize>, BTreeSet<u64>) {
         let mut budget = BETA_STATE_BYTES - 384 * 1024;
+        let mut members = BTreeSet::new();
         let mut channels = Vec::new();
         for server in &self.servers {
             let Some(&role) = server.members.get(&me) else {
                 continue;
             };
             budget = budget.saturating_sub(server.avatar.as_ref().map_or(0, String::len));
+            members.extend(server.members.keys().copied());
             for c in &server.channels {
                 if c.visible(role) && !c.messages.is_empty() {
                     channels.push((c, 0usize));
                 }
+            }
+        }
+        // Свой аватар отдаём первым. В предельном состоянии оставляем место для сообщений.
+        members.remove(&me);
+        let mut portraits = BTreeSet::new();
+        for id in std::iter::once(me).chain(members) {
+            if let Some(avatar) = &self.users[&id].avatar
+                && budget >= 128 * 1024 + avatar.len()
+            {
+                budget -= avatar.len();
+                portraits.insert(id);
             }
         }
         channels.sort_unstable_by_key(|(c, _)| std::cmp::Reverse(c.messages.back().unwrap().id));
@@ -988,10 +1114,11 @@ impl Engine {
                 break;
             }
         }
-        channels
+        let history = channels
             .into_iter()
             .map(|(c, kept)| (c.id, c.messages.len() - kept))
-            .collect()
+            .collect();
+        (history, portraits)
     }
 
     fn state(&mut self, me: u64, session: Option<u64>, now: u64) -> String {
@@ -1010,8 +1137,13 @@ impl Engine {
             };
             let invites = if role == Role::Owner {
                 s.active_invites(now)
-                    .map(|(code, expires)| {
-                        format!(r#"{{"code":{},"expires":{expires}}}"#, quote(code))
+                    .map(|(code, invite)| {
+                        let once = if invite.once { r#","once":true"# } else { "" };
+                        format!(
+                            r#"{{"code":{},"expires":{}{once}}}"#,
+                            quote(code),
+                            invite.expires
+                        )
                     })
                     .collect::<Vec<_>>()
                     .join(",")
@@ -1043,7 +1175,7 @@ impl Engine {
                     }
                     let skip = history
                         .as_ref()
-                        .and_then(|h| h.get(&c.id))
+                        .and_then(|(h, _)| h.get(&c.id))
                         .copied()
                         .unwrap_or(0);
                     known.extend(c.messages.iter().skip(skip).map(|m| m.author));
@@ -1058,12 +1190,21 @@ impl Engine {
             .into_iter()
             .map(|id| {
                 let user = &self.users[&id];
+                let avatar = user
+                    .avatar
+                    .as_deref()
+                    .filter(|_| {
+                        shared.contains(&id)
+                            && history.as_ref().is_none_or(|(_, ids)| ids.contains(&id))
+                    })
+                    .map(quote)
+                    .unwrap_or_else(|| "null".into());
                 let online = shared.contains(&id)
                     && user
                         .seen
                         .is_some_and(|t| t.elapsed() < Duration::from_secs(15));
                 format!(
-                    r#"{{"id":{id},"name":{},"online":{online}}}"#,
+                    r#"{{"id":{id},"name":{},"online":{online},"avatar":{avatar}}}"#,
                     quote(&user.name)
                 )
             })
@@ -1112,6 +1253,86 @@ mod tests {
         e.execute(A, "invite", &["2", CODE]).unwrap();
         e.execute(B, "join_server", &[CODE]).unwrap();
         e
+    }
+
+    #[test]
+    fn one_time_registration_is_atomic_and_retries_only_for_the_same_member() {
+        let path = temp_journal("once");
+        {
+            let mut e = Engine::open_beta(&path, A).unwrap();
+            e.execute(A, "start", &["Лина"]).unwrap();
+            e.execute(A, "create_server", &["Команда"]).unwrap();
+            e.execute(A, "invite_once", &["2", CODE]).unwrap();
+            assert!(
+                e.execute(A, "state", &[])
+                    .unwrap()
+                    .contains(r#""once":true"#)
+            );
+            assert!(e.execute(B, "start", &[" ", CODE]).is_err());
+            let remaining = e.journal.remaining.replace(1);
+            assert_eq!(
+                e.execute(B, "start", &["Тим", CODE]).unwrap_err(),
+                BETA_FULL
+            );
+            e.journal.remaining = remaining;
+            e.execute(B, "start", &["Тим", &CODE.to_ascii_uppercase()])
+                .unwrap();
+            assert!(!e.execute(A, "state", &[]).unwrap().contains(CODE));
+            assert!(e.execute(C, "start", &["Ася", CODE]).is_err());
+            assert!(!e.profiles.contains_key(C));
+        }
+        {
+            let mut e = Engine::open_beta(&path, A).unwrap();
+            let remaining = e.journal.remaining;
+            assert!(
+                e.execute(B, "start", &["Тим", CODE])
+                    .unwrap()
+                    .contains("Команда")
+            );
+            assert!(e.execute(B, "start", &["Другой ник", CODE]).is_err());
+            assert_eq!(e.execute(B, "join_server", &[CODE]).unwrap(), response(2));
+            assert_eq!(e.journal.remaining, remaining);
+            assert!(e.execute(C, "start", &["Ася", CODE]).is_err());
+            assert!(e.execute(A, "invite", &["2", CODE]).is_err());
+            e.execute(B, "leave", &["2", ""]).unwrap();
+            assert!(e.execute(B, "join_server", &[CODE]).is_err());
+            assert!(e.execute(B, "start", &["Тим", CODE]).is_err());
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn one_time_join_replays_and_shares_the_active_code_limit() {
+        let path = temp_journal("join-once");
+        {
+            let mut e = Engine::open(&path).unwrap();
+            for token in [A, B, C] {
+                e.execute(token, "start", &["Тест"]).unwrap();
+            }
+            e.execute(A, "create_server", &["Команда"]).unwrap();
+            e.execute(A, "invite_once", &["2", CODE]).unwrap();
+            for n in 1..MAX_INVITES {
+                e.execute(A, "invite", &["2", &format!("{n:032x}")])
+                    .unwrap();
+            }
+            let extra = "f".repeat(32);
+            assert!(e.execute(A, "invite_once", &["2", &extra]).is_err());
+            e.execute(B, "join_server", &[CODE]).unwrap();
+            assert!(e.execute(B, "invite_once", &["2", &extra]).is_err());
+            e.execute(A, "invite_once", &["2", &extra]).unwrap();
+            assert!(e.execute(C, "join_server", &[CODE]).is_err());
+            e.execute(A, "revoke", &["2", &extra]).unwrap();
+            assert!(e.execute(C, "join_server", &[&extra]).is_err());
+        }
+        {
+            let mut e = Engine::open(&path).unwrap();
+            assert!(e.execute(C, "join_server", &[CODE]).is_err());
+            assert_eq!(e.execute(B, "join_server", &[CODE]).unwrap(), response(2));
+            let state = e.execute(A, "state", &[]).unwrap();
+            assert!(!state.contains(CODE) && !state.contains(r#""once":true"#));
+            assert_eq!(state.matches(r#""expires":"#).count(), MAX_INVITES - 1);
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -1183,7 +1404,7 @@ mod tests {
         std::fs::remove_file(path).unwrap();
 
         let mut e = beta();
-        e.servers[0].invites.insert(CODE.into(), 1);
+        e.servers[0].invites.get_mut(CODE).unwrap().expires = 1;
         assert!(e.execute(B, "start", &["Тим", CODE]).is_err());
         assert_eq!(e.users.len(), 1);
         assert!(
@@ -1517,6 +1738,98 @@ mod tests {
         assert_eq!(e.execute(B, "restore", &["2"]).unwrap(), response(2));
         assert!(e.execute(B, "state", &[]).unwrap().contains("До встречи"));
         assert!(e.execute(A, "join_server", &[&fresh]).is_err());
+    }
+
+    #[test]
+    fn profile_avatars_follow_the_profile_and_are_not_disclosed_after_departure() {
+        let path = temp_journal("avatars");
+        let jpeg = format!("/9j/{}AP/Z", "a".repeat(PROFILE_AVATAR - 8));
+        {
+            let mut e = Engine::open(&path).unwrap();
+            e.execute(A, "start", &["Лина"]).unwrap();
+            e.execute(B, "start", &["Тим"]).unwrap();
+            e.execute(A, "user_avatar", &[&jpeg]).unwrap();
+            assert!(!e.execute(B, "state", &[]).unwrap().contains(&jpeg));
+            e.execute(A, "create_server", &["Команда"]).unwrap();
+            e.execute(A, "invite", &["2", CODE]).unwrap();
+            e.execute(B, "join_server", &[CODE]).unwrap();
+            e.execute(A, "send", &["8", "От автора"]).unwrap();
+            assert!(e.execute(B, "user_avatar", &["7", ""]).is_err());
+            assert!(
+                e.execute(
+                    A,
+                    "user_avatar",
+                    &[&format!("/9j/{}2Q==", "a".repeat(PROFILE_AVATAR))]
+                )
+                .is_err()
+            );
+            assert!(e.execute(A, "user_avatar", &["/9j/AAAA"]).is_err());
+        }
+        {
+            let mut e = Engine::open(&path).unwrap();
+            assert!(e.execute(B, "state", &[]).unwrap().contains(&jpeg));
+            assert!(e.servers[0].avatar.is_none());
+            e.execute(A, "leave", &["2", "8"]).unwrap();
+            let former = e.execute(B, "state", &[]).unwrap();
+            assert!(former.contains("От автора") && !former.contains(&jpeg));
+            e.execute(A, "user_avatar", &[""]).unwrap();
+        }
+        assert!(Engine::open(&path).unwrap().users[&7].avatar.is_none());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn attachments_recheck_membership_channel_and_role_and_do_not_enter_the_journal() {
+        let path = temp_journal("file-auth");
+        let dir = path.with_extension("files");
+        let chunk = "AAAAAAAAAAAAAAAAAAAAAAA";
+        let private = "1".repeat(32);
+        let public = "2".repeat(32);
+        {
+            let mut e = Engine::open_beta(&path, A).unwrap();
+            e.enable_files(&dir).unwrap();
+            e.execute(A, "start", &["Лина"]).unwrap();
+            e.execute(A, "create_server", &["Сервер"]).unwrap();
+            e.execute(A, "create_channel", &["2", "text", "штаб", "1"])
+                .unwrap();
+            e.execute(A, "invite", &["2", CODE]).unwrap();
+            e.execute(B, "start", &["Тим", CODE]).unwrap();
+            let put = ["8", &public, "0", "1", chunk];
+            let get = ["8", &public, "0"];
+            let closed = ["10", &private, "0"];
+            assert!(e.execute(C, "file_put", &put).is_err());
+            assert!(
+                e.execute(A, "file_put", &["9", &private, "0", "1", chunk])
+                    .is_err()
+            );
+            assert!(
+                e.execute(B, "file_put", &["10", &private, "0", "1", chunk])
+                    .is_err()
+            );
+            e.execute(B, "file_put", &put).unwrap();
+            e.execute(A, "file_put", &["10", &private, "0", "1", chunk])
+                .unwrap();
+            assert!(e.execute(B, "file_get", &closed).is_err());
+            assert!(e.execute(A, "file_get", &["10", &public, "0"]).is_err());
+            assert!(e.execute(A, "file_get", &get).unwrap().contains(chunk));
+            e.execute(A, "role", &["2", "8", "admin"]).unwrap();
+            assert!(e.execute(B, "file_get", &closed).is_ok());
+            e.execute(A, "role", &["2", "8", "guest"]).unwrap();
+            assert!(e.execute(B, "file_get", &closed).is_err());
+            assert!(
+                e.execute(B, "file_put", &["8", &private, "0", "1", chunk])
+                    .is_err()
+            );
+            assert!(e.execute(B, "file_get", &get).is_ok());
+            assert!(!e.execute(B, "state", &[]).unwrap().contains(chunk));
+            e.execute(B, "leave", &["2", ""]).unwrap();
+            assert!(e.execute(B, "file_get", &get).is_err());
+            e.files.as_mut().unwrap().cleanup_at(u64::MAX);
+        }
+        let log = std::fs::read_to_string(&path).unwrap();
+        assert!(!log.contains(chunk) && !log.contains("file_") && !log.contains(&public));
+        std::fs::remove_dir(dir).unwrap();
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

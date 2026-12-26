@@ -1,6 +1,6 @@
 //! Minimal Win32 WebView2 ABI. Only the original (non-versioned) interfaces are used.
 //! Each repr(C) table follows WebView2.h; skipped entries retain their pointer slots.
-use super::{OPEN_PROFILE, WEBVIEW_ERROR, options, wide, window};
+use super::{WEBVIEW_ERROR, options, wide, window};
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::io;
@@ -15,10 +15,7 @@ use windows_sys::{
     core::{GUID, HRESULT, IID_IUnknown, IUnknown_Vtbl, PCWSTR, PWSTR, s, w},
 };
 
-const URLS: [PCWSTR; 2] = [
-    w!("http://127.0.0.1:4141/"),
-    w!("http://127.0.0.1:4141/?profile=2"),
-];
+const URL: PCWSTR = w!("http://127.0.0.1:4141/");
 type Raw = *mut c_void;
 type Completion = unsafe extern "system" fn(Raw, HRESULT, Raw) -> HRESULT;
 type Event = unsafe extern "system" fn(Raw, Raw, Raw) -> HRESULT;
@@ -160,18 +157,11 @@ static READY: Handler<Completion> = handler!(
     0x4e8a3389_c9d8_4bd2_b6b5_124fee6cc14d,
     environment_ready
 );
-static CONTROLLERS: [Handler<Completion>; 2] = [
-    handler!(
-        Completion,
-        0x6c4819f3_c9b7_4260_8127_c9f5bde7f68c,
-        controller_ready::<0>
-    ),
-    handler!(
-        Completion,
-        0x6c4819f3_c9b7_4260_8127_c9f5bde7f68c,
-        controller_ready::<1>
-    ),
-];
+static CONTROLLER: Handler<Completion> = handler!(
+    Completion,
+    0x6c4819f3_c9b7_4260_8127_c9f5bde7f68c,
+    controller_ready
+);
 static NAVIGATING: Handler<Event> =
     handler!(Event, 0x9adbe429_f36d_432b_9ddc_f8881fbd76e3, navigating);
 static NEW_WINDOW: Handler<Event> =
@@ -184,15 +174,15 @@ static PROFILE: Handler<Event> = handler!(
 
 thread_local! {
     static ENV:Cell<Raw>=const {Cell::new(null_mut())};
-    static ACTIVE:[Cell<Raw>;2]=const {[const {Cell::new(null_mut())};2]};
+    static ACTIVE: Cell<Raw> = const { Cell::new(null_mut()) };
 }
 
 fn check(hr: HRESULT) -> Result<(), HRESULT> {
     if hr < 0 { Err(hr) } else { Ok(()) }
 }
 
-fn error(index: usize, hr: HRESULT) {
-    let hwnd = window(index);
+fn error(hr: HRESULT) {
+    let hwnd = window();
     if !hwnd.is_null() {
         unsafe {
             PostMessageW(hwnd, WEBVIEW_ERROR, hr as usize, 0);
@@ -260,63 +250,57 @@ pub(super) fn init(data: &Path) -> io::Result<()> {
 
 unsafe extern "system" fn environment_ready(_: Raw, hr: HRESULT, env: Raw) -> HRESULT {
     if hr < 0 || env.is_null() {
-        error(0, hr);
+        error(hr);
     } else {
         unsafe {
             ((**env.cast::<*const Environment>()).base.AddRef)(env);
         }
         ENV.set(env);
-        attach(0);
+        attach();
     }
     S_OK
 }
 
-pub(super) fn attach(index: usize) {
+pub(super) fn attach() {
     let env = ENV.get();
-    let hwnd = window(index);
+    let hwnd = window();
     if env.is_null() || hwnd.is_null() {
         return;
     }
-    let hr = unsafe {
-        ((**env.cast::<*const Environment>()).create)(env, hwnd, CONTROLLERS[index].raw())
-    };
+    let hr = unsafe { ((**env.cast::<*const Environment>()).create)(env, hwnd, CONTROLLER.raw()) };
     if hr < 0 {
-        error(index, hr);
+        error(hr);
     }
 }
 
-unsafe extern "system" fn controller_ready<const INDEX: usize>(
-    _: Raw,
-    hr: HRESULT,
-    controller: Raw,
-) -> HRESULT {
+unsafe extern "system" fn controller_ready(_: Raw, hr: HRESULT, controller: Raw) -> HRESULT {
     if hr < 0 || controller.is_null() {
-        error(INDEX, hr);
-    } else if !window(INDEX).is_null() {
+        error(hr);
+    } else if !window().is_null() {
         let result = unsafe {
             let methods = &**controller.cast::<*const Controller>();
             (methods.base.AddRef)(controller);
-            ACTIVE.with(|items| items[INDEX].set(controller));
-            resize(INDEX, true);
+            ACTIVE.set(controller);
+            resize(true);
             let mut view = null_mut();
             check((methods.view)(controller, &mut view)).and_then(|_| {
                 if view.is_null() {
                     return Err(E_POINTER);
                 }
                 let api = &**view.cast::<*const View>();
-                let result = configure(view, api, INDEX);
+                let result = configure(view, api);
                 (api.base.Release)(view);
                 result
             })
         };
         if let Err(hr) = result {
-            error(INDEX, hr);
+            error(hr);
         }
     }
     S_OK
 }
 
-unsafe fn configure(view: Raw, api: &View, index: usize) -> Result<(), HRESULT> {
+unsafe fn configure(view: Raw, api: &View) -> Result<(), HRESULT> {
     unsafe {
         let mut settings = null_mut();
         check((api.settings)(view, &mut settings))?;
@@ -338,35 +322,45 @@ unsafe fn configure(view: Raw, api: &View, index: usize) -> Result<(), HRESULT> 
         check((api.on_navigation)(view, NAVIGATING.raw(), &mut token))?;
         check((api.on_new_window)(view, NEW_WINDOW.raw(), &mut token))?;
         check((api.on_message)(view, PROFILE.raw(), &mut token))?;
-        check((api.navigate)(view, URLS[index]))
+        check((api.navigate)(view, URL))
     }
 }
 
-// Callbacks receive a newly allocated, NUL-terminated URI. Only the two
-// built-in profile pages may ever be loaded in a Mortcord window.
-unsafe fn profile(
+// WebView2 allocates this NUL-terminated URI. Accept only the built-in page.
+unsafe fn trusted_page(
     args: Raw,
     get: unsafe extern "system" fn(Raw, *mut PWSTR) -> HRESULT,
-) -> Option<usize> {
+) -> bool {
     let mut uri = null_mut();
     unsafe {
         if get(args, &mut uri) < 0 || uri.is_null() {
-            return None;
+            return false;
         }
-        let result = URLS.iter().position(|&expected| {
-            let mut i = 0;
-            while *uri.add(i) == *expected.add(i) {
-                if *uri.add(i) == 0 {
-                    return true;
-                }
-                i += 1;
-            }
-            false
-        });
+        let trusted = matches_app_url(uri);
         CoTaskMemFree(uri.cast());
-        result
+        trusted
     }
 }
+unsafe fn matches_app_url(uri: PCWSTR) -> bool {
+    let mut i = 0;
+    unsafe {
+        while *URL.add(i) != 0 && *uri.add(i) == *URL.add(i) {
+            i += 1;
+        }
+        *uri.add(i) == 0 && *URL.add(i) == 0
+    }
+}
+
+#[test]
+fn bridge_is_available_only_on_the_main_page() {
+    unsafe {
+        assert!(matches_app_url(w!("http://127.0.0.1:4141/")));
+        assert!(!matches_app_url(w!("http://127.0.0.1:4141/?profile=2")));
+        assert!(!matches_app_url(w!("http://127.0.0.1:4142/")));
+        assert!(!matches_app_url(w!("http://127.0.0.1:4141")));
+    }
+}
+
 fn release_url(command: &str) -> Option<String> {
     const BASE: &str = "https://github.com/nookie14883/mortcord/releases";
     if command == "releases" {
@@ -422,21 +416,24 @@ fn download_is_limited_to_newer_official_packages() {
 unsafe extern "system" fn profile_message(_: Raw, view: Raw, args: Raw) -> HRESULT {
     unsafe {
         let event = &**args.cast::<*const WebMessage>();
-        let Some(index) = profile(args, event.uri) else {
+        if !trusted_page(args, event.uri) {
             return S_OK;
-        };
+        }
         let mut message = null_mut();
         if (event.as_string)(args, &mut message) < 0 || message.is_null() {
             return S_OK;
         }
         let mut len = 0;
-        while len < 80 && *message.add(len) != 0 {
+        while len <= 128 && *message.add(len) != 0 {
             len += 1;
         }
         let value = String::from_utf16_lossy(std::slice::from_raw_parts(message, len));
         CoTaskMemFree(message.cast());
+        if len > 128 || !value.is_ascii() {
+            return S_OK;
+        }
         if let Some(key) = value.strip_prefix("ptt:") {
-            super::ptt::configure(index, key);
+            super::ptt::configure(key);
             return S_OK;
         }
         if let Some(url) = release_url(&value) {
@@ -453,24 +450,28 @@ unsafe extern "system" fn profile_message(_: Raw, view: Raw, args: Raw) -> HRESU
             return S_OK;
         }
         if matches!(value.as_str(), "theme:white" | "theme:polaris") {
-            super::caption_theme(index, value == "theme:white");
+            super::caption_theme(value == "theme:white");
             return S_OK;
         }
-        let Some(legacy) = value.strip_prefix("identity:") else {
+        if !value.starts_with("identity:") && !value.starts_with("keys:") {
             return S_OK;
-        };
+        }
         let result = std::env::current_exe().and_then(|exe| {
-            crate::privacy::identity(
-                &super::data_dir(&exe),
-                index,
-                if crate::endpoint().is_some() {
-                    ""
-                } else {
-                    legacy
-                },
-            )
+            crate::privacy::desktop_reply(&super::data_dir(&exe), crate::endpoint(), &value)
         });
-        let reply = result.unwrap_or_else(|_| "error".to_owned());
+        let reply = result.unwrap_or_else(|e| {
+            let topic = if value.starts_with("keys:") {
+                "keys"
+            } else {
+                "identity"
+            };
+            let reason = if e.kind() == io::ErrorKind::AlreadyExists {
+                "conflict"
+            } else {
+                "error"
+            };
+            format!("{topic}:{reason}")
+        });
         let text = wide(std::ffi::OsStr::new(&reply));
         ((**view.cast::<*const View>()).post_string)(view, text.as_ptr())
     }
@@ -478,7 +479,7 @@ unsafe extern "system" fn profile_message(_: Raw, view: Raw, args: Raw) -> HRESU
 unsafe extern "system" fn navigating(_: Raw, _: Raw, args: Raw) -> HRESULT {
     unsafe {
         let methods = &**args.cast::<*const Navigation>();
-        if profile(args, methods.uri).is_none() {
+        if !trusted_page(args, methods.uri) {
             return (methods.cancel)(args, 1);
         }
     }
@@ -487,19 +488,12 @@ unsafe extern "system" fn navigating(_: Raw, _: Raw, args: Raw) -> HRESULT {
 unsafe extern "system" fn new_window(_: Raw, _: Raw, args: Raw) -> HRESULT {
     unsafe {
         let methods = &**args.cast::<*const Popup>();
-        (methods.handled)(args, 1);
-        if let Some(target) = profile(args, methods.uri) {
-            let source = window(1 - target);
-            if !source.is_null() {
-                PostMessageW(source, OPEN_PROFILE, target, 0);
-            }
-        }
+        (methods.handled)(args, 1)
     }
-    S_OK
 }
 
-fn with_controller(index: usize, f: impl FnOnce(Raw, &Controller)) {
-    let ptr = ACTIVE.with(|items| items[index].get());
+fn with_controller(f: impl FnOnce(Raw, &Controller)) {
+    let ptr = ACTIVE.get();
     if !ptr.is_null() {
         unsafe {
             let api = &**ptr.cast::<*const Controller>();
@@ -509,27 +503,27 @@ fn with_controller(index: usize, f: impl FnOnce(Raw, &Controller)) {
         }
     }
 }
-pub(super) fn resize(index: usize, visible: bool) {
-    with_controller(index, |ptr, api| unsafe {
+pub(super) fn resize(visible: bool) {
+    with_controller(|ptr, api| unsafe {
         let mut rect = RECT::default();
-        if visible && GetClientRect(window(index), &mut rect) != 0 {
+        if visible && GetClientRect(window(), &mut rect) != 0 {
             (api.bounds)(ptr, rect);
         }
         (api.visible)(ptr, visible.into());
     });
 }
-pub(super) fn moved(index: usize) {
-    with_controller(index, |ptr, api| unsafe {
+pub(super) fn moved() {
+    with_controller(|ptr, api| unsafe {
         (api.moved)(ptr);
     });
 }
-pub(super) fn focus(index: usize) {
-    with_controller(index, |ptr, api| unsafe {
+pub(super) fn focus() {
+    with_controller(|ptr, api| unsafe {
         (api.move_focus)(ptr, 0);
     });
 }
-pub(super) fn ptt(index: usize, down: bool) {
-    with_controller(index, |ptr, api| unsafe {
+pub(super) fn ptt(down: bool) {
+    with_controller(|ptr, api| unsafe {
         let mut view = null_mut();
         if (api.view)(ptr, &mut view) >= 0 && !view.is_null() {
             let methods = &**view.cast::<*const View>();
@@ -538,8 +532,8 @@ pub(super) fn ptt(index: usize, down: bool) {
         }
     });
 }
-pub(super) fn close(index: usize) {
-    let ptr = ACTIVE.with(|items| items[index].replace(null_mut()));
+pub(super) fn close() {
+    let ptr = ACTIVE.replace(null_mut());
     if !ptr.is_null() {
         unsafe {
             let api = &**ptr.cast::<*const Controller>();

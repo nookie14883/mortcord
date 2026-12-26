@@ -18,7 +18,7 @@ struct Key {
 }
 
 thread_local! {
-    static KEYS:[Cell<Key>;2]=[Cell::default(),Cell::default()];
+    static KEY: Cell<Key> = Cell::default();
 }
 
 fn binding(key: &str) -> Option<i32> {
@@ -52,13 +52,13 @@ impl Key {
     }
 }
 
-pub(super) fn configure(index: usize, key: &str) {
-    let hwnd = window(index);
+pub(super) fn configure(key: &str) {
+    let hwnd = window();
     if hwnd.is_null() {
         return;
     }
-    KEYS.with(|keys| {
-        let old = keys[index].get();
+    KEY.with(|key_state| {
+        let old = key_state.get();
         let code = binding(key).unwrap_or_default();
         if old.code == code {
             return;
@@ -67,32 +67,32 @@ pub(super) fn configure(index: usize, key: &str) {
             if old.code != 0 {
                 KillTimer(hwnd, TIMER);
             }
-            keys[index].set(Key::default());
+            key_state.set(Key::default());
             if code != 0 && SetTimer(hwnd, TIMER, 25, None) != 0 {
-                keys[index].set(Key {
+                key_state.set(Key {
                     code,
                     ..Key::default()
                 });
             }
         }
         if old.held {
-            webview::ptt(index, false);
+            webview::ptt(false);
         }
     });
 }
 
-pub(super) fn poll(index: usize) {
-    let signal = KEYS.with(|keys| {
-        let mut key = keys[index].get();
+pub(super) fn poll() {
+    let signal = KEY.with(|key_state| {
+        let mut key = key_state.get();
         if key.code == 0 {
             return None;
         }
         let signal = key.sample(unsafe { GetAsyncKeyState(key.code) } < 0);
-        keys[index].set(key);
+        key_state.set(key);
         signal
     });
     if let Some(down) = signal {
-        webview::ptt(index, down);
+        webview::ptt(down);
     }
 }
 

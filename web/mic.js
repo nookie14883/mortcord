@@ -12,6 +12,7 @@ if (typeof registerProcessor === 'function') {
         if (data.reset) {
           this.delay.fill(0);
           this.position = this.hold = this.volume = this.power = 0;
+          this.count = this.energy = this.speakingUntil = 0;
         }
         // The native hotkey reports regularly. Expire it on the audio thread
         // as well, even if the hidden window has stopped running JS timers.
@@ -42,6 +43,7 @@ if (typeof registerProcessor === 'function') {
       const open = !p.testing && (!p.automatic || this.hold > 0);
       const target = open ? p.gain : 0;
       const rate = target > this.volume ? this.attack : this.release;
+      let energy = 0;
       for (let i = 0; i < n; i++) {
         let value = input[i];
         if (p.automatic) {
@@ -51,18 +53,24 @@ if (typeof registerProcessor === 'function') {
         }
         this.volume += (target - this.volume) * rate;
         output[i] = Math.max(-1, Math.min(1, value * this.volume));
+        energy += output[i] * output[i];
       }
       if (!open && this.volume < 0.0001) this.volume = 0;
       this.count += n;
+      this.energy += energy;
       if (this.count >= sampleRate / 30 || open !== this.open) {
         this.open = open;
-        this.count = 0;
-        this.port.postMessage({epoch:p.epoch, level, open});
+        // The UI reflects actual outgoing sound, not simply an enabled mic.
+        if (this.energy / this.count >= SPEECH_POWER) this.speakingUntil = currentTime + 0.18;
+        this.count = this.energy = 0;
+        this.port.postMessage({epoch:p.epoch, level, open, speaking:open && currentTime < this.speakingUntil});
       }
       return true;
     }
   });
 }
+
+export const SPEECH_POWER = 10 ** (-48 / 10); // mean square, -48 dBFS
 
 const defaults = {
   mode:'voice', threshold:-45, gain:100, noise:true, echo:true, agc:false,
@@ -89,12 +97,18 @@ function normalize(current, patch) {
   return Object.freeze(next);
 }
 
-export function createMic(prefix, busy, onFailure) {
+export function createMic(prefix, busy, onFailure, onSpeech = () => {}) {
   const storageKey = prefix + 'mic';
   let saved;
   try { saved = JSON.parse(localStorage.getItem(storageKey)); } catch {}
   let settings = normalize(defaults, saved);
-  let active, held = false, allowed = false, level = -100, transmitting = false;
+  let active, held = false, allowed = false, level = -100, transmitting = false, speaking = false;
+
+  function speech(value) {
+    if (speaking === value) return;
+    speaking = value;
+    onSpeech(value);
+  }
 
   function persist() {
     try { localStorage.setItem(storageKey, JSON.stringify(settings)); } catch {}
@@ -110,6 +124,7 @@ export function createMic(prefix, busy, onFailure) {
     if (reset) {
       level = -100;
       transmitting = false;
+      speech(false);
       c.epoch++;
     }
     // Hard mute both the physical input and WebRTC output without waiting for
@@ -136,18 +151,24 @@ export function createMic(prefix, busy, onFailure) {
     sync();
   }
 
-  function stop() {
+  function stop(tail) {
     const c = active;
     active = null;
     held = allowed = transmitting = false;
     level = -100;
+    speech(false);
     if (!c) return;
     stopTracks(c.output?.stream);
     stopTracks(c.raw);
     c.source?.disconnect();
     c.node?.disconnect();
     c.node?.port.close();
-    c.context.close().catch(() => {});
+    // A final local sound may finish after both capture tracks have stopped.
+    const close = () => c.context.close().catch(() => {});
+    if (tail?.context === c.context && c.context.state === 'running') {
+      const timer = setTimeout(close, 400);
+      tail.addEventListener('ended', () => { clearTimeout(timer); close(); }, {once:true});
+    } else close();
   }
 
   function fail(c) {
@@ -235,6 +256,7 @@ export function createMic(prefix, busy, onFailure) {
         if (data.expired) return press(false);
         level = data.level;
         transmitting = data.open;
+        speech(data.speaking);
       };
       await replaceInput(c);
       if (active === c) return c.output.stream;
@@ -271,11 +293,12 @@ export function createMic(prefix, busy, onFailure) {
   });
   window.addEventListener('pagehide',stop);
 
-  return {start, stop, allow, mic:{
+  return {start, stop, allow, get context() { return active?.context; }, mic:{
     configure, press, test, devices,
     get settings() { return settings; },
     get level() { return level; },
     get transmitting() { return transmitting; },
+    get speaking() { return speaking; },
     get testing() { return !!active?.testing; },
   }};
 }

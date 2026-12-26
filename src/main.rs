@@ -5,6 +5,7 @@ mod beta;
 #[cfg(windows)]
 mod desktop;
 mod engine;
+mod files;
 mod http;
 mod privacy;
 #[cfg(windows)]
@@ -52,23 +53,34 @@ fn quote(text: &str) -> String {
     out
 }
 
-fn start_server(data: &Path, desktop: bool, port: u16) -> io::Result<Arc<Mutex<Engine>>> {
+fn start_server(data: &Path, desktop: bool, port: u16) -> io::Result<Option<Arc<Mutex<Engine>>>> {
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))?;
     std::fs::create_dir_all(data)?;
-    let path = if desktop {
-        privacy::protected_journal(data)?
+    let remote = desktop.then(endpoint).flatten();
+    // В сетевом режиме локальный HTTP отдаёт только встроенный интерфейс.
+    let engine = if remote.is_some() {
+        None
     } else {
-        data.join("mortcord.log")
+        let path = if desktop {
+            privacy::protected_journal(data)?
+        } else {
+            data.join("mortcord.log")
+        };
+        let mut engine = Engine::open(&path)?;
+        engine.enable_files(&data.join("attachments"))?;
+        let engine = Arc::new(Mutex::new(engine));
+        Engine::start_file_cleanup(&engine)?;
+        Some(engine)
     };
-    let engine = Arc::new(Mutex::new(Engine::open(&path)?));
     // The local client sends one request per connection. Bound concurrent readers.
     let listener = Arc::new(listener);
-    for _ in 0..8 {
+    let workers = if remote.is_some() { 4 } else { 8 };
+    for _ in 0..workers {
         let engine = engine.clone();
         let listener = listener.clone();
         thread::Builder::new().spawn(move || {
             for socket in listener.incoming().flatten() {
-                let _ = http::serve(socket, &engine, desktop.then(endpoint).flatten());
+                let _ = http::serve(socket, engine.as_deref(), remote);
             }
         })?;
     }

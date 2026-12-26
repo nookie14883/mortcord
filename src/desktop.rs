@@ -20,10 +20,9 @@ use windows_sys::{
 };
 
 const CLASS: PCWSTR = w!("Mortcord.Desktop.Window");
-const OPEN_PROFILE: u32 = WM_APP + 1;
 const WEBVIEW_ERROR: u32 = WM_APP + 2;
 thread_local! {
-    static WINDOWS: [Cell<HWND>; 2] = const { [const { Cell::new(null_mut()) }; 2] };
+    static WINDOW: Cell<HWND> = const { Cell::new(null_mut()) };
 }
 
 fn wide(text: &OsStr) -> Vec<u16> {
@@ -60,8 +59,8 @@ pub(crate) fn data_dir(exe: &Path) -> PathBuf {
     })
 }
 
-fn window(index: usize) -> HWND {
-    WINDOWS.with(|windows| windows[index].get())
+fn window() -> HWND {
+    WINDOW.get()
 }
 
 fn activate(hwnd: HWND) {
@@ -73,8 +72,8 @@ fn activate(hwnd: HWND) {
     }
 }
 
-fn caption_theme(index: usize, light: bool) {
-    let hwnd = window(index);
+fn caption_theme(light: bool) {
+    let hwnd = window();
     if hwnd.is_null() {
         return;
     }
@@ -89,20 +88,14 @@ fn caption_theme(index: usize, light: bool) {
     }
 }
 
-fn open_window(index: usize) -> io::Result<()> {
-    let old = window(index);
-    if !old.is_null() {
-        activate(old);
-        return Ok(());
-    }
+fn open_window() -> io::Result<()> {
     unsafe {
-        let titles = [w!("Mortcord"), w!("Mortcord — второй профиль")];
         let width = (GetSystemMetrics(SM_CXSCREEN) - 80).clamp(640, 1440);
         let height = (GetSystemMetrics(SM_CYSCREEN) - 100).clamp(480, 940);
         let hwnd = CreateWindowExW(
             0,
             CLASS,
-            titles[index],
+            w!("Mortcord"),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -116,10 +109,10 @@ fn open_window(index: usize) -> io::Result<()> {
         if hwnd.is_null() {
             return Err(io::Error::last_os_error());
         }
-        WINDOWS.with(|windows| windows[index].set(hwnd));
-        caption_theme(index, false);
+        WINDOW.set(hwnd);
+        caption_theme(false);
         ShowWindow(hwnd, SW_SHOW);
-        webview::attach(index);
+        webview::attach();
     }
     Ok(())
 }
@@ -151,20 +144,14 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             }
             _ => {}
         }
-        let Some(index) = WINDOWS.with(|windows| windows.iter().position(|w| w.get() == hwnd))
-        else {
+        if hwnd != window() {
             return DefWindowProcW(hwnd, msg, wp, lp);
-        };
+        }
         match msg {
-            WM_SIZE => webview::resize(index, wp as u32 != SIZE_MINIMIZED),
-            WM_TIMER if wp == ptt::TIMER => ptt::poll(index),
-            WM_MOVE => webview::moved(index),
-            WM_SETFOCUS => webview::focus(index),
-            OPEN_PROFILE if wp < 2 => {
-                if let Err(e) = open_window(wp) {
-                    alert(&e.to_string());
-                }
-            }
+            WM_SIZE => webview::resize(wp as u32 != SIZE_MINIMIZED),
+            WM_TIMER if wp == ptt::TIMER => ptt::poll(),
+            WM_MOVE => webview::moved(),
+            WM_SETFOCUS => webview::focus(),
             WEBVIEW_ERROR => {
                 alert(&format!(
                     "Не удалось открыть интерфейс WebView2 (0x{:08X}).",
@@ -173,12 +160,10 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 DestroyWindow(hwnd);
             }
             WM_DESTROY => {
-                ptt::configure(index, "");
-                WINDOWS.with(|windows| windows[index].set(null_mut()));
-                webview::close(index);
-                if window(1 - index).is_null() {
-                    PostQuitMessage(0);
-                }
+                ptt::configure("");
+                WINDOW.set(null_mut());
+                webview::close();
+                PostQuitMessage(0);
             }
             _ => return DefWindowProcW(hwnd, msg, wp, lp),
         }
@@ -203,7 +188,7 @@ fn event_loop(data: &Path) -> io::Result<()> {
             return Err(io::Error::last_os_error());
         }
         webview::init(&data.join("webview"))?;
-        open_window(0)?;
+        open_window()?;
         let mut message = MSG::default();
         loop {
             match GetMessageW(&mut message, null_mut(), 0, 0) {
@@ -247,7 +232,9 @@ pub fn run() -> io::Result<()> {
         let result = event_loop(&data);
         CoUninitialize();
         // Wait for any journal write started by the closing window.
-        drop(engine.lock());
+        if let Some(engine) = engine {
+            drop(engine.lock());
+        }
         result
     }
 }

@@ -62,7 +62,9 @@
       </section>
       <footer id="board">
         <div id="emoji" hidden></div>
+        <input type="file" id="attachment" hidden>
         <form id="composer" autocomplete="off">
+          <button type="button" class="icon" data-action="attach" title="Прикрепить файл до 5 МБ" aria-label="Прикрепить файл"></button>
           <button type="button" class="icon" data-action="emoji" aria-label="Эмодзи"></button>
           <textarea rows="1" name="text" maxlength="2000" aria-label="Сообщение" required></textarea>
           <button type="submit" class="send icon" aria-label="Отправить"></button>

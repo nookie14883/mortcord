@@ -16,15 +16,16 @@ assert.equal(path.dirname(target), root)
 assert.equal(path.dirname(exe), path.join(target, 'debug'))
 const host = 'http://127.0.0.1:4141'
 const api = 'http://127.0.0.1:47831/mortcord/v1'
-const version = '0.3.0'
+const version = '0.4.0'
 const hash = text => createHash('sha256').update(text, 'ascii').digest('hex')
 const random = size => randomBytes(size).toString('hex')
 const assets = new Set(['index.html', 'app.js', 'profile.js', 'icons.js', 'voice.js', 'sealed.js','mic.js','audio.js','settings.css','updates.js',
-  'style.css', 'setup.css', 'mark.svg', 'avatars.svg', 'horizon.svg'])
+  'style.css', 'setup.css', 'mark.svg', 'files.js', 'horizon.svg'])
 const errors = []
 const requests = []
 let stage = 'Запуск тестового API'
 let server
+let corruptChunk=false
 
 // Прокси теста всегда обращается к одному адресу. Перенаправлений нет.
 function proxy(method, auth, body) {
@@ -58,11 +59,20 @@ async function client(browser, master) {
     locale:'ru-RU', viewport:{width:1440,height:890}, reducedMotion:'reduce', serviceWorkers:'block'
   })
   context.setDefaultTimeout(11000)
+  const vault = new Map()
+  await context.exposeFunction('testVault',request=>{
+    if(request==='keys:load') return 'keys:data:'+Array.from(vault,([id,wrapped])=>id+':'+wrapped).join(',')
+    if(request.startsWith('keys:add:')) {
+      const [, , id, wrapped] = request.split(':')
+      if(!vault.has(id)) vault.set(id,wrapped)
+      return 'keys:ok:'+id
+    }
+  })
   await context.addInitScript(identity => {
     const webview = new EventTarget()
-    webview.postMessage = request => {
-      if (request === 'identity:') queueMicrotask(() =>
-        webview.dispatchEvent(new MessageEvent('message', {data:identity})))
+    webview.postMessage = async request => {
+      const data=['identity:','identity:bind'].includes(request)?identity:await window.testVault(request)
+      if(data) queueMicrotask(()=>webview.dispatchEvent(new MessageEvent('message',{data})))
     }
     window.chrome ??= {}
     window.chrome.webview = webview
@@ -84,6 +94,11 @@ async function client(browser, master) {
           requests.push(data.toString('utf8'))
         }
         const result = await proxy(request.method(), auth, data)
+        if(corruptChunk && data.toString('utf8').startsWith('file_get\0')) {
+          const {chunk}=JSON.parse(result.body)
+          const flipped=(chunk[0]==='A'?'B':'A')+chunk.slice(1)
+          result.body=Buffer.from(JSON.stringify({chunk:flipped}))
+        }
         if (result.status >= 300) errors.push('HTTP ' + result.status)
         return await route.fulfill(result)
       }
@@ -133,6 +148,7 @@ async function scenario(browser, owner, member) {
 
   stage = 'Приглашение второго профиля'
   await click(a,'invite')
+  assert.ok(await a.locator('#singleInvite').isChecked())
   await click(a,'newInvite')
   const invitation = await a.locator('dialog [data-action=copy][data-code]').getAttribute('data-code')
   assert.ok(/^[a-f0-9]{32}\.[a-f0-9]{64}$/.test(invitation))
@@ -144,6 +160,7 @@ async function scenario(browser, owner, member) {
   await b.click('#welcome .primary')
   await message(b,first)
   assert.ok(requests.includes(['start','Борис',code].join('\0')))
+  await call(random(32),400,'start','Другой пользователь',code)
   assert.equal(await b.locator('[data-action=create]:visible,[data-action=invite]:visible').count(),0)
 
   stage = 'Ответ участника и повторное открытие профилей'
@@ -180,6 +197,45 @@ async function scenario(browser, owner, member) {
   const data = JSON.stringify([state,await call(owner,200,'state'),requests])
   const secrets = [owner,member,hash(owner),hash(member),key,first,second]
   assert.ok(!secrets.some(value=>data.includes(value)))
+  stage = 'Зашифрованное вложение и контроль целостности'
+  const buffer=randomBytes(32768*2+9)
+  const filename='проверка-'+random(6)+'.txt'
+  await a.locator('#attachment').setInputFiles({name:filename,mimeType:'text/plain',buffer})
+  await a.click('.file-view button.primary')
+  await b.locator('.file-card').click()
+  const link=b.locator('.file-view a[download]')
+  assert.equal(await link.getAttribute('download'),filename)
+  const downloaded=await link.evaluate(async link=>{
+    const data=await (await fetch(link.href)).arrayBuffer()
+    const hash=await crypto.subtle.digest('SHA-256',data)
+    return Array.from(new Uint8Array(hash),n=>n.toString(16).padStart(2,'0')).join('')
+  })
+  assert.equal(downloaded,createHash('sha256').update(buffer).digest('hex'))
+  await b.keyboard.press('Escape')
+  corruptChunk=true
+  await b.locator('.file-card').click()
+  await b.locator('.file-view [role=alert]').filter({hasText:'Не удалось проверить файл'}).waitFor()
+  assert.equal(await b.locator('.file-view a[download]').count(),0)
+  await b.keyboard.press('Escape')
+  corruptChunk=false
+  assert.equal(requests.filter(r=>r.startsWith('file_put\0')).length,3)
+  assert.ok(requests.every(r=>!r.includes(filename)&&!r.includes(buffer.subarray(0,30).toString('base64url'))))
+  assert.ok(!JSON.stringify(await call(member,200,'state')).includes(filename))
+  stage = 'Повторный вход без локального кэша'
+  await b.evaluate(()=>localStorage.clear())
+  await b.reload()
+  await message(b,first)
+  await b.locator('.file-card').waitFor()
+  stage = 'Подключение без дополнительного окна Mortcord'
+  await b.evaluate(()=>{
+    // Проверяем немедленный вход в voice.join, до AudioWorklet, устройства и STUN.
+    Object.defineProperty(navigator.mediaDevices,'getUserMedia',{
+      get(){window.checkedMic=true;return undefined}
+    })
+  })
+  await click(b,'voice')
+  await b.waitForFunction(()=>window.checkedMic===true)
+  assert.equal(await b.locator('#dialog').isVisible(),false)
   assert.deepEqual(errors,[])
   return [...secrets,code]
 }

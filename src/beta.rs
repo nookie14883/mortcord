@@ -19,7 +19,7 @@ pub fn init_owner() -> io::Result<()> {
     }
     let dir = crate::desktop::data_dir(&std::env::current_exe()?);
     std::fs::create_dir_all(&dir)?;
-    let profile = privacy::identity(&dir, 0, "")?;
+    let profile = privacy::desktop_reply(&dir, crate::endpoint(), "identity:bind")?;
     let (master, _) = profile.split_once(':').ok_or(io::ErrorKind::InvalidData)?;
     let auth = privacy::sha256(master.as_bytes())?;
     let verifier = privacy::sha256(auth.as_bytes())?;
@@ -27,28 +27,53 @@ pub fn init_owner() -> io::Result<()> {
     std::fs::File::create_new(dir.join("owner.sha256"))?.write_all(verifier.as_bytes())
 }
 
+struct Window {
+    start: Instant,
+    normal: u32,
+    registrations: u32,
+    chunks: u32,
+}
+
+impl Window {
+    fn new(start: Instant) -> Self {
+        Self {
+            start,
+            normal: 0,
+            registrations: 0,
+            chunks: 0,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Limits {
-    clients: HashMap<IpAddr, (Instant, u32, u32)>,
+    clients: HashMap<IpAddr, Window>,
 }
 impl Limits {
-    fn allow(&mut self, ip: IpAddr, startup: bool, now: Instant) -> bool {
+    fn allow(&mut self, ip: IpAddr, op: &str, now: Instant) -> bool {
         let span = Duration::from_secs(10);
         if self.clients.len() >= 1024 {
-            self.clients.retain(|_, v| now.duration_since(v.0) < span);
+            self.clients
+                .retain(|_, v| now.duration_since(v.start) < span);
             if self.clients.len() >= 1024 && !self.clients.contains_key(&ip) {
                 return false;
             }
         }
-        let row = self.clients.entry(ip).or_insert((now, 0, 0));
-        if now.duration_since(row.0) >= span {
-            *row = (now, 0, 0);
+        let row = self.clients.entry(ip).or_insert_with(|| Window::new(now));
+        if now.duration_since(row.start) >= span {
+            *row = Window::new(now);
         }
-        row.1 = row.1.saturating_add(1);
+        // 5 МиБ — 160 фрагментов. Передача не должна прерывать голос и опрос чата.
+        if matches!(op, "file_put" | "file_get") {
+            row.chunks = row.chunks.saturating_add(1);
+            return row.chunks <= 640;
+        }
+        row.normal = row.normal.saturating_add(1);
+        let startup = matches!(op, "start" | "join_server");
         if startup {
-            row.2 = row.2.saturating_add(1);
+            row.registrations = row.registrations.saturating_add(1);
         }
-        row.1 <= 180 && (!startup || row.2 <= 10)
+        row.normal <= 180 && (!startup || row.registrations <= 10)
     }
 }
 
@@ -152,11 +177,11 @@ fn handle(conn: TcpStream, engine: &Mutex<Engine>, limits: &Mutex<Limits>) -> io
     let mut fields = body.splitn(7, '\0');
     let op = fields.next().unwrap_or_default();
     let mut args: Vec<_> = fields.collect();
-    if !limits.lock().map_err(|_| io::ErrorKind::Other)?.allow(
-        head.ip,
-        matches!(op, "start" | "join_server"),
-        Instant::now(),
-    ) {
+    if !limits
+        .lock()
+        .map_err(|_| io::ErrorKind::Other)?
+        .allow(head.ip, op, Instant::now())
+    {
         return reply(conn, "429 Too Many Requests", BUSY);
     }
     if args.len() > 5 || op.len() > 32 || op.is_empty() {
@@ -198,10 +223,10 @@ fn handle(conn: TcpStream, engine: &Mutex<Engine>, limits: &Mutex<Limits>) -> io
 pub fn start(dir: &Path) -> io::Result<Arc<Mutex<Engine>>> {
     let listener = Arc::new(TcpListener::bind(BIND)?);
     let owner = std::fs::read_to_string(dir.join("owner.sha256"))?;
-    let engine = Arc::new(Mutex::new(Engine::open_beta(
-        &dir.join("state/mortcord.secure"),
-        owner.trim(),
-    )?));
+    let mut engine = Engine::open_beta(&dir.join("state/mortcord.secure"), owner.trim())?;
+    engine.enable_files(&dir.join("state").join("attachments"))?;
+    let engine = Arc::new(Mutex::new(engine));
+    Engine::start_file_cleanup(&engine)?;
     let limits = Arc::new(Mutex::new(Limits::default()));
     for _ in 0..6 {
         let (listener, engine, limits) = (listener.clone(), engine.clone(), limits.clone());
@@ -242,12 +267,17 @@ mod tests {
         let now = Instant::now();
         let ip = "192.0.2.10".parse().unwrap();
         for _ in 0..10 {
-            assert!(l.allow(ip, true, now));
+            assert!(l.allow(ip, "start", now));
         }
-        assert!(!l.allow(ip, true, now));
-        assert!(l.allow(ip, false, now));
-        assert!(l.allow("192.0.2.11".parse().unwrap(), true, now));
-        assert!(l.allow(ip, true, now + Duration::from_secs(10)));
+        assert!(!l.allow(ip, "join_server", now));
+        for _ in 0..640 {
+            assert!(l.allow(ip, "file_put", now));
+        }
+        assert!(!l.allow(ip, "file_get", now));
+        assert!(l.allow(ip, "state", now));
+        assert!(l.allow("192.0.2.11".parse().unwrap(), "start", now));
+        assert!(l.allow(ip, "start", now + Duration::from_secs(10)));
+        assert!(l.allow(ip, "file_get", now + Duration::from_secs(10)));
     }
     #[test]
     fn consistent_sha256_hex() {

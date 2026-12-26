@@ -1,0 +1,546 @@
+//! Канал и права проверяет Engine для каждого запроса. Здесь хранятся только
+//! зашифрованные куски и служебный заголовок, без имён файлов и ключей.
+use std::{
+    collections::HashMap,
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+const CHUNK: usize = 32 * 1024;
+const TAG: usize = 16;
+const MIB: usize = 1024 * 1024;
+const MAX_FILE: usize = 5 * MIB;
+const MAX_FILES: usize = 1024;
+const TTL: u64 = 48 * 3600;
+const PARTIAL_TTL: u64 = 15 * 60;
+const HEADER: usize = 72;
+const MAGIC: &[u8; 8] = b"MCFILE01";
+const BASE64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+const BAD: &str = "Некорректный фрагмент вложения";
+const MISSING: &str = "Вложение недоступно или срок хранения истёк";
+const STORAGE: &str = "Не удалось записать вложение";
+const QUOTA: &str = "Лимит временного хранилища исчерпан. Попробуйте позже";
+
+fn valid_id(id: &str) -> bool {
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn number(s: &str) -> Result<usize, &'static str> {
+    if s.len() > 7 || !s.bytes().all(|b| b.is_ascii_digit()) || (s.starts_with('0') && s.len() > 1)
+    {
+        return Err(BAD);
+    }
+    s.parse().map_err(|_| BAD)
+}
+
+fn decode(value: &str, expected: usize) -> Result<Vec<u8>, &'static str> {
+    if value.len() != (8 * expected).div_ceil(6) {
+        return Err(BAD);
+    }
+    let mut bytes = Vec::with_capacity(expected);
+    let (mut bits, mut count) = (0u16, 0);
+    for c in value.bytes() {
+        let n = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'-' => 62,
+            b'_' => 63,
+            _ => return Err(BAD),
+        };
+        bits = bits << 6 | u16::from(n);
+        count += 6;
+        if count >= 8 {
+            count -= 8;
+            bytes.push((bits >> count) as u8);
+        }
+    }
+    if bits & ((1 << count) - 1) != 0 {
+        return Err(BAD);
+    }
+    Ok(bytes)
+}
+
+fn encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity((8 * bytes.len()).div_ceil(6));
+    let (mut bits, mut count) = (0usize, 0);
+    for &byte in bytes {
+        bits = bits << 8 | usize::from(byte);
+        count += 8;
+        while count >= 6 {
+            count -= 6;
+            out.push(BASE64[(bits >> count) & 63] as char);
+        }
+    }
+    if count > 0 {
+        out.push(BASE64[(bits << (6 - count)) & 63] as char);
+    }
+    out
+}
+
+fn linked(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return true;
+        } // точки повторной обработки
+    }
+    meta.is_symlink()
+}
+
+fn regular(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && !linked(&m))
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+struct Entry {
+    channel: u64,
+    id: String,
+    owner: u64,
+    total: usize,
+    created: u64,
+    written: usize,
+}
+
+impl Entry {
+    fn name(channel: u64, id: &str) -> String {
+        format!("mc-{channel}-{id}.mcf")
+    }
+
+    fn header(&self) -> [u8; HEADER] {
+        let mut data = [0; HEADER];
+        data[..8].copy_from_slice(MAGIC);
+        data[8..40].copy_from_slice(self.id.as_bytes());
+        data[40..48].copy_from_slice(&self.channel.to_le_bytes());
+        data[48..56].copy_from_slice(&self.owner.to_le_bytes());
+        data[56..64].copy_from_slice(&(self.total as u64).to_le_bytes());
+        data[64..].copy_from_slice(&self.created.to_le_bytes());
+        data
+    }
+
+    fn size(&self) -> usize {
+        self.total + TAG * self.total.div_ceil(CHUNK)
+    }
+
+    fn expired(&self, time: u64) -> bool {
+        let ttl = if self.written == self.size() {
+            TTL
+        } else {
+            PARTIAL_TTL
+        };
+        time.saturating_sub(self.created) >= ttl
+    }
+
+    fn read(path: &Path) -> Option<Self> {
+        if !regular(path) {
+            return None;
+        }
+        let mut file = File::open(path).ok()?;
+        let mut data = [0; HEADER];
+        file.read_exact(&mut data).ok()?;
+        if &data[..8] != MAGIC {
+            return None;
+        }
+        let value = |start: usize| u64::from_le_bytes(data[start..start + 8].try_into().unwrap());
+        let id = std::str::from_utf8(&data[8..40]).ok()?;
+        let channel = value(40);
+        let total = usize::try_from(value(56)).ok()?;
+        if !valid_id(id)
+            || !(1..=MAX_FILE).contains(&total)
+            || path.file_name()?.to_str()? != Self::name(channel, id)
+        {
+            return None;
+        }
+        let written = usize::try_from(file.metadata().ok()?.len())
+            .ok()?
+            .checked_sub(HEADER)?;
+        let entry = Self {
+            id: id.into(),
+            channel,
+            owner: value(48),
+            total,
+            created: value(64),
+            written,
+        };
+        (written <= entry.size()).then_some(entry)
+    }
+
+    // Никогда не продолжаем запись и не удаляем файл только по его имени.
+    fn checked(&self, path: &Path, append: bool) -> io::Result<File> {
+        if !regular(path) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let mut file = OpenOptions::new().read(true).append(append).open(path)?;
+        let mut header = [0; HEADER];
+        file.read_exact(&mut header)?;
+        if header != self.header() || file.metadata()?.len() != (HEADER + self.written) as u64 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(file)
+    }
+}
+
+pub struct Store {
+    root: PathBuf,
+    entries: HashMap<String, Entry>,
+    rates: HashMap<u64, (Instant, u16)>,
+}
+
+impl Store {
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let parent = path
+            .parent()
+            .ok_or(io::ErrorKind::InvalidInput)?
+            .canonicalize()?;
+        match fs::create_dir(path) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            other => other?,
+        }
+        let meta = fs::symlink_metadata(path)?;
+        let root = path.canonicalize()?;
+        if !meta.is_dir() || linked(&meta) || root.parent() != Some(&parent) {
+            return Err(io::Error::other("Некорректный каталог временных вложений"));
+        }
+        let mut entries = HashMap::new();
+        for item in fs::read_dir(&root)? {
+            let item = item?;
+            let Some(name) = item.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if name.starts_with("mc-")
+                && name.ends_with(".mcf")
+                && let Some(entry) = Entry::read(&item.path())
+            {
+                if entries.len() >= MAX_FILES {
+                    return Err(io::Error::other(QUOTA));
+                }
+                entries.insert(name, entry);
+            }
+        }
+        let mut store = Self {
+            root,
+            entries,
+            rates: HashMap::new(),
+        };
+        store.cleanup();
+        Ok(store)
+    }
+
+    fn root_valid(&self) -> bool {
+        fs::symlink_metadata(&self.root).is_ok_and(|m| m.is_dir() && !linked(&m))
+            && self.root.canonicalize().is_ok_and(|p| p == self.root)
+    }
+
+    pub fn cleanup(&mut self) {
+        self.cleanup_at(now());
+    }
+
+    pub(crate) fn cleanup_at(&mut self, time: u64) {
+        self.rates
+            .retain(|_, (start, _)| start.elapsed().as_secs() < 10);
+        if !self.root_valid() {
+            return;
+        }
+        self.entries.retain(|name, entry| {
+            if !entry.expired(time) {
+                return true;
+            }
+            let path = self.root.join(name);
+            if matches!(fs::symlink_metadata(&path), Err(e) if e.kind() == io::ErrorKind::NotFound)
+            {
+                return false;
+            }
+            entry.checked(&path, false).is_err() || fs::remove_file(path).is_err()
+        });
+    }
+
+    // Резервируем весь размер при первом фрагменте. Нельзя обойти лимит,
+    // начав несколько больших загрузок одновременно.
+    fn reserve(&self, new: &Entry) -> Result<(), &'static str> {
+        let (mut bytes, mut user_bytes, mut user_files, mut partial) = (0, 0, 0, 0);
+        for item in self.entries.values().chain([new]) {
+            bytes += HEADER + item.size();
+            if item.owner == new.owner {
+                user_bytes += HEADER + item.size();
+                user_files += 1;
+                if item.written != item.size() {
+                    partial += 1;
+                }
+            }
+        }
+        if bytes > 128 * MIB
+            || user_bytes > 24 * MIB
+            || self.entries.len() >= MAX_FILES
+            || user_files > 128
+            || partial > 4
+        {
+            return Err(QUOTA);
+        }
+        Ok(())
+    }
+
+    pub fn execute(
+        &mut self,
+        user: u64,
+        channel: u64,
+        op: &str,
+        args: &[&str],
+    ) -> Result<String, &'static str> {
+        let rate = self.rates.entry(user).or_insert((Instant::now(), 0));
+        if rate.0.elapsed() >= Duration::from_secs(10) {
+            *rate = (Instant::now(), 0);
+        }
+        if rate.1 >= 480 {
+            return Err("Много запросов вложений. Подождите 10 секунд");
+        }
+        rate.1 += 1;
+        let [id, index, tail @ ..] = args else {
+            return Err(BAD);
+        };
+        if !valid_id(id) || !self.root_valid() {
+            return Err(BAD);
+        }
+        let index = number(index)?;
+        if index >= MAX_FILE / CHUNK {
+            return Err(BAD);
+        }
+        let offset = index * (CHUNK + TAG);
+        let name = Entry::name(channel, id);
+        let path = self.root.join(&name);
+        let time = now();
+        match (op, tail) {
+            ("file_put", [total, chunk]) => {
+                let total = number(total)?;
+                if !(1..=MAX_FILE).contains(&total) || index * CHUNK >= total {
+                    return Err("Недопустимый размер файла или номер фрагмента");
+                }
+                let data = decode(chunk, (total - index * CHUNK).min(CHUNK) + TAG)?;
+                let mut file = if index == 0 {
+                    if self.entries.contains_key(&name) {
+                        return Err("Вложение уже существует");
+                    }
+                    let entry = Entry {
+                        channel,
+                        id: (*id).into(),
+                        owner: user,
+                        total,
+                        created: time,
+                        written: 0,
+                    };
+                    self.reserve(&entry)?;
+                    let mut file = File::create_new(&path).map_err(|_| STORAGE)?;
+                    file.write_all(&entry.header()).map_err(|_| STORAGE)?;
+                    self.entries.insert(name.clone(), entry);
+                    file
+                } else {
+                    let entry = self.entries.get(&name).ok_or(MISSING)?;
+                    if entry.owner != user
+                        || entry.total != total
+                        || entry.written != offset
+                        || entry.expired(time)
+                    {
+                        return Err(BAD);
+                    }
+                    entry.checked(&path, true).map_err(|_| STORAGE)?
+                };
+                let entry = self.entries.get_mut(&name).ok_or(MISSING)?;
+                if file.write_all(&data).is_err() {
+                    if let Ok(meta) = file.metadata() {
+                        entry.written = (meta.len() as usize).saturating_sub(HEADER);
+                    }
+                    return Err(STORAGE);
+                }
+                entry.written += data.len();
+                if entry.written == entry.size() {
+                    file.sync_data().map_err(|_| STORAGE)?;
+                }
+                Ok("{}".into())
+            }
+            ("file_get", []) => {
+                let entry = self.entries.get(&name).ok_or(MISSING)?;
+                if entry.written != entry.size() || entry.expired(time) || offset >= entry.size() {
+                    return Err(MISSING);
+                }
+                let mut file = entry.checked(&path, false).map_err(|_| MISSING)?;
+                let mut chunk = vec![0; (entry.size() - offset).min(CHUNK + TAG)];
+                file.seek(SeekFrom::Start((HEADER + offset) as u64))
+                    .map_err(|_| MISSING)?;
+                file.read_exact(&mut chunk).map_err(|_| MISSING)?;
+                Ok(format!(r#"{{"chunk":"{}"}}"#, encode(&chunk)))
+            }
+            _ => Err(BAD),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ID: &str = "0123456789abcdef0123456789abcdef";
+
+    fn store(label: &str) -> Store {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("files-{label}-{stamp}"));
+        fs::create_dir(&path).unwrap();
+        Store::open(&path).unwrap()
+    }
+
+    #[test]
+    fn canonical_url_encoding_and_exact_sizes() {
+        assert_eq!(encode(&[0xfb, 0xff]), "-_8");
+        assert_eq!(decode("-_8", 2).unwrap(), [0xfb, 0xff]);
+        for bad in ["-_9", "-_8=", "+/8", "-_", "-界"] {
+            assert!(decode(bad, 2).is_err());
+        }
+        for size in [1, 2, 3, 17, CHUNK + TAG] {
+            let bytes: Vec<_> = (0..size).map(|i| i as u8).collect();
+            assert_eq!(decode(&encode(&bytes), size).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn upload_is_ordered_bound_to_owner_and_resumes_after_restart() {
+        let mut files = store("sequence");
+        let start = encode(&vec![0xfb; CHUNK + TAG]);
+        let tail = encode(&[63; 1 + TAG]);
+        let initial = [ID, "0", "32769", start.as_str()];
+        let last = [ID, "1", "32769", tail.as_str()];
+        assert!(files.execute(7, 8, "file_put", &last).is_err());
+        files.execute(7, 8, "file_put", &initial).unwrap();
+        assert!(files.execute(7, 8, "file_get", &[ID, "0"]).is_err());
+        assert!(files.execute(7, 8, "file_put", &initial).is_err());
+        assert!(files.execute(8, 8, "file_put", &last).is_err());
+        assert!(files.execute(7, 9, "file_put", &last).is_err());
+        files = Store::open(&files.root).unwrap();
+        files.execute(7, 8, "file_put", &last).unwrap();
+        assert!(files.execute(7, 8, "file_put", &last).is_err());
+        assert!(files.execute(7, 9, "file_get", &[ID, "0"]).is_err());
+        files = Store::open(&files.root).unwrap();
+        for (index, data) in [("0", start), ("1", tail)] {
+            assert_eq!(
+                files.execute(8, 8, "file_get", &[ID, index]).unwrap(),
+                format!(r#"{{"chunk":"{data}"}}"#)
+            );
+        }
+        assert!(files.execute(8, 8, "file_get", &[ID, "2"]).is_err());
+        files.cleanup_at(u64::MAX);
+        fs::remove_dir(files.root).unwrap();
+    }
+
+    #[test]
+    fn cleanup_skips_non_owned_files_and_expires_partial_uploads_first() {
+        let mut files = store("expiry");
+        let partial = "1".repeat(32);
+        let unrelated = files.root.join(Entry::name(8, &"2".repeat(32)));
+        File::create_new(&unrelated)
+            .unwrap()
+            .write_all(b"other")
+            .unwrap();
+        files
+            .execute(7, 8, "file_put", &[ID, "0", "1", &encode(&[3; 17])])
+            .unwrap();
+        files
+            .execute(
+                7,
+                8,
+                "file_put",
+                &[&partial, "0", "32769", &encode(&vec![0; CHUNK + TAG])],
+            )
+            .unwrap();
+        files = Store::open(&files.root).unwrap();
+        assert_eq!(files.entries.len(), 2);
+        let created = files.entries[&Entry::name(8, ID)].created;
+        files.cleanup_at(now() + PARTIAL_TTL);
+        assert_eq!(files.entries.len(), 1);
+        files.cleanup_at(created + TTL - 1);
+        files.execute(7, 8, "file_get", &[ID, "0"]).unwrap();
+        files.cleanup_at(created + TTL);
+        assert!(files.entries.is_empty());
+        assert_eq!(fs::read(&unrelated).unwrap(), b"other");
+        fs::remove_file(unrelated).unwrap();
+        fs::remove_dir(files.root).unwrap();
+    }
+
+    #[test]
+    fn invalid_arguments_do_not_create_paths_and_transfers_are_rate_limited() {
+        let mut files = store("validation");
+        let chunk = encode(&[0; 17]);
+        for args in [
+            ["../other", "0", "1", chunk.as_str()],
+            [&ID.to_uppercase(), "0", "1", &chunk],
+            [ID, "01", "1", &chunk],
+            [ID, "0", "0", &chunk],
+            [ID, "0", "5242881", &chunk],
+            [ID, "0", "1", "invalid"],
+        ] {
+            assert!(files.execute(7, 8, "file_put", &args).is_err());
+        }
+        assert!(fs::read_dir(&files.root).unwrap().next().is_none());
+        files.rates.insert(7, (Instant::now(), 480));
+        assert!(
+            files
+                .execute(7, 8, "file_put", &[ID, "0", "1", &chunk])
+                .is_err()
+        );
+        files.rates.get_mut(&7).unwrap().0 -= Duration::from_secs(10);
+        files
+            .execute(7, 8, "file_put", &[ID, "0", "1", &chunk])
+            .unwrap();
+        files.cleanup_at(u64::MAX);
+        fs::remove_dir(files.root).unwrap();
+    }
+
+    #[test]
+    fn quota_counts_reserved_bytes_and_small_files() {
+        let mut files = store("quota");
+        let record = |owner: u64, total: usize| Entry {
+            id: ID.into(),
+            channel: 8,
+            owner,
+            total,
+            created: now(),
+            written: 0,
+        };
+        for n in 0..4 {
+            files.entries.insert(n.to_string(), record(7, MAX_FILE));
+        }
+        assert_eq!(files.reserve(&record(7, MAX_FILE)), Err(QUOTA));
+        assert_eq!(files.reserve(&record(7, 1)), Err(QUOTA));
+        assert!(files.reserve(&record(8, MAX_FILE)).is_ok());
+        for n in 4..25 {
+            files
+                .entries
+                .insert(n.to_string(), record(n + 100, MAX_FILE));
+        }
+        assert_eq!(files.reserve(&record(8, MAX_FILE)), Err(QUOTA));
+        files.entries.clear();
+        for n in 0..MAX_FILES {
+            let mut item = record((n / 128) as u64 + 7, 1);
+            item.written = item.size();
+            files.entries.insert(n.to_string(), item);
+            if n == 127 {
+                assert_eq!(files.reserve(&record(7, 1)), Err(QUOTA));
+            }
+        }
+        assert_eq!(files.reserve(&record(100, 1)), Err(QUOTA));
+        fs::remove_dir(files.root).unwrap();
+    }
+}

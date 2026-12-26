@@ -11,7 +11,7 @@ const range=(id,label,min,max)=>`<div class="mic-range"><label for="mic${id}">${
     <output for="mic${id}" id="read${id}"></output>
     <input id="mic${id}" type="range" min="${min}" max="${max}" step="1"></div>`
 
-export function audioControls(voice,dialog,modal,notify) {
+export function audioControls(voice,dialog,modal,notify,network=()=>false) {
   const mic=voice.mic
   const native=window.chrome?.webview
   let capturing=false, localDown=false, nativeDown=false, registered='', timeout, display
@@ -48,7 +48,7 @@ export function audioControls(voice,dialog,modal,notify) {
     const label=muted?'Микрофон выключен':mic.transmitting?'Передача голоса':
       s.mode==='ptt'?'Удерживайте '+keyLabel(s.key):s.mode==='voice'?'Активация голосом':'Микрофон включён'
     if(row.textContent!==label) row.textContent=label
-    row.classList.toggle('speaking',!muted && mic.transmitting)
+    row.classList.toggle('speaking',!muted && mic.speaking)
   }
   // In background only Windows reports the state of the selected non-text key.
   // Expire a stale press if the host stops reporting while the window is hidden.
@@ -186,6 +186,7 @@ export function audioControls(voice,dialog,modal,notify) {
       </section>
       ${range('Gain','Усиление',0,200)}
       <div class="mic-filters">${toggle('Noise','Подавление шума')}${toggle('Echo','Устранение эха')}${toggle('Agc','Автогромкость')}</div>
+      ${network()?'<small>В звонке звук идёт напрямую. Ваш IP виден собеседникам и Google STUN.</small>':''}
       <div id="micError" role="alert"></div>
       <footer><button id="micReset">Сбросить</button><button class="primary" data-action="close">Готово</button></footer>
     </section>`)
