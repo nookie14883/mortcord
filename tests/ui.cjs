@@ -166,7 +166,9 @@ async function main() {
     }
     await setRole('admin')
     await channel(peer,'редакция').waitFor()
-    await max.getByText('Админ').waitFor()
+    const admins=page.locator('#people [data-role="admin"]')
+    await admins.locator('h3').filter({hasText:'Админ'}).waitFor()
+    await admins.locator('.member').filter({hasText:'Макс'}).waitFor()
 
     const first = 'Вчера наконец сняли северное сияние. Посмотрим материал вместе?'
     await send(peer,first)

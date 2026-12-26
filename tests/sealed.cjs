@@ -26,6 +26,27 @@ async function open(ring,text,id=2,channel=7,author=12) {
   return message.text
 }
 
+async function magic(keyring,ticket,owner,history,plain) {
+  const master=randomKey()
+  const guest=await keyring(master,'magic.')
+  const request=await ticket(), other=await ticket()
+  assert.match(request.pub,/^04[0-9a-f]{128}$/)
+  assert.equal(request.privateKey.extractable,false)
+  assert.notEqual(request.pub,other.pub)
+  const grant=await owner.grant(2,17,request.pub)
+  await assert.rejects(guest.receive(2,17,other,grant))
+  await assert.rejects(guest.receive(2,18,request,grant))
+  await assert.rejects(guest.receive(3,17,request,grant))
+  assert.match(await open(guest,history),/Нет ключа/)
+  assert.ok(!storage.has('magic.sealed.v1'))
+
+  await guest.receive(2,17,request,grant)
+  assert.equal(await open(guest,history),plain)
+  const reopened=await keyring(master,'magic.')
+  assert.equal(await open(reopened,history),plain)
+  assert.equal(await open(owner,await reopened.seal(2,7,17,'Ответ'),2,7,17),'Ответ')
+}
+
 async function desktopKeys(keyring,identity) {
   const prefix='mortcord.1.', slot=prefix+'sealed.v1', master=randomKey()
   const legacy=await keyring(master,prefix)
@@ -225,7 +246,7 @@ async function protocol() {
 
 async function main() {
   await protocol()
-  const {keyring,parseInvite,inviteLink} = await webModule('sealed.js')
+  const {keyring,parseInvite,inviteLink,ticket} = await webModule('sealed.js')
   const {identity,prepareAvatar} = await webModule('profile.js')
   const master = randomKey()
   const code = randomBytes(16).toString('hex')
@@ -238,6 +259,15 @@ async function main() {
   assert.ok(invite==='mortcord://join/#'+code+'.'+accepted.key)
   assert.deepEqual(b.parse(code+'.'+accepted.key),accepted)
   assert.deepEqual(b.parse(invite.toUpperCase()),accepted)
+  const api='https://chat.example.invalid/mortcord/v1'
+  const link=api+'#join/'+code+'.'+accepted.key
+  assert.deepEqual(parseInvite(link,true,api),accepted)
+  assert.deepEqual(parseInvite(invite,true,api),accepted)
+  for(const wrong of [link.replace('chat.','other.'),link.replace('.invalid/','.invalid.example/'),
+    link.replace('https:','http:'),link.replace('v1#','v2#')]) {
+    assert.throws(()=>parseInvite(wrong,true,api),/приглашение/)
+  }
+  assert.throws(()=>parseInvite(link,false,api),/приглашение/)
   assert.equal(parseInvite(inviteLink(code),false).code,code)
   assert.equal(parseInvite(code,false).code,code)
   assert.throws(()=>parseInvite(invite,false))
@@ -247,6 +277,7 @@ async function main() {
   }
   const plain = 'Привет, 雪 🧊\n<img src=x onerror="test()"> & <script>тест</script>'
   const sealed = await a.seal(2,7,12,plain)
+  await magic(keyring,ticket,a,sealed,plain)
   assert.ok(/^mc1\.[A-Za-z0-9+/]+=*$/.test(sealed) && !sealed.includes(plain))
   assert.ok(sealed !== await a.seal(2,7,12,plain))
   await b.read({me:null})
@@ -313,6 +344,6 @@ async function main() {
   await desktopKeys(keyring,identity)
   await avatars(prepareAvatar)
   await attachments()
-  console.log('OK: формат и лимиты ответов, ключи, профиль, миниатюры, вложения, Unicode, AAD и лимиты текста')
+  console.log('OK: формат ответов, приглашения, Магия, ключи, профиль, миниатюры, вложения, Unicode, AAD и лимиты текста')
 }
 main().catch(e=>{console.error(e.message);process.exitCode=1})

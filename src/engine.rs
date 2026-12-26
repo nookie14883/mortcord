@@ -1,9 +1,14 @@
+#[cfg(test)]
+mod channel_tests;
+mod channels;
+mod magic;
 use crate::{
     files::Store,
     quote,
     roles::{Permission as P, Role, Roles},
     voice::Voice,
 };
+use channels::{ChannelRules, Sections};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     fmt::Write as _,
@@ -49,7 +54,10 @@ impl Beta {
     fn admit(&mut self, user: u64, op: &str) -> Result<(), String> {
         let class = match op {
             "role" => "role",
-            "role_save" | "role_delete" | "kick" | "mute" | "disconnect" => "moderation",
+            "role_save" | "role_delete" | "role_restore" | "kick" | "mute" | "disconnect" => {
+                "moderation"
+            }
+            "channel_save" | "channel_delete" | "section_save" | "section_delete" => "channels",
             "avatar" | "user_avatar" => "avatar",
             _ => "other",
         };
@@ -65,6 +73,7 @@ impl Beta {
         if writes.len() >= 60
             || (class == "role" && count >= 10)
             || (class == "moderation" && count >= 20)
+            || (class == "channels" && count >= 40)
             || (class == "avatar" && count >= 3)
         {
             return Err("Слишком много изменений. Повторите через минуту".into());
@@ -108,10 +117,13 @@ struct Server {
     avatar: Option<String>,
     archived_for: Option<u64>,
     left_guests: BTreeSet<u64>,
+    left_unassigned: BTreeSet<u64>,
     members: BTreeMap<u64, Role>,
     roles: Roles,
     mutes: BTreeMap<u64, Mutes>,
     channels: Vec<Channel>,
+    sections: Sections,
+    magic: Option<u64>,
 }
 
 impl Server {
@@ -124,10 +136,13 @@ impl Server {
             avatar: None,
             archived_for: None,
             left_guests: BTreeSet::new(),
+            left_unassigned: BTreeSet::new(),
             members: BTreeMap::from([(owner, Role::Owner)]),
             roles: Roles::default(),
             mutes: BTreeMap::new(),
             channels,
+            sections: Sections::default(),
+            magic: None,
         }
     }
 
@@ -162,7 +177,11 @@ impl Server {
     fn depart(&mut self, user: u64) {
         // Повторный вход не должен возвращать привилегии или снимать запреты.
         // Муты хранятся отдельно, в том числе для вышедших профилей.
-        if !self.has(user, P::Write) || !self.has(user, P::Voice) {
+        let limited = !self.has(user, P::Write) || !self.has(user, P::Voice);
+        let next = if limited { Role::Guest } else { Role::Member };
+        if self.role(user) == Some(Role::Unassigned) || self.gains_channel_on_return(user, next) {
+            self.left_unassigned.insert(user);
+        } else if limited {
             self.left_guests.insert(user);
         }
         self.invites
@@ -222,7 +241,8 @@ struct Channel {
     id: u64,
     name: String,
     voice: bool,
-    private: bool,
+    section: u64,
+    rules: ChannelRules,
     messages: VecDeque<Message>,
 }
 
@@ -266,23 +286,25 @@ impl Channel {
             id,
             name: name.into(),
             voice,
-            private,
+            section: 0,
+            rules: ChannelRules::legacy(private),
             messages: VecDeque::new(),
         }
     }
 
-    fn visible(&self, private_access: bool) -> bool {
-        !self.private || private_access
-    }
-
-    fn write_json(&self, out: &mut String, me: u64, skip: usize) {
+    fn write_json(&self, out: &mut String, server: &Server, me: u64, skip: usize) {
         write!(
             out,
-            r#"{{"id":{},"name":{},"kind":"{}","private":{},"messages":["#,
+            r#"{{"id":{},"name":{},"kind":"{}","private":{},"section":{},"visibleRoles":{},"useRoles":{},"canUse":{},"canManage":{},"messages":["#,
             self.id,
             quote(&self.name),
             if self.voice { "voice" } else { "text" },
-            self.private
+            self.rules.private(),
+            self.section,
+            self.rules.view.json(),
+            self.rules.use_roles.json(),
+            server.can_use(me, self),
+            server.can_manage(me, self)
         )
         .unwrap();
         for (index, message) in self.messages.iter().skip(skip).enumerate() {
@@ -310,6 +332,7 @@ fn check_fields(op: &str, args: &[&str]) -> Result<(), String> {
             ("avatar", 1) => 60 * 1024,
             ("user_avatar", 0) => PROFILE_AVATAR,
             ("send", 1) => BETA_MESSAGE_BYTES,
+            ("channel_save", 4) => 1024,
             ("file_put", 4) => 44 * 1024,
             ("voice_signal", 2) | ("voice_media", 3) => 16 * 1024,
             _ => 256,
@@ -466,6 +489,12 @@ impl Journal {
     }
 }
 
+struct SnapshotBudget {
+    skip: HashMap<u64, usize>,
+    portraits: BTreeSet<u64>,
+    server_avatars: BTreeSet<u64>,
+}
+
 pub struct Engine {
     beta: Option<Beta>,
     files: Option<Store>,
@@ -476,6 +505,7 @@ pub struct Engine {
     next_channel: u64,
     next_message: u64,
     voice: Voice,
+    magic: magic::Matches,
     journal: Journal,
 }
 
@@ -491,6 +521,7 @@ impl Engine {
             next_channel: 8,
             next_message: FIRST_MESSAGE,
             voice: Voice::default(),
+            magic: magic::Matches::default(),
             journal: Journal::default(),
         }
     }
@@ -603,11 +634,11 @@ impl Engine {
             if engine.journal.protected {
                 line = crate::privacy::decode_record(&line)?;
             }
-            // Максимум три поля записи и четыре аргумента команды.
+            // Максимум три поля записи и пять аргументов команды.
             let fields: Vec<_> = line
                 .strip_suffix('\n')
                 .ok_or_else(invalid)?
-                .splitn(8, '\t')
+                .splitn(9, '\t')
                 .map(|s| {
                     s.replace("%0A", "\n")
                         .replace("%0D", "\r")
@@ -708,7 +739,21 @@ impl Engine {
                 let session = args.first().map(|value| id(value)).transpose()?;
                 Ok(self.state(me, session, time))
             }
-            ("voice_leave", [] | [_]) => self.voice.execute(me, op, args),
+            ("voice_leave", [] | [_]) | ("voice_status", [_, _]) => {
+                self.voice.execute(me, op, args)
+            }
+            ("magic_seek", [key]) => self.seek_magic(me, key),
+            ("magic_grant", [session, target, key, envelope]) => {
+                self.grant_magic(me, id(session)?, id(target)?, key, envelope)
+            }
+            ("magic_join", [key]) => self.join_magic(me, key, time),
+            ("magic_admit" | "magic_grant" | "magic_seek" | "magic_join", _) => Err(INVALID.into()),
+            ("voice_join", [channel, "v4", key]) => {
+                let channel = id(channel)?;
+                let (i, _) = self.allowed(me, channel, ChannelAccess::JoinVoice)?;
+                self.voice
+                    .join_v4(me, channel, self.servers[i].muted(me).voice, key)
+            }
             ("voice_join", [channel] | [channel, "v2"] | [channel, "v3", _]) => {
                 let (i, _) = self.allowed(me, id(channel)?, ChannelAccess::JoinVoice)?;
                 let muted = self.servers[i].muted(me).voice;
@@ -728,9 +773,9 @@ impl Engine {
                 let (i, j) = self.allowed(me, id(channel)?, ChannelAccess::JoinVoice)?;
                 let server = &self.servers[i];
                 self.voice.media(me, args, |uid| {
-                    (server.has(uid, P::Voice)
-                        && server.channels[j].visible(server.has(uid, P::Private)))
-                    .then(|| server.muted(uid).voice)
+                    server
+                        .can_use(uid, &server.channels[j])
+                        .then(|| server.muted(uid).voice)
                 })
             }
             ("voice_media" | "voice_fallback", _) => Err(INVALID.into()),
@@ -785,23 +830,20 @@ impl Engine {
     ) -> Result<(usize, usize), String> {
         let voice = matches!(access, ChannelAccess::ViewVoice | ChannelAccess::JoinVoice);
         for (i, server) in self.servers.iter().enumerate() {
-            let Some(role) = server.role(user) else {
-                continue;
-            };
-            let permitted = match access {
-                ChannelAccess::ReadText | ChannelAccess::ViewVoice => true,
-                ChannelAccess::WriteText => {
-                    server.roles.allows(role, P::Write) && !server.muted(user).text
-                }
-                ChannelAccess::JoinVoice => server.roles.allows(role, P::Voice),
-            };
-            if !permitted {
+            if !server.members.contains_key(&user) {
                 continue;
             }
             if let Some(j) = server.channels.iter().position(|c| {
                 c.id == channel
                     && c.voice == voice
-                    && c.visible(server.roles.allows(role, P::Private))
+                    && match access {
+                        ChannelAccess::ReadText | ChannelAccess::ViewVoice => {
+                            server.can_view(user, c)
+                        }
+                        ChannelAccess::WriteText | ChannelAccess::JoinVoice => {
+                            server.can_use(user, c)
+                        }
+                    }
             }) {
                 return Ok((i, j));
             }
@@ -881,6 +923,10 @@ impl Engine {
             return Err(DENIED.into());
         }
         match (e.op, e.args) {
+            ("magic_set", [server, channel]) => return self.set_magic(&e, id(server)?, channel),
+            ("magic_admit", [server, channel]) => {
+                return self.admit_magic(&e, id(server)?, id(channel)?);
+            }
             ("beta_start", [token, _] | [token, _, _]) if me == 0 && self.beta.is_some() => {
                 if let Some(&profile) = self.profiles.get(*token)
                     && let Some(code) = e.args.get(2)
@@ -936,8 +982,10 @@ impl Engine {
                     },
                 );
                 if let Some(index) = invited {
-                    self.servers[index].members.insert(id, Role::Member);
-                    self.servers[index].claim(e.args[2], id, e.time);
+                    let server = &mut self.servers[index];
+                    let role = server.join_role(id);
+                    server.members.insert(id, role);
+                    server.claim(e.args[2], id, e.time);
                 }
             }
             ("register", [token]) | ("start", [token, _]) if me == 0 && self.beta.is_none() => {
@@ -1086,14 +1134,10 @@ impl Engine {
             ("join_server", [code]) if me != 0 => {
                 let index = self.invitation(code, e.time, me)?;
                 let server = &mut self.servers[index];
-                if let std::collections::btree_map::Entry::Vacant(slot) = server.members.entry(me) {
+                if !server.members.contains_key(&me) {
                     self.journal.append(&e)?;
-                    let role = if server.left_guests.remove(&me) {
-                        Role::Guest
-                    } else {
-                        Role::Member
-                    };
-                    slot.insert(role);
+                    let role = server.join_role(me);
+                    server.members.insert(me, role);
                     server.claim(code, me, e.time);
                 }
                 return Ok(response(server.id));
@@ -1128,6 +1172,9 @@ impl Engine {
                 if role == Role::Owner {
                     server.invites.clear();
                 }
+                if new_owner.is_some() || server.archived_for.is_some() {
+                    server.magic = None;
+                }
                 server.depart(me);
                 self.check_voice(me);
                 if let Some(target) = new_owner {
@@ -1146,6 +1193,8 @@ impl Engine {
                 server.archived_for = None;
                 return Ok(response(server_id));
             }
+            ("section_save" | "section_delete", _) => return self.section_change(e),
+            ("channel_save" | "channel_delete", _) => return self.channel_change(e),
             ("create_channel", [server, kind, value, private]) => {
                 let server = id(server)?;
                 let server = self
@@ -1257,23 +1306,47 @@ impl Engine {
                 }
                 return Ok(format!(r#"{{"id":"{}"}}"#, role.id()));
             }
-            ("role_delete", [server, role]) => {
+            ("role_delete" | "role_restore", [server, role]) => {
                 let server = id(server)?;
                 let server = self
                     .servers
                     .iter_mut()
                     .find(|s| s.id == server && s.owned_by(me))
                     .ok_or(DENIED)?;
+                if e.op == "role_restore" {
+                    // Возвращаем только определение, без назначений и списков каналов.
+                    let (updated, role) = server.roles.restored(role)?;
+                    self.journal.append(&e)?;
+                    server.roles = updated;
+                    return Ok(format!(r#"{{"id":"{}"}}"#, role.id()));
+                }
                 let role = server
                     .roles
                     .parse(role)
-                    .filter(|r| r.custom())
+                    .filter(|&r| server.roles.can_delete(Role::Owner, r))
                     .ok_or("Нельзя удалить эту роль")?;
-                if server.members.values().any(|&r| r == role) {
-                    return Err("Сначала переназначьте роль участникам".into());
-                }
                 self.journal.append(&e)?;
                 server.roles.remove(role);
+                if role == Role::Member {
+                    server.magic = None;
+                } else if role == Role::Guest {
+                    server.left_unassigned.append(&mut server.left_guests);
+                }
+                for c in &mut server.channels {
+                    c.rules.remove(role);
+                }
+                for (&user, r) in &mut server.members {
+                    if *r == role {
+                        *r = Role::Unassigned;
+                        if self
+                            .voice
+                            .active(user)
+                            .is_some_and(|id| server.channels.iter().any(|c| c.id == id))
+                        {
+                            self.voice.leave(user);
+                        }
+                    }
+                }
             }
             ("role", [server, target, role]) => {
                 let server = id(server)?;
@@ -1308,6 +1381,7 @@ impl Engine {
                     .ok_or(DENIED)?;
                 self.journal.append(&e)?;
                 server.depart(target);
+                self.magic.excluded.insert((server.id, target));
                 self.check_voice(target);
             }
             ("mute", [server, target, kind, value]) => {
@@ -1349,26 +1423,38 @@ impl Engine {
     // без аватаров и архив. Метаданные каналов, ролей и участников считаем отдельно.
     // В строке mc1 нет экранирования. Из 320 байт на поля и 4 реакции
     // две кавычки уже учтены в text_json.
-    fn beta_history(&self, me: u64) -> (HashMap<u64, usize>, BTreeSet<u64>) {
+    fn beta_history(&self, me: u64) -> SnapshotBudget {
         let mut budget = BETA_STATE_BYTES - 152 * 1024;
         let mut members = BTreeSet::new();
         let mut channels = Vec::new();
+        let mut avatars = Vec::new();
         for server in &self.servers {
-            let Some(role) = server.role(me) else {
+            if server.role(me).is_none() {
                 continue;
-            };
-            let metadata = 512
+            }
+            let metadata = 640
                 + server.roles.json_budget()
-                + server.members.len() * 140
-                + server.channels.len() * 288
+                + server.members.len() * 160
+                + server.channel_budget()
                 + server.invites.len().min(MAX_INVITES) * 96;
-            budget =
-                budget.saturating_sub(metadata + server.avatar.as_ref().map_or(0, String::len));
+            budget = budget.saturating_sub(metadata);
+            if let Some(avatar) = &server.avatar {
+                avatars.push((server.id, avatar.len()));
+            }
             members.extend(server.members.keys().copied());
             for c in &server.channels {
-                if c.visible(server.roles.allows(role, P::Private)) && !c.messages.is_empty() {
+                if server.can_view(me, c) && !c.messages.is_empty() {
                     channels.push((c, 0usize));
                 }
+            }
+        }
+        // Сначала учитываем обязательные метаданные всех серверов, включая
+        // списки доступа. Картинки пропускаем, если они вытеснят историю.
+        let mut server_avatars = BTreeSet::new();
+        for (id, len) in avatars {
+            if budget >= 200 * 1024 + len {
+                budget -= len;
+                server_avatars.insert(id);
             }
         }
         // Свой аватар отдаём первым. В предельном состоянии оставляем место для сообщений.
@@ -1406,7 +1492,11 @@ impl Engine {
             .into_iter()
             .map(|(c, kept)| (c.id, c.messages.len() - kept))
             .collect();
-        (history, portraits)
+        SnapshotBudget {
+            skip: history,
+            portraits,
+            server_avatars,
+        }
     }
 
     fn state(&mut self, me: u64, session: Option<u64>, now: u64) -> String {
@@ -1441,6 +1531,11 @@ impl Engine {
             let avatar = s
                 .avatar
                 .as_deref()
+                .filter(|_| {
+                    history
+                        .as_ref()
+                        .is_none_or(|h| h.server_avatars.contains(&s.id))
+                })
                 .map(quote)
                 .unwrap_or_else(|| "null".into());
             let members = s
@@ -1450,8 +1545,10 @@ impl Engine {
                     shared.insert(id);
                     known.insert(id);
                     let muted = s.muted(id);
-                    format!(r#"{{"id":{id},"role":"{}","voiceMuted":{},"textMuted":{},"canKick":{},"canMute":{},"canAssign":{}}}"#,
-                        member.id(), muted.voice, muted.text, s.can_act(me,id,P::Kick), s.can_act(me,id,P::Mute), s.roles.can_assign(role,member))
+                    // До 0.9 клиент знает только прежние ID ролей.
+                    let (key,base) = if member==Role::Unassigned { (Role::Guest, r#","unassigned":true"#) } else {(member,"")};
+                    format!(r#"{{"id":{id},"role":"{}"{base},"voiceMuted":{},"textMuted":{},"canKick":{},"canMute":{},"canAssign":{}}}"#,
+                        key.id(), muted.voice, muted.text, s.can_act(me,id,P::Kick), s.can_act(me,id,P::Mute), s.roles.can_assign(role,member))
                 })
                 .collect::<Vec<_>>()
                 .join(",");
@@ -1460,14 +1557,16 @@ impl Engine {
             }
             write!(
                 servers,
-                r#"{{"id":{},"name":{},"avatar":{avatar},"invites":[{invites}],"roles":[{}],"members":[{members}],"channels":["#,
+                r#"{{"id":{},"name":{},"avatar":{avatar},"invites":[{invites}],"roles":[{}],"baseRole":{},"members":[{members}],"sections":[{}],"magic":{},"channels":["#,
                 s.id,
                 quote(&s.name),
-                s.roles.json(role)
+                s.roles.json(role),
+                s.roles.base_json(role),
+                s.section_json(me),
+                s.magic.map_or_else(||"null".to_owned(),|id|id.to_string())
             )
             .unwrap();
-            let private = s.roles.allows(role, P::Private);
-            for (index, c) in s.channels.iter().filter(|c| c.visible(private)).enumerate() {
+            for (index, c) in s.channels.iter().filter(|c| s.can_view(me, c)).enumerate() {
                 if index != 0 {
                     servers.push(',');
                 }
@@ -1476,11 +1575,11 @@ impl Engine {
                 }
                 let skip = history
                     .as_ref()
-                    .and_then(|(h, _)| h.get(&c.id))
+                    .and_then(|h| h.skip.get(&c.id))
                     .copied()
                     .unwrap_or(0);
                 known.extend(c.messages.iter().skip(skip).map(|m| m.author));
-                c.write_json(&mut servers, me, skip);
+                c.write_json(&mut servers, s, me, skip);
             }
             servers.push_str("]}");
         }
@@ -1493,7 +1592,7 @@ impl Engine {
                     .as_deref()
                     .filter(|_| {
                         shared.contains(&id)
-                            && history.as_ref().is_none_or(|(_, ids)| ids.contains(&id))
+                            && history.as_ref().is_none_or(|h| h.portraits.contains(&id))
                     })
                     .map(quote)
                     .unwrap_or_else(|| "null".into());
@@ -1509,6 +1608,7 @@ impl Engine {
             .collect::<Vec<_>>()
             .join(",");
         let voice = self.voice.state(me, &visible, session);
+        let matches = self.magic_requests(me, session);
         let needs_name = if self.users[&me].needs_name {
             r#","needsName":true"#
         } else {
@@ -1524,7 +1624,7 @@ impl Engine {
             String::with_capacity(users.len() + servers.len() + archived.len() + voice.len() + 160);
         write!(
             state,
-            r#"{{"me":{me}{needs_name}{create},"users":[{users}],"servers":[{servers}],"archived":[{archived}],"voice":{voice}}}"#
+            r#"{{"me":{me}{needs_name}{create}{matches},"users":[{users}],"servers":[{servers}],"archived":[{archived}],"voice":{voice}}}"#
         )
         .unwrap();
         state
@@ -1535,12 +1635,12 @@ impl Engine {
 mod tests {
     use super::*;
 
-    const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    const CODE: &str = "1234567890abcdef1234567890abcdef";
-    const FRAME: &str = "mc1.0123456789abcdef.0123456789abcdef012345+/_=-";
+    pub(super) const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    pub(super) const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    pub(super) const CODE: &str = "1234567890abcdef1234567890abcdef";
+    pub(super) const FRAME: &str = "mc1.0123456789abcdef.0123456789abcdef012345+/_=-";
 
-    const C: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    pub(super) const C: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 
     fn profiles() -> Engine {
         let mut engine = Engine::empty();
@@ -1549,7 +1649,7 @@ mod tests {
         engine
     }
 
-    fn setup() -> Engine {
+    pub(super) fn setup() -> Engine {
         let mut e = profiles();
         e.execute(A, "create_server", &["Команда"]).unwrap();
         e.execute(A, "invite", &["2", CODE]).unwrap();
@@ -1873,7 +1973,7 @@ mod tests {
         );
     }
 
-    fn beta() -> Engine {
+    pub(super) fn beta() -> Engine {
         let mut e = Engine::empty();
         e.beta = Some(Beta {
             owner_key: A.into(),
@@ -1928,15 +2028,16 @@ mod tests {
         e.execute(A, "react", &["8", "7", "🔥"]).unwrap();
         for me in [7, 8] {
             let mut out = String::new();
-            e.servers[0].channels[0].write_json(&mut out, me, 1);
+            e.servers[0].channels[0].write_json(&mut out, &e.servers[0], me, 1);
             assert_eq!(
                 out,
                 format!(
                     concat!(
-                        r#"{{"id":8,"name":"общий","kind":"text","private":false,"messages":["#,
+                        r#"{{"id":8,"name":"общий","kind":"text","private":false,"section":0,"visibleRoles":null,"useRoles":null,"canUse":true,"canManage":{},"messages":["#,
                         r#"{{"id":7,"author":7,"text":{},"time":123,"reactions":["#,
                         r#"{{"emoji":"🔥","count":1,"mine":{}}},{{"emoji":"👀","count":1,"mine":{}}}]}}]}}"#
                     ),
+                    me == 7,
                     quote(text),
                     me == 7,
                     me == 8
@@ -2095,6 +2196,36 @@ mod tests {
                 server
                     .members
                     .insert(FIRST_USER + n as u64, Role::Custom(12));
+            }
+        }
+        let state = e.execute(A, "state", &[]).unwrap();
+        assert!(state.len() + 128 * 1024 <= BETA_STATE_BYTES);
+        assert!(state.contains("mc1.new."));
+        // Заполняем все списки ролей и разделы, оставляя один общий чат.
+        let all = "admin,moderator,member,guest,r1,r2,r3,r4,r5,r6,r7,r8,r9,r10,r11,r12";
+        let rules = format!("{all};{all}");
+        for i in 0..e.servers.len() {
+            let server = e.servers[i].id.to_string();
+            for n in 1..=12 {
+                let title = format!("{}{:02}", "🦀".repeat(46), n);
+                e.change(Entry {
+                    actor: 7,
+                    time: 1,
+                    op: "section_save",
+                    args: &[&server, "", &title],
+                })
+                .unwrap();
+            }
+            for n in 1..BETA_CHANNELS {
+                let channel = e.servers[i].channels[n].id.to_string();
+                let title = format!("{}{:02}", "🦀".repeat(46), n);
+                e.change(Entry {
+                    actor: 7,
+                    time: 1,
+                    op: "channel_save",
+                    args: &[&server, &channel, &title, "12", &rules],
+                })
+                .unwrap();
             }
         }
         let state = e.execute(A, "state", &[]).unwrap();
@@ -2277,7 +2408,7 @@ mod tests {
                 r#"{"id":"r1"}"#
             );
             e.execute(A, "role", &["2", "8", "r1"]).unwrap();
-            assert!(e.execute(A, "role_delete", &["2", "r1"]).is_err());
+            assert!(e.execute(B, "role_delete", &["2", "r1"]).is_err());
             assert!(
                 e.execute(B, "role_save", &["2", "r1", "Изменена", ""])
                     .is_err()
@@ -2948,7 +3079,7 @@ mod tests {
         assert!(e.execute(A, "react", &["8", "6", "🔥"]).is_err());
     }
 
-    fn temp_journal(ext: &str) -> std::path::PathBuf {
+    pub(super) fn temp_journal(ext: &str) -> std::path::PathBuf {
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()

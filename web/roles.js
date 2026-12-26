@@ -4,7 +4,7 @@ const permissions = [
   ['write','Сообщения, файлы и реакции','chat'],
   ['voice','Голосовые каналы','volume'],
   ['private','Доступ к закрытым каналам','lock'],
-  ['channels','Создание каналов','hash'],
+  ['channels','Настройка каналов и разделов','hash'],
   ['avatar','Аватар сервера','image'],
   ['invite','Создание и отзыв приглашений','invite'],
   ['mute','Мут голоса и чата','muted'],
@@ -32,6 +32,7 @@ export function roleControls({context,dialog,modal,avatar,escape,api,refresh,not
     if(!server.roles) return modal('Роли и права','<p>Дождитесь обновления службы Mortcord.</p>')
     const owner=me.role==='owner'
     const custom=server.roles.filter(r=>r.custom)
+    const removed=owner && server.sections?Object.keys(systemNames).filter(id=>id!=='owner'&&!roleOf(server,id)):[]
     const row=r=>{
       const count=server.members.filter(m=>m.role===r.id).length
       return `<button type="button" class="row role-row" data-action="editRole" data-id="${r.id}">
@@ -42,6 +43,8 @@ export function roleControls({context,dialog,modal,avatar,escape,api,refresh,not
       ${owner && custom.length<12?`<button class="primary" data-action="newRole">${icon('plus',18)}Создать роль</button>`:''}
       ${custom.length?`<h3>Свои роли</h3>${custom.map(row).join('')}`:''}
       <h3>Стандартные</h3>${server.roles.filter(r=>!r.custom).map(row).join('')}
+      ${removed.length?`<h3>Вернуть стандартную роль</h3>${removed.map(id=>`<button type="button" class="row role-row" data-action="restoreRole" data-id="${id}">
+        ${icon('restore',17)}${systemNames[id]}</button>`).join('')}`:''}
       <p class="role-hint">${me.role==='owner'||me.role==='admin'?'Чтобы назначить роль, нажмите на участника в списке.':'Нажмите на роль, чтобы посмотреть её права.'}</p>
     </section>`)
   }
@@ -59,7 +62,8 @@ export function roleControls({context,dialog,modal,avatar,escape,api,refresh,not
       const rows=permissions.filter(([key])=>value.includes(key)).map(([,label])=>label)
       if(extra) rows.push(extra)
       modal(role.name,back+`<div class="role-read">${['Чтение открытых чатов',...rows].map(text=>
-        `<div>${icon('check',16)}${text}</div>`).join('')}</div>`)
+        `<div>${icon('check',16)}${text}</div>`).join('')}</div>`+
+        (role.canDelete?`<button type="button" class="role-delete danger" data-action="deleteRole" data-id="${id}">${icon('trash',16)}Удалить роль</button>`:''))
       return
     }
     const count=id && server.members.filter(m=>m.role===id).length
@@ -70,19 +74,23 @@ export function roleControls({context,dialog,modal,avatar,escape,api,refresh,not
       `<label>Название<input name="name" autocomplete="off" placeholder="Например, Организатор" value="${escape(role?.name||'')}" required maxlength="32" autofocus></label>
       <fieldset class="permissions"><legend>Права на сервере</legend>${rights}</fieldset>
       <small class="role-note">Читать открытые чаты могут все. Модерация действует только на участников и гостей.</small>
-      ${id && !count?`<button type="button" class="role-delete danger" data-action="deleteRole" data-id="${id}">${icon('trash',16)}Удалить роль</button>`:''}
-      ${count?`<small class="role-note">Роль назначена · ${count}. Чтобы удалить её, сначала смените роль этим участникам.</small>`:''}`,
+      ${id && (!count || role.canDelete)?`<button type="button" class="role-delete danger" data-action="deleteRole" data-id="${id}">${icon('trash',16)}Удалить роль</button>`:''}`,
       'roleSave',id?'Сохранить права':'Создать роль')
     dialog.querySelector('form').dataset.role=id
   }
 
   function confirm(kind,id) {
     const {server,users}=context()
+    if(kind==='roleRestore' && Object.hasOwn(systemNames,id)) {
+      modal('Вернуть роль «'+systemNames[id]+'»?',`<p>Роль появится с исходными правами. Прежним участникам её нужно назначить заново.${id==='member'?' Новые участники получат эту роль при входе. Магия останется выключенной.':''}</p>`,kind,'Вернуть роль')
+      dialog.querySelector('form').dataset.target=id
+      return
+    }
     const removing=kind==='roleDelete'
     const name=removing?roleOf(server,id)?.name:users.get(Number(id))?.name
     if(!name) return dialog.close()
     const prompt=removing?'Удалить роль?':'Исключить участника?'
-    const detail=removing?'Роль исчезнет из списка на этом сервере.':
+    const detail=removing?`Роль исчезнет из списка. Её участники останутся без роли и смогут только читать открытые чаты.${id==='member'?' Новые участники тоже будут без роли. Магия отключится.':''}`:
       `Доступ к «${escape(server.name)}» будет закрыт. Вернуться можно по действующему приглашению.`
     modal(prompt,`<strong class="role-target">${escape(name)}</strong><p>${detail}</p>`,kind,removing?'Удалить роль':'Исключить с сервера')
     const form=dialog.querySelector('form')
@@ -148,7 +156,7 @@ export function roleControls({context,dialog,modal,avatar,escape,api,refresh,not
 
   async function moderate(button) {
     const {action,id}=button.dataset
-    const panel=button.closest('.moderation')
+    const panel=button.closest('.moderation')||button
     const {server}=context()
     const user=Number(id)
     if(panel.dataset.pending) return
@@ -170,8 +178,9 @@ export function roleControls({context,dialog,modal,avatar,escape,api,refresh,not
     if(type==='role') await api('role',server.id,user,data.get('role'))
     if(type==='kick') await api('kick',server.id,target)
     if(type==='roleDelete') await api('role_delete',server.id,target)
+    if(type==='roleRestore') await api('role_restore',server.id,target)
     if(type==='roleSave') await api('role_save',server.id,role,data.get('name').trim(),data.getAll('permission').join(','))
-    const showList=type==='roleSave'||type==='roleDelete'
+    const showList=type==='roleSave'||type==='roleDelete'||type==='roleRestore'
     if(!showList && form.isConnected) dialog.close()
     await refresh()
     if(showList && dialog.open && form.isConnected && server.id===context().server?.id) list()

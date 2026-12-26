@@ -1,10 +1,14 @@
 //! Win32 shell. Window handles and WebView2 objects live on the UI apartment only.
 mod github;
 mod install;
+mod invites;
 mod options;
 mod ptt;
+mod tray;
 mod update;
 mod webview;
+
+pub(crate) use invites::launch as open_invite;
 
 use std::cell::Cell;
 use std::ffi::OsStr;
@@ -27,6 +31,8 @@ const WEBVIEW_ERROR: u32 = WM_APP + 2;
 const CONFIRM_UPDATE: u32 = WM_APP + 3;
 thread_local! {
     static WINDOW: Cell<HWND> = const { Cell::new(null_mut()) };
+    static IN_CALL: Cell<bool> = const { Cell::new(false) };
+    static UPDATING: Cell<bool> = const { Cell::new(false) };
 }
 
 fn wide(text: &OsStr) -> Vec<u16> {
@@ -71,9 +77,32 @@ fn activate(hwnd: HWND) {
     unsafe {
         if IsIconic(hwnd) != 0 {
             ShowWindow(hwnd, SW_RESTORE);
+        } else if IsWindowVisible(hwnd) == 0 {
+            ShowWindow(hwnd, SW_SHOW);
+        }
+        if hwnd == window() && IsWindowVisible(hwnd) != 0 {
+            tray::remove(hwnd);
         }
         SetForegroundWindow(hwnd);
     }
+}
+
+fn call_active() -> bool {
+    IN_CALL.get()
+}
+
+fn set_call(active: bool) {
+    if IN_CALL.replace(active) != active {
+        let hwnd = window();
+        let visible = unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 };
+        webview::resize(visible || active);
+    }
+}
+
+fn close_after_update() -> bool {
+    // Установка уже завершена. Если очередь полна, крестик тоже должен завершить процесс.
+    UPDATING.set(true);
+    unsafe { PostMessageW(window(), WM_CLOSE, 0, 0) != 0 }
 }
 
 fn caption_theme(light: bool) {
@@ -152,7 +181,25 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
         match msg {
-            WM_SIZE => webview::resize(wp as u32 != SIZE_MINIMIZED),
+            WM_SIZE => webview::resize(
+                call_active() || (wp as u32 != SIZE_MINIMIZED && IsWindowVisible(hwnd) != 0),
+            ),
+            WM_SHOWWINDOW => {
+                if wp != 0 {
+                    tray::remove(hwnd);
+                }
+                webview::resize(call_active() || wp != 0);
+                return DefWindowProcW(hwnd, msg, wp, lp);
+            }
+            WM_CLOSE if !UPDATING.get() => tray::hide(hwnd),
+            WM_ENDSESSION if wp == 0 => return DefWindowProcW(hwnd, msg, wp, lp),
+            WM_CLOSE | WM_ENDSESSION => {
+                DestroyWindow(hwnd);
+            }
+            tray::EVENT => tray::event(hwnd, lp),
+            WM_COPYDATA => return invites::receive(lp),
+            invites::DELIVER => invites::deliver(),
+            _ if tray::restarted(msg) => tray::recover(hwnd),
             WM_TIMER if wp == ptt::TIMER => ptt::poll(),
             WM_MOVE => webview::moved(),
             WM_SETFOCUS => webview::focus(),
@@ -165,6 +212,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 DestroyWindow(hwnd);
             }
             WM_DESTROY => {
+                tray::remove(hwnd);
                 ptt::configure("");
                 WINDOW.set(null_mut());
                 webview::close();
@@ -192,6 +240,7 @@ fn event_loop(data: &Path) -> io::Result<()> {
         if RegisterClassW(&class) == 0 {
             return Err(io::Error::last_os_error());
         }
+        tray::init();
         webview::init(&data.join("webview"))?;
         open_window()?;
         let mut message = MSG::default();

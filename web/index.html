@@ -9,6 +9,7 @@
   <link rel="stylesheet" href="/setup.css">
   <link rel="stylesheet" href="/settings.css">
   <link rel="stylesheet" href="/roles.css">
+  <link rel="stylesheet" href="/manage.css">
   <script type="module" src="/app.js"></script>
 </head>
 <body>
@@ -23,7 +24,7 @@
   </section></div>
   <section id="start" hidden>
     <header class="start-header">
-      <span class="brand"><img src="/mark.svg" alt="">mortcord</span>
+      <button class="brand" data-action="homeMenu" aria-label="Меню Mortcord"><img src="/mark.svg" alt="">mortcord</button>
       <div id="start-tools" role="group" aria-label="Настройки Mortcord"></div>
     </header>
     <div class="start-content">
@@ -80,6 +81,7 @@
     <aside id="people" aria-label="Участники"></aside>
     <button id="veil" aria-label="Закрыть панель" data-action="dismiss"></button>
   </div>
+  <div id="actions" role="menu" hidden></div>
   <dialog id="dialog"></dialog>
   <div role="status" id="notice" hidden></div>
   <noscript>Для чата нужен JavaScript.</noscript>

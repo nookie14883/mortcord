@@ -394,7 +394,8 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}) {
   });
   window.addEventListener('pagehide',stop);
 
-  return {start, stop, allow, get context() { return active?.context; }, mic:{
+  return {start, stop, allow, get context() { return active?.context; },
+    get epoch() { return active?.epoch; }, mic:{
     configure, press, test, devices,
     get settings() { return settings; },
     get level() { return level; },

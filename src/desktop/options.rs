@@ -11,6 +11,7 @@ use windows_sys::{
 const IID_OPTIONS: GUID = GUID::from_u128(0x2fde08a8_1e9a_4766_8c05_95a9ceb9d1c5);
 const IID_OPTIONS3: GUID = GUID::from_u128(0x4a5c436e_a9e3_4a2e_89c3_910d3513f5cc);
 const ARGUMENTS: &str = "--disable-background-networking --disable-component-update \
+    --disable-background-timer-throttling --disable-renderer-backgrounding \
     --disable-sync --metrics-recording-only --disable-breakpad --no-first-run";
 
 type This = *mut c_void;

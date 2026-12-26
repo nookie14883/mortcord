@@ -3,7 +3,7 @@
 const RATE = 48000, FRAME = 960, COUNT = 5, SAMPLES = FRAME * COUNT;
 const FRAME_US = 20000, HEADER = 1 + COUNT, MAX_BYTES = HEADER + COUNT * 255;
 const decoderConfig = {codec:'opus', sampleRate:RATE, numberOfChannels:1};
-const encoderConfig = {...decoderConfig, bitrate:28000, bitrateMode:'constant',
+const encoderConfig = {...decoderConfig, bitrate:32000, bitrateMode:'constant',
   opus:{format:'opus', frameDuration:FRAME_US}};
 
 export async function codecAvailable() {
@@ -72,9 +72,9 @@ function validFrame(toc) {
     config < 16 ? config % 2 === 1 : config % 4 === 3);
 }
 
-export function encodeVoice(context, processedStream, onPacket, onError) {
+export function encodeVoice(context, processedStream, onPacket, onError, epoch = () => 0) {
   const [track] = processedStream.getAudioTracks();
-  let closed = false, source, worklet, encoder, packet, count, offset, capturedAt, timestamp = 0;
+  let closed = false, source, worklet, encoder, packet, count, offset, capturedAt, revision, timestamp = 0;
   const enabled = () => track.enabled && !track.muted && track.readyState === 'live';
 
   function close() {
@@ -106,7 +106,8 @@ export function encodeVoice(context, processedStream, onPacket, onError) {
     packet[++count] = chunk.byteLength;
     offset += chunk.byteLength;
     if (count === COUNT) {
-      const bytes = enabled() && context.currentTime - capturedAt <= 0.2 ? packet.slice(0, offset) : null;
+      const fresh = enabled() && revision === epoch() && context.currentTime - capturedAt <= 0.2;
+      const bytes = fresh ? packet.slice(0, offset) : null;
       packet = null;
       if (!bytes) encoder.reset();
       onPacket(bytes);
@@ -127,6 +128,7 @@ export function encodeVoice(context, processedStream, onPacket, onError) {
     try {
       if (encoder.state === 'unconfigured') encoder.configure(encoderConfig);
       capturedAt = time;
+      revision = epoch();
       packet = new Uint8Array(MAX_BYTES);
       packet[0] = 1;
       count = 0;
@@ -157,12 +159,13 @@ export function decodeVoice(context, onError) {
   const node = context.createGain();
   const playing = new Set(), pending = [];
   let decoder, closed = false, timestamp = 0, end = 0;
+  let lastPacket = 0, lastTime = 0, jitter = 0;
 
   function reset() {
     if (decoder && decoder.state !== 'closed') decoder.close();
     decoder = null;
     pending.length = 0;
-    end = 0;
+    end = lastPacket = lastTime = jitter = 0;
     for (const source of playing) {
       source.onended = null;
       source.stop();
@@ -200,14 +203,16 @@ export function decodeVoice(context, onError) {
       source.onended = () => { playing.delete(source); source.disconnect(); };
       playing.add(source);
       const now = context.currentTime;
-      const start = end > now ? end : now + 0.06;
+      // Rebuild the playout cushion after an underrun. Stable links stay
+      // near 60 ms while variable delivery may use up to 140 ms.
+      const start = end > now ? end : now + Math.min(0.14, 0.06 + jitter * 2);
       source.start(start);
       end = start + buffer.duration;
     } catch { fail(); }
     finally { data.close(); }
   }
 
-  function push(bytes) {
+  function push(bytes, seq) {
     if (closed || !(bytes instanceof Uint8Array) || bytes.length < HEADER + COUNT * 2
       || bytes.length > MAX_BYTES || bytes[0] !== 1) return false;
     // Bound both the decoder queue and audio scheduled ahead of playback.
@@ -222,6 +227,12 @@ export function decodeVoice(context, onError) {
       offset += size;
     }
     if (offset !== bytes.length) return false;
+    const now = context.currentTime;
+    if (seq === lastPacket + 1 && lastPacket && now - lastTime < 0.4) {
+      jitter += (Math.abs(now - lastTime - 0.1) - jitter) / 8;
+    }
+    lastPacket = seq;
+    lastTime = now;
     try {
       if (!decoder) {
         decoder = new AudioDecoder({output, error:fail});

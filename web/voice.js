@@ -79,6 +79,20 @@ function validSdp(sdp) {
     && lines.some(line => /^a=fingerprint:sha-256 ([0-9a-f]{2}:){31}[0-9a-f]{2}$/i.test(line));
 }
 
+// Advertise receiver preferences on the wire only. Do not edit the browser's
+// local description, change payload numbers or remove fallback codecs.
+function preferOpus(sdp) {
+  const payload = /^a=rtpmap:(\d+) opus\/48000\/2$/im.exec(sdp)?.[1];
+  if (!payload) return sdp;
+  const prefix = 'a=fmtp:' + payload + ' ';
+  return sdp.split('\r\n').map(line => {
+    if (!line.startsWith(prefix)) return line;
+    const prefs = line.slice(prefix.length).split(';')
+      .filter(s => !/^\s*(useinbandfec|maxaveragebitrate|stereo)=/i.test(s));
+    return prefix + [...prefs, 'useinbandfec=1', 'maxaveragebitrate=48000', 'stereo=0'].join(';');
+  }).join('\r\n');
+}
+
 // Optional config object or async provider, evaluated once per explicit join.
 export function createVoice(api, onChange, onError, config = {}, storagePrefix = 'mortcord.', exchange) {
   const peers = new Map();
@@ -86,7 +100,7 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
   const samples = new Float32Array(2048);
   const speechEnergy = samples.length * SPEECH_POWER;
   let stream, session, timeout, options, selfId, meterTimer, generation = 0;
-  let relay;
+  let relay, report;
   let lastPeerCue = -Infinity;
   const sounds = createSounds(storagePrefix);
   const capture = createMic(storagePrefix, () => voice.connecting || voice.channelId !== null, message => {
@@ -98,6 +112,15 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
     mic: capture.mic,
     channelId: null, connecting: false, muted: false, deafened: false, serverMuted: false,
     get session() { return session ?? null; },
+    get status() { return voice.deafened ? 'deaf' : voice.muted ? 'mic' : 'on'; },
+    get quality() {
+      const reports = [...peers.values()].map(peer => peer.quality).filter(Boolean);
+      if (!reports.length) return null;
+      return {
+        jitterMs:Math.max(...reports.map(report => report.jitterMs)),
+        lossPercent:Math.max(...reports.map(report => report.lossPercent)),
+      };
+    },
     get retry() { return [...peers.values()].some(p => p.failed && p.key); },
     get route() {
       const all = [...peers.values()];
@@ -136,7 +159,31 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
     capture.allow(!!selfId && !voice.serverMuted && !voice.muted && !voice.deafened);
     for (const peer of peers.values()) syncPeer(peer);
     syncMeters();
+    publishStatus();
     onChange();
+  }
+
+  // Only explicit local mute/deafen are public. Silence, the PTT key, test
+  // playback and server moderation never change the reported switch.
+  async function publishStatus() {
+    const current = report, status = voice.status;
+    if (!current || current.busy) return;
+    if (current.target !== status) {
+      current.target = status;
+      current.attempts = 0;
+    }
+    if (current.sent === status || current.attempts >= 2) return;
+    current.busy = true;
+    current.attempts++;
+    try {
+      await api('voice_status', session, status);
+      current.sent = status;
+    } catch {
+      // Reconcile on the next regular snapshot, without a separate retry timer.
+      current.sent = null;
+    }
+    current.busy = false;
+    if (current === report && status !== voice.status) publishStatus();
   }
 
   function highlight(id, active) {
@@ -148,6 +195,54 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
 
   function localSpeech(speaking) {
     highlight(selfId, speaking && !document.hidden);
+  }
+
+  // Sample on normal room updates. Leave the adaptive browser buffer alone on
+  // good links. A noisy connection gets a bounded floor, with slow release.
+  async function measure(peer) {
+    const receiver = peer.receiver;
+    if (!receiver?.getStats || peer.failed || peer.pc.connectionState !== 'connected' ||
+        peer.measuring || performance.now() < peer.nextMeasure) return;
+    peer.measuring = true;
+    peer.nextMeasure = performance.now() + 3600;
+    try {
+      const stats = await receiver.getStats();
+      if (peers.get(peer.id) !== peer || peer.failed || peer.receiver !== receiver) return;
+      for (const row of stats.values()) {
+        if (row.type !== 'inbound-rtp' || row.kind !== 'audio' ||
+          ![row.packetsLost, row.packetsReceived, row.jitter].every(Number.isFinite)) continue;
+        const received = row.packetsReceived - (peer.received ?? 0);
+        const lost = Math.max(0, row.packetsLost - (peer.lost ?? 0));
+        peer.received = row.packetsReceived;
+        peer.lost = row.packetsLost;
+        if (received + lost <= 0) break;
+        const lossPercent = Math.round(lost * 1000 / (received + lost)) / 10;
+        const jitterMs = Math.max(0, Math.round(row.jitter * 1000));
+        if (peer.quality?.jitterMs !== jitterMs || peer.quality?.lossPercent !== lossPercent) {
+          peer.quality = {jitterMs, lossPercent};
+          onChange();
+        }
+        if ('jitterBufferTarget' in receiver) {
+          const target = jitterMs >= 35 || lossPercent >= 6 ? 100 : jitterMs >= 15 || lossPercent >= 2 ? 55 : null;
+          if (target) peer.stable = 0;
+          else peer.stable = (peer.stable ?? 0) + 1;
+          if ((target || peer.stable >= 3) && receiver.jitterBufferTarget !== target) {
+            receiver.jitterBufferTarget = target;
+          }
+        }
+        break;
+      }
+    } catch { /* Missing statistics or delay controls must not break a call. */ }
+    finally { peer.measuring = false; }
+  }
+
+  function resumeAudio() {
+    const context = capture.context;
+    if (!session || !context || context.state === 'closed') return;
+    if (context.state === 'suspended' || context.state === 'interrupted') context.resume().catch(() => {});
+    for (const peer of peers.values()) {
+      if (peer.audio?.paused && peer.audio.srcObject && !peer.failed) peer.audio.play().catch(() => {});
+    }
   }
 
   function samplePeers() {
@@ -214,6 +309,7 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
     peer.source?.disconnect();
     peer.meter?.disconnect();
     peer.meter = peer.source = peer.track = null;
+    peer.receiver = peer.quality = null;
     if (pc) {
       pc.onconnectionstatechange = pc.ontrack = null;
       pc.close();
@@ -240,10 +336,12 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
     for (const id of peers.keys()) closePeer(id);
     relay?.close();
     relay = null;
+    capture.context?.removeEventListener('statechange', resumeAudio);
     const tail = notify && session && !voice.deafened ? sounds.play(capture.context, 'leave') : null;
     capture.stop(tail);
     highlight(selfId, false);
     selfId = stream = session = options = null;
+    report = null;
     lastPeerCue = -Infinity;
     voice.channelId = null;
     voice.connecting = false;
@@ -261,7 +359,7 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
     return endSession(previous);
   }
 
-  async function join(channelId, supported = false) {
+  async function join(channelId, supported = false, magicEnabled = false) {
     if (!validId(channelId)) return onError('Неверный голосовой канал.');
     if (voice.connecting) return;
     if (voice.channelId === channelId) {
@@ -285,19 +383,20 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
       }
       if (attempt !== generation) return;
       options = ice;
+      const keys = supported && exchange ? await voiceKeys() : null;
+      if (attempt !== generation) return;
+      if (!keys && !window.RTCPeerConnection) throw new Error('Для звонков обновите WebView2.');
       const processed = await capture.start();
       if (attempt !== generation || !processed) return;
       stream = processed;
       watchdog();
-      const keys = supported && exchange ? await voiceKeys() : null;
-      if (attempt !== generation) return;
-      if (!keys && !window.RTCPeerConnection) throw new Error('Для звонков обновите WebView2.');
-      const joined = await api('voice_join', channelId, ...(keys ? ['v3', keys.publicKey] : ['v2']));
+      const joined = await api('voice_join', channelId, ...(keys ? [magicEnabled === true ? 'v4' : 'v3', keys.publicKey] : ['v2']));
       if (!validId(joined?.session)) throw new Error('Сервер не подтвердил голосовую сессию.');
       if (attempt !== generation) return endSession(joined.session);
       session = joined.session;
+      capture.context.addEventListener('statechange', resumeAudio);
       if (keys) relay = createRelay({session, channel:channelId, privateKey:keys.privateKey,
-        context:capture.context, stream, exchange, onStatus:onChange});
+        context:capture.context, stream, exchange, onStatus:onChange, epoch:() => capture.epoch});
       voice.serverMuted = joined.muted !== false;
       // Joining as a listener never consents to opening the mic later.
       if (voice.serverMuted) voice.muted = true;
@@ -307,6 +406,7 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
       if (!voice.deafened) sounds.play(capture.context, 'join');
     } catch (error) {
       if (attempt !== generation) return;
+      endSession(session);
       reset();
       onChange();
       onError(error instanceof DOMException
@@ -337,7 +437,7 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
     }
     if (peers.get(id) !== peer || peer.failed) return;
     const {type} = pc.localDescription;
-    const sdp = screenCandidates(pc.localDescription.sdp, options);
+    const sdp = preferOpus(screenCandidates(pc.localDescription.sdp, options));
     const payload = JSON.stringify({from:session, to:peer.session, description:{type, sdp}});
     if (!validSdp(sdp) || payload.length > MAX_SDP) return connectionError(peer);
     await api('voice_signal', voice.channelId, id, payload);
@@ -386,7 +486,7 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
     if (!relay || !key || peers.get(id) !== previous) return;
     // Replace the object as well as closing the PC. A late answer, timer or
     // rejected play() from the previous route must not touch the new one.
-    const peer = {id, key, session:remote, serverMuted, relay:true,
+    const peer = {id, key, session:remote, serverMuted, relay:true, v4:previous.v4,
       connected:!previous.failed && previous.connected};
     peers.set(id, peer);
     dispose(previous);
@@ -406,7 +506,7 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
         }
         if (!current()) return;
       }
-      const route = await relay.add(remote, key, voice.deafened || peer.serverMuted, current, codecError);
+      const route = await relay.add(remote, key, voice.deafened || peer.serverMuted, current, codecError, peer.v4);
       if (!current()) return route?.close();
       peer.route = route;
       syncPeer(peer);
@@ -421,7 +521,7 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
 
   function connect(member) {
     const peer = {id:member.id, session:member.session, serverMuted:member.muted !== false,
-      key:relay && member.key};
+      key:relay && member.key, v4:member.v4 === true};
     peers.set(peer.id, peer);
     if (peer.key && member.relay) return fallback(peer, true);
     try { peer.pc = new RTCPeerConnection(options); }
@@ -430,12 +530,13 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
     const audio = peer.audio = new Audio();
     peer.timer = setTimeout(() => connectionError(peer), peer.key ? 8500 : 25000);
     audio.muted = voice.deafened || peer.serverMuted;
-    pc.ontrack = ({track}) => {
+    pc.ontrack = ({track, receiver}) => {
       if (track.kind !== 'audio' || peer.failed || peers.get(peer.id) !== peer) return;
       track.enabled = !peer.serverMuted;
       audio.srcObject = new MediaStream([track]);
       audio.play().catch(() => connectionError(peer, 'Не удалось воспроизвести звук.'));
       peer.track = track;
+      peer.receiver = receiver;
       watchAudio(peer, capture.context.createMediaStreamSource(audio.srcObject));
     };
     pc.onconnectionstatechange = () => {
@@ -493,6 +594,11 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
       return;
     }
     watchdog();
+    if (state.status === true) {
+      report ??= {};
+      if (!report.busy && !report.sent) report.sent = self.status ?? 'on';
+      publishStatus();
+    } else report = null;
     if (!selfId || voice.serverMuted !== (self.muted !== false)) {
       selfId = meId;
       voice.serverMuted = self.muted !== false;
@@ -513,6 +619,7 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
         syncMeters();
       }
       if (member.relay && !peer.relay && peer.key) fallback(peer, true);
+      else if (!peer.relay) measure(peer);
     }
     try {
       for (const member of others) {
@@ -527,9 +634,11 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
   }
 
   document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) resumeAudio();
     localSpeech(capture.mic.speaking);
     syncMeters();
   });
+  window.addEventListener('focus', resumeAudio);
   window.addEventListener('pagehide', () => leave(true));
   return voice;
 }

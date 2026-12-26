@@ -6,7 +6,7 @@ const host = 'http://127.0.0.1:4142'
 let stage = 'Запуск'
 
 function simulate(hz) {
-  const stats = window.relayTest = {blocked:0, joins:[], fallback:[], posts:[], frames:[], failures:0}
+  const stats = window.relayTest = {blocked:0, joins:[], fallback:[], posts:[], frames:[], failures:0, status:[]}
   window.RTCPeerConnection = class extends window.RTCPeerConnection {
     constructor(options) {
       if (options?.iceServers?.length) throw Error('Внешний ICE запрещён')
@@ -69,6 +69,7 @@ function simulate(hz) {
     const body = options?.body
     if (typeof body!=='string' || !body.startsWith('voice_')) return send(url,options)
     const [op,channel,session,seq,packets] = body.split('\0')
+    if (op==='voice_status') stats.status.push(session)
     if (op==='voice_fallback') {
       stats.fallback.push({channel,session,to:packets})
       if (!stats.hang && stats.fallback.length===1) throw new TypeError('Имитация потери запроса на резерв')
@@ -78,7 +79,7 @@ function simulate(hz) {
         const [target,data,extra] = part.split(':')
         return frame(data) && extra===undefined ? target : 'invalid'
       })
-      stats.posts.push({channel,session,seq:+seq,targets,time:performance.now()})
+      stats.posts.push({channel,session,seq:+seq,targets,time:performance.now(),size:packets.length})
       if (stats.dropNext) {
         stats.dropNext = false
         stats.failures++
@@ -88,7 +89,7 @@ function simulate(hz) {
     const response = await send(url,options)
     if (response.ok && op==='voice_join') {
       const data = await response.clone().json()
-      stats.joins.push({channel,session:String(data.session),v3:session==='v3' && /^04[0-9a-f]{128}$/.test(seq)})
+      stats.joins.push({channel,session:String(data.session),v4:session==='v4' && /^04[0-9a-f]{128}$/.test(seq)})
     }
     if (response.ok && op==='voice_media') {
       const data = await response.clone().json()
@@ -187,7 +188,7 @@ async function main() {
     for (const [i,s] of initial.entries()) {
       const self = s.joins[0], remote = initial[1-i].joins[0]
       assert.equal(s.joins.length,1)
-      assert.ok(self.v3 && self.channel===remote.channel && self.session!==remote.session)
+      assert.ok(self.v4 && self.channel===remote.channel && self.session!==remote.session)
       assert.ok(s.fallback.every(f=>f.channel===self.channel && f.session===self.session && f.to===remote.session))
       assert.ok(s.posts.every(p=>p.channel===self.channel && p.session===self.session &&
         Number.isSafeInteger(p.seq) && p.targets.every(id=>id===remote.session)))
@@ -201,6 +202,12 @@ async function main() {
     await peer.waitForFunction(()=>relayTest.failures===1)
     const before = (await stats(owner)).frames.length
     await owner.waitForFunction(n=>relayTest.frames.length>=n+4,before)
+    const repaired=(await stats(peer)).posts
+    const normal=repaired.find(p=>p.targets.length).size
+    // Потерянная сотня миллисекунд попадает внутрь следующего пакета.
+    // Отдельных повторных запросов и непрерывного удвоения трафика нет.
+    assert.equal(repaired.filter(p=>p.size>normal*1.5).length,1)
+    assert.ok(repaired.every((p,i)=>!i || p.seq===repaired[i-1].seq+1))
     await sound()
     stage = 'Повреждённые пакеты не воспроизводятся'
     await peer.evaluate(()=>{relayTest.corrupt=true})
@@ -209,14 +216,18 @@ async function main() {
     await sound()
 
     stage = 'Отключение микрофона и наушников'
+    const status=(p,name,value)=>p.locator('#channels .listener[data-voice-status="'+value+'"]')
+      .filter({hasText:name}).waitFor({state:'attached'})
     await call(peer,'mute')
-    await Promise.all([sound(true,false),listenOnly(peer)])
+    await Promise.all([sound(true,false),listenOnly(peer),status(owner,'Борис','mic')])
     await call(peer,'mute')
-    await sound()
+    await Promise.all([sound(),status(owner,'Борис','on')])
     await call(owner,'deafen')
-    await Promise.all([sound(false,false),listenOnly(owner)])
+    await Promise.all([sound(false,false),listenOnly(owner),status(peer,'Алиса','deaf')])
     await call(owner,'deafen')
-    await sound()
+    await Promise.all([sound(),status(peer,'Алиса','on')])
+    assert.deepEqual((await stats(owner)).status,['deaf','on'])
+    assert.deepEqual((await stats(peer)).status,['mic','on'])
 
     stage = 'Мут на сервере оставляет прослушивание'
     await owner.locator('#people .member').filter({hasText:'Борис'}).click()
@@ -262,7 +273,7 @@ async function main() {
       console.error(await p.evaluate(()=>({
         status:document.querySelector('#call')?.textContent?.trim(),
         notice:document.querySelector('#notice')?.textContent,
-        v3:window.relayTest?.joins.map(j=>j.v3), blocked:window.relayTest?.blocked,
+        v4:window.relayTest?.joins.map(j=>j.v4), blocked:window.relayTest?.blocked,
         changes:window.relayTest?.fallback.length,posts:window.relayTest?.posts.length,
         frames:window.relayTest?.frames.length
       })).catch(()=>null))

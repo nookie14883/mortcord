@@ -93,7 +93,7 @@ async function main() {
     stage = 'Назначение модератора и защита админа'
     await assign(owner,'Лев','moderator')
     await assign(owner,'Марта','admin')
-    await member(mod,'Марта').getByText('Админ').waitFor()
+    await mod.locator('#people [data-role="admin"] .member').filter({hasText:'Марта'}).waitFor()
     await noModeration(mod,'Марта')
     await noModeration(mod,'Алиса')
 

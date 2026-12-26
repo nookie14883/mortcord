@@ -12,6 +12,7 @@ pub enum Role {
     Moderator,
     Member,
     Guest,
+    Unassigned,
     Custom(u64),
 }
 
@@ -23,6 +24,7 @@ impl Role {
             Self::Moderator => "moderator".into(),
             Self::Member => "member".into(),
             Self::Guest => "guest".into(),
+            Self::Unassigned => "none".into(),
             Self::Custom(n) => format!("r{n}"),
         }
     }
@@ -36,8 +38,8 @@ impl Role {
         match self {
             Owner => other != Owner,
             Admin => !matches!(other, Owner | Admin),
-            Moderator | Custom(_) => matches!(other, Member | Guest),
-            Member | Guest => false,
+            Moderator | Custom(_) => matches!(other, Member | Guest | Unassigned),
+            Member | Guest | Unassigned => false,
         }
     }
 }
@@ -112,19 +114,30 @@ impl Default for Roles {
 impl Roles {
     pub fn json_budget(&self) -> usize {
         // До 32 символов UTF-8 в имени, 8 прав, идентификатор и служебные поля.
-        self.definitions.len() * 320
+        self.definitions.len() * 352 + 168
     }
 
     pub fn parse(&self, id: &str) -> Option<Role> {
-        self.definitions.keys().copied().find(|r| r.id() == id)
+        if id == "none" {
+            Some(Role::Unassigned)
+        } else {
+            self.definitions.keys().copied().find(|r| r.id() == id)
+        }
     }
 
     pub fn contains(&self, role: Role) -> bool {
-        self.definitions.contains_key(&role)
+        role == Role::Unassigned || self.definitions.contains_key(&role)
+    }
+
+    pub fn can_delete(&self, actor: Role, role: Role) -> bool {
+        actor == Role::Owner && role != Role::Owner && self.definitions.contains_key(&role)
     }
 
     pub fn can_assign(&self, actor: Role, role: Role) -> bool {
-        matches!(actor, Role::Owner | Role::Admin) && actor.above(role) && self.contains(role)
+        matches!(actor, Role::Owner | Role::Admin)
+            && self.contains(actor)
+            && actor.above(role)
+            && self.contains(role)
     }
 
     pub fn can_moderate(&self, actor: Role, target: Role, permission: Permission) -> bool {
@@ -184,16 +197,46 @@ impl Roles {
     }
 
     pub fn remove(&mut self, role: Role) {
-        if role.custom() {
+        if role != Role::Owner {
             self.definitions.remove(&role);
         }
+    }
+
+    pub fn restored(&self, id: &str) -> Result<(Self, Role), &'static str> {
+        let (role, definition) = Self::default()
+            .definitions
+            .into_iter()
+            .find(|(r, _)| *r != Role::Owner && r.id() == id)
+            .ok_or("Нельзя восстановить эту роль")?;
+        if self.contains(role) {
+            return Err("Эта роль уже есть на сервере");
+        }
+        let title = definition.name.to_lowercase();
+        if self.definitions.values().any(|d| {
+            let key = d.name.to_lowercase();
+            key == title || key == id
+        }) {
+            return Err("Сначала переименуйте пользовательскую роль с таким же названием");
+        }
+        let mut updated = self.clone();
+        updated.definitions.insert(role, definition);
+        Ok((updated, role))
+    }
+
+    // В протоколе до 0.9.0 список ограничен 17 ролями. Базовое состояние
+    // передаём отдельным полем и не занимаем слот пользовательской роли.
+    pub fn base_json(&self, viewer: Role) -> String {
+        format!(
+            r#"{{"id":"none","name":"Без роли","permissions":[],"custom":false,"assignable":{},"canEdit":false,"canDelete":false}}"#,
+            self.can_assign(viewer, Role::Unassigned)
+        )
     }
 
     pub fn json(&self, viewer: Role) -> String {
         self.definitions.iter().map(|(&id, def)| {
             let permissions = def.permissions.iter().map(|p| quote(p.name())).collect::<Vec<_>>().join(",");
-            format!(r#"{{"id":"{}","name":{},"permissions":[{permissions}],"custom":{},"assignable":{}}}"#,
-                id.id(), quote(&def.name), id.custom(), self.can_assign(viewer, id))
+            format!(r#"{{"id":"{}","name":{},"permissions":[{permissions}],"custom":{},"assignable":{},"canEdit":{},"canDelete":{}}}"#,
+                id.id(), quote(&def.name), id.custom(), self.can_assign(viewer, id),viewer==Role::Owner && id.custom(),self.can_delete(viewer,id))
         }).collect::<Vec<_>>().join(",")
     }
 }
@@ -232,6 +275,61 @@ mod tests {
         assert!(!roles.can_moderate(role, Role::Guest, Kick));
         assert!(!roles.can_moderate(Role::Owner, role, Kick));
         assert!(!roles.can_assign(Role::Admin, role));
+    }
+
+    #[test]
+    fn only_the_owner_can_remove_a_role_and_base_state_stays_read_only() {
+        let mut roles = Roles::default();
+        for id in ["admin", "member", "moderator", "guest"] {
+            let role = roles.parse(id).unwrap();
+            assert!(!roles.can_delete(Role::Admin, role));
+            assert!(roles.can_delete(Role::Owner, role));
+            roles.remove(role);
+            assert!(roles.parse(id).is_none());
+            assert!(!roles.can_assign(Role::Owner, role));
+        }
+        assert!(!roles.can_assign(Role::Admin, Role::Unassigned));
+        assert!(roles.can_assign(Role::Owner, Role::Unassigned));
+        for id in ["owner", "none"] {
+            let role = roles.parse(id).unwrap();
+            assert!(!roles.can_delete(Role::Owner, role));
+            roles.remove(role);
+            assert!(roles.contains(role));
+        }
+        for p in ALL {
+            assert!(!roles.allows(Role::Unassigned, p));
+            assert!(roles.allows(Role::Owner, p));
+        }
+        assert!(!roles.json(Role::Owner).contains(r#""id":"none""#));
+        assert!(
+            roles
+                .base_json(Role::Owner)
+                .contains(r#""name":"Без роли""#)
+        );
+    }
+
+    #[test]
+    fn restoring_a_standard_role_checks_its_name_and_preserves_custom_roles() {
+        let (original, custom) = Roles::default().edited("", "Помощник", "write").unwrap();
+        for id in ["member", "guest", "moderator", "admin"] {
+            assert!(original.restored(id).is_err());
+            let mut roles = original.clone();
+            let role = roles.parse(id).unwrap();
+            roles.remove(role);
+            let (restored, actual) = roles.restored(id).unwrap();
+            assert_eq!(actual, role);
+            assert!(restored == original);
+        }
+        let mut roles = original;
+        roles.remove(Role::Member);
+        roles.remove(custom);
+        for title in ["уЧастник", "MEMBER"] {
+            let (conflict, _) = roles.edited("", title, "").unwrap();
+            assert!(conflict.restored("member").is_err());
+        }
+        for id in ["owner", "none", "r1", "unknown"] {
+            assert!(roles.restored(id).is_err());
+        }
     }
 
     #[test]

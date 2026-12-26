@@ -143,10 +143,28 @@ impl Limits {
 struct Head {
     ip: IpAddr,
     post: Option<(String, usize)>,
+    page: Option<bool>,
 }
 
 fn read_head(input: &mut impl BufRead) -> Option<Head> {
     let (line, headers) = read_headers(input)?;
+    if matches!(
+        line.as_str(),
+        "GET /mortcord/v1 HTTP/1.1" | "GET /mortcord/v1?open.js HTTP/1.1"
+    ) {
+        if headers.get("x-forwarded-proto")? != "https"
+            || headers.contains_key("x-mortcord")
+            || headers.contains_key("authorization")
+            || headers.get("content-length").is_some_and(|s| s != "0")
+        {
+            return None;
+        }
+        return Some(Head {
+            ip: headers.get("x-forwarded-for")?.parse().ok()?,
+            post: None,
+            page: Some(line.contains("?open.js")),
+        });
+    }
     let options = match line.as_str() {
         "OPTIONS /mortcord/v1 HTTP/1.1" => true,
         "POST /mortcord/v1 HTTP/1.1" => false,
@@ -174,8 +192,11 @@ fn read_head(input: &mut impl BufRead) -> Option<Head> {
         {
             return None;
         }
-        return (headers.get("access-control-request-method")? == "POST")
-            .then_some(Head { ip, post: None });
+        return (headers.get("access-control-request-method")? == "POST").then_some(Head {
+            ip,
+            post: None,
+            page: None,
+        });
     }
     let token = headers.get("x-mortcord")?;
     let size = headers.get("content-length")?.parse::<usize>().ok()?;
@@ -188,6 +209,7 @@ fn read_head(input: &mut impl BufRead) -> Option<Head> {
     Some(Head {
         ip,
         post: Some((token.to_string(), size)),
+        page: None,
     })
 }
 
@@ -235,6 +257,23 @@ fn handle(conn: TcpStream, engine: &Mutex<Engine>, limits: &Mutex<Limits>) -> io
         .admit_head(&head, Instant::now())
     {
         return respond(conn, "429 Too Many Requests", BUSY, Some(10));
+    }
+    if let Some(script) = head.page {
+        let (mime, body) = if script {
+            ("text/javascript", include_str!("../web/open.js"))
+        } else {
+            ("text/html", include_str!("../web/join.html"))
+        };
+        let mut out = Deadline::new(&conn);
+        let headers = format!(
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\nContent-Type: {mime}; charset=utf-8\r\n\
+             Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\n\
+             Permissions-Policy: microphone=(), camera=(), geolocation=()\r\n\
+             Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\n\r\n",
+            body.len()
+        );
+        out.write_all(headers.as_bytes())?;
+        return out.write_all(body.as_bytes());
     }
     let Some((token, size)) = head.post else {
         return reply(conn, "204 No Content", "");
@@ -382,8 +421,13 @@ mod tests {
         let mut limits = Limits::default();
         let now = Instant::now();
         let ip = "192.0.2.10".parse().unwrap();
-        let preflight = Head { ip, post: None };
+        let preflight = Head {
+            ip,
+            post: None,
+            page: None,
+        };
         let post = Head {
+            page: None,
             ip: "::ffff:192.0.2.10".parse().unwrap(),
             post: Some(("a".repeat(64), 5)),
         };
@@ -432,6 +476,7 @@ mod tests {
         let ip = "192.0.2.10".parse().unwrap();
         let now = Instant::now();
         let request = Head {
+            page: None,
             ip,
             post: Some(("a".repeat(64), 15 * 1024)),
         };

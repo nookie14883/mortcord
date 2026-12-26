@@ -56,11 +56,17 @@ async function test(script, args=[]) {
 async function run(){
   if(process.argv.includes('--voice')) return test('voice.cjs')
   if(process.argv.includes('--relay')) return test('relay.cjs')
+  if(process.argv.includes('--manage')) return test('manage.cjs')
+  if(process.argv.includes('--magic')) return test('magic.cjs')
+  if(process.argv.includes('--roles')) return test('roles.cjs')
+  if(process.argv.includes('--chat')) return test('ui.cjs')
   const preview=process.argv.includes('--preview')?['--preview']:[]
   await test('motion.cjs',preview)
   if(process.argv.includes('--motion')) return
   await test('ui.cjs',preview)
   await test('roles.cjs')
+  await test('manage.cjs')
+  await test('magic.cjs')
   await test('voice.cjs')
   await test('relay.cjs')
 }

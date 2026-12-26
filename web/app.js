@@ -1,8 +1,10 @@
 import {icon} from './icons.js'
 import {createVoice} from './voice.js'
-import {identity,randomHex,prepareAvatar} from './profile.js'
-import {keyring,inviteLink,parseInvite} from './sealed.js'
-import {checkState,readPayload} from './protocol.js'
+import {identity,prepareAvatar} from './profile.js'
+import {keyring,parseInvite} from './sealed.js'
+import {invitationsUI} from './invitations.js'
+import {management} from './manage.js'
+import {checkState,readPayload,normalizeRoles} from './protocol.js'
 import {audioControls} from './audio.js'
 import {releaseCenter} from './updates.js'
 import {fileControls,thumbnail} from './files.js'
@@ -25,13 +27,17 @@ const audio=audioControls(voice,dialog,modal,notify,network)
 const feed = $('#feed')
 const draft = $('#composer textarea')
 const search = $('#search input')
-const timeline=createTimeline({feed,latest:$('#latest'),results:$('#results'),escape,avatar,btn,paintAvatars,network})
+const timeline=createTimeline({feed,latest:$('#latest'),results:$('#results'),escape,avatar,btn,paintAvatars,network,endpoint:()=>client.api})
 const emojiButton=$('#composer [data-action=emoji]')
 const sendButton=$('#composer .send')
 const remaining=$('#remaining')
 const drafts = new Map()
 const previous = new Map()
 let state, server, channel, rights, users, timer, busy, offline
+const context=()=>({state,server,channel,rights,users,voice,client,ring})
+const links=invitationsUI({context,dialog,modal,api,refresh,notify,escape})
+const manage=management({context,dialog,modal,api,refresh,notify,escape,action,
+  select(id){ serverId=id;render() }})
 let serverId = Number(localStorage.getItem(storage+'server'))
 let channelId = Number(localStorage.getItem(storage+'channel'))
 const updates=releaseCenter(dialog,modal,()=>{
@@ -111,6 +117,7 @@ function api(op,...args) {
     let data
     try {data=JSON.parse(raw)} catch {throw new Error('Ответ Mortcord повреждён.')}
     if (!response.ok) throw new Error(typeof data?.error==='string'?data.error.slice(0,256):'Запрос отклонён')
+    if(!ring && large) for(const s of data.servers??[]) normalizeRoles(s)
     if(ring && op==='state') {
       if(data?.same===true && snapshot && Object.keys(data).length===1) return snapshot.data
       checkState(data)
@@ -138,8 +145,10 @@ function put(id,html) {
   if(old===html) return false
   previous.set(id,html)
   const root=$(id)
+  const listTop=id==='#people'?root.querySelector('.people-list')?.scrollTop:0
   const active=root.contains(document.activeElement)?document.activeElement.dataset:null
   root.innerHTML=html
+  if(listTop && html) root.querySelector('.people-list').scrollTop=listTop
   paintAvatars(root)
   if(active?.action) {
     const same=[...root.querySelectorAll('button')].find(b=>b.dataset.action===active.action && b.dataset.id===active.id)
@@ -187,34 +196,69 @@ function drawer(name='') {
   $(focus)?.focus({preventScroll:true})
 }
 
-function renderChannels(kind) {
-  const text = kind==='text'
-  const locked=!text && !rights.allowed('voice')
-  const listenOnly=!text && !locked && rights.member.voiceMuted
-  const group = server.channels.filter(c=>c.kind===kind)
-  return `<section class="group"><div class="group-head"><h3>${text?'Текстовые':'Голосовые'}</h3>
-    ${rights.allowed('channels')?btn('channel','plus',text?'Создать текстовый канал':'Создать голосовой канал',kind):''}</div>
-    ${group.map(c=>{
+function voiceStatus(p,blocked=false) {
+  const local=p && p.id===state.me && p.session===voice.session
+  const deaf=(local?voice.status:p?.status)==='deaf'
+  const mic=blocked||p?.muted||(local?voice.status:p?.status)==='mic'
+  const status=deaf?'deaf':mic?'mic':'on'
+  const label=deaf?'Звук и микрофон выключены':mic?(blocked||p?.muted?'Микрофон отключён на сервере':'Микрофон выключен'):''
+  return {status,html:label?`<span class="restriction" role="img" aria-label="${label}" title="${label}">${icon(deaf?'deaf':'muted',16)}</span>`:''}
+}
+function renderGroup(kind,section) {
+  const group=server.channels.filter(c=>section?c.section===section.id:!c.section && c.kind===kind)
+  const title=section?.name||(kind==='text'?'Текстовые':'Голосовые')
+  if(!group.length && !section && !rights.allowed('channels'))return ''
+  const id=section?.id||kind
+  const folded=section && collapsed.has(section.id)
+  return `<section class="group"><div class="group-head" data-section="${section?.id||0}" data-kind="${kind}">
+    ${section?`<button class="fold" data-action="fold" data-id="${section.id}" aria-expanded="${!folded}">${icon('down',14)}<span class="cut">${escape(title)}</span></button>`:`<h3>${title}</h3>`}
+    ${(section?section.canManage:rights.allowed('channels'))?btn('channel','plus','Создать канал',id):''}</div>
+    ${folded?'':group.map(c=>{
+      const text=c.kind==='text'
+      const locked=!text && (!rights.allowed('voice') || c.canUse===false)
+      const listenOnly=!text && !locked && rights.member.voiceMuted
       const selected=text ? c.id===channel.id : c.id===voice.channelId
-      const symbol = !text?'volume':c.name==='анонсы'?'announcement':'hash'
-      const inCall = state.voice.members.filter(p=>p.channel===c.id)
+      const symbol=!text?'volume':c.name==='анонсы'?'announcement':'hash'
+      const inCall=state.voice.members.filter(p=>p.channel===c.id)
       const saved=text && !selected && drafts.get(c.id)?.trim()
       const hint=locked?'Недоступно для вашей роли':listenOnly?'Только прослушивание':c.name+(saved?' · Черновик':'')
       return `<button class="row channel ${selected?'selected':''}" data-id="${c.id}" data-action="${text?'open':'voice'}" aria-current="${selected}" title="${escape(hint)}"
         ${locked?'aria-disabled="true"':''} ${listenOnly?'data-listen-only="true"':''}>
         ${icon(listenOnly?'muted':symbol)}<span class="cut">${escape(c.name)}</span>
         ${saved?`<span class="draft" role="img" aria-label="Черновик">${icon('pencil',15)}</span>`:''}${c.private||locked?icon('lock',15):''}
+        ${server.magic===c.id?`<span class="magic-flag" title="Открыт для Магии">${icon('magic',15)}</span>`:''}
         ${inCall.length?`<small>${inCall.length}</small>`:''}</button>
-        ${inCall.map(p=>`<button class="listener" data-action="member" data-id="${p.id}">${avatar(p.id)}
-          <span class="cut">${escape(users.get(p.id).name)}</span>${p.muted?icon('muted',15):''}</button>`).join('')}`
+        ${inCall.map(p=>{
+          const indicator=voiceStatus(p)
+          return `<button class="listener" data-action="member" data-id="${p.id}" data-voice-status="${indicator.status}">${avatar(p.id)}
+            <span class="cut">${escape(users.get(p.id).name)}</span>${indicator.html}</button>`
+        }).join('')}`
     }).join('')}</section>`
 }
+const collapsed=new Set()
+function renderChannels(){
+  put('#channels',renderGroup('text')+renderGroup('voice')+(server.sections||[]).map(s=>renderGroup('section',s)).join('')+
+    (rights.allowed('channels') && server.sections?.length<12?`<button class="row add-section" data-action="section">${icon('folder',16)}Создать раздел</button>`:''))
+}
+let lastCall,lastStatus
 function renderCall() {
+  const activeCall=Boolean(voice.connecting||voice.channelId)
+  if(activeCall!==lastCall){
+    lastCall=activeCall
+    window.chrome?.webview?.postMessage(activeCall?'call:active':'call:idle')
+  }
   if(!state?.me) return audio.sync()
   const room = voice.channelId && state.servers.find(s=>s.channels.some(c=>c.id===voice.channelId))
     ?.channels.find(c=>c.id===voice.channelId)
   const active = voice.connecting || room
+  const q=voice.quality
+  if(lastStatus!==voice.status && server && channel) {
+    lastStatus=voice.status
+    renderChannels()
+    renderPeople()
+  }
   put('#call',active?`<div class="call-name">${icon('volume',18)}<strong class="cut">${voice.connecting?'Подключение…':escape(room.name)}</strong>
+    ${q?`<span class="quality ${q.lossPercent>3||q.jitterMs>60?'weak':''}" title="Джиттер ${q.jitterMs} мс · Потери ${q.lossPercent}%">${icon('bars',16)}</span>`:''}
     ${btn('leave','phone','Отключиться','','end')}</div>
     ${voice.retry?'<button class="relay-status retry" data-action="retryVoice">Повторить подключение</button>':
       voice.route?`<span class="relay-status" role="status">${escape(voice.route)}</span>`:''}
@@ -224,35 +268,41 @@ function renderCall() {
     ${btn('deafen','headphones',voice.deafened?'Включить звук':'Отключить звук','',voice.deafened?'off':'')}</div>`:''}`:'')
   audio.sync()
 }
+const resources=()=>`<div class="resources">
+  <button data-action="telegram" title="Новости в Telegram">${icon('send',15)}Новости</button>
+  <button data-action="github" title="Mortcord на GitHub">${icon('link',15)}GitHub</button></div>`
 function renderPeople() {
-  const list = server.members.slice().sort((a,b)=> (b.id===state.me)-(a.id===state.me))
-  const parts = [true,false].map(online=>{
-    const people = list.filter(m=>users.get(m.id).online===online)
-    if(!people.length) return ''
-    return `<section class="group ${online?'':'away'}">${title(online?'В сети':'Не в сети',people.length)}
-      ${people.map(({id,role:r,voiceMuted,textMuted})=>`<button class="row member" data-action="member" data-id="${id}" title="${escape(users.get(id).name)} · ${escape(roleName(server,r))}">
-        ${avatar(id,true)}<span class="member-name"><span class="cut">${escape(users.get(id).name)}</span>
-          ${r.startsWith('r')?`<small class="cut">${escape(roleName(server,r))}</small>`:''}</span>
-        ${voiceMuted?`<span class="restriction" title="Голос отключён">${icon('muted',15)}</span>`:''}
-        ${textMuted?`<span class="restriction" title="Чат отключён">${icon('chatOff',15)}</span>`:''}
-        ${r==='owner'?`<span class="crown" title="Владелец">${icon('crown',16)}</span>`:r==='member'||r.startsWith('r')?'':`<small class="badge cut ${escape(r)}">${escape(roleName(server,r))}</small>`}
-      </button>`).join('')}</section>`
+  const list=server.members.slice().sort((a,b)=>Number(users.get(b.id).online)-Number(users.get(a.id).online)||
+    (b.id===state.me)-(a.id===state.me)||users.get(a.id).name.localeCompare(users.get(b.id).name,'ru'))
+  const roleOrder=r=>({owner:0,admin:1,moderator:2,member:4,guest:5,none:6})[r.id]??3
+  const parts=[...server.roles].sort((a,b)=>roleOrder(a)-roleOrder(b)).map(role=>{
+    const people=list.filter(m=>m.role===role.id)
+    if(!people.length)return ''
+    return `<section class="group" data-role="${role.id}">${title(escape(role.name),people.length)}
+      ${people.map(({id,voiceMuted,textMuted})=>{
+        const call=state.voice.members.find(p=>p.id===id && server.channels.some(c=>c.id===p.channel))
+        const indicator=voiceStatus(call,voiceMuted)
+        return `<button class="row member ${users.get(id).online?'':'away'}" data-action="member" data-id="${id}" data-voice-status="${indicator.status}" title="${escape(users.get(id).name)} · ${escape(role.name)}">
+        ${avatar(id,true)}<span class="member-name cut">${escape(users.get(id).name)}</span>
+        ${indicator.html}${textMuted?`<span class="restriction" title="Чат отключён">${icon('chatOff',15)}</span>`:''}
+        ${role.id==='owner'?`<span class="crown" title="Владелец">${icon('crown',16)}</span>`:''}
+      </button>`}).join('')}</section>`
   }).join('')
   put('#people',`<div class="people-title"><strong>Участники</strong><span class="counter">${list.length}</span>
     ${peoplePanel()?btn('dismiss','close','Закрыть участников'):btn('roles','shield','Роли и права')}</div>
-    ${parts}<div class="people-actions">${rights.allowed('invite')?`<button class="row" data-action="invite">${icon('invite')}Пригласить</button>`:''}
-    ${peoplePanel()?`<button class="row" data-action="roles">${icon('shield')}Роли и права</button>`:''}</div>`)
+    <div class="people-list">${parts}</div><div class="people-actions">${rights.allowed('invite')?`<button class="row" data-action="invite">${icon('invite')}Пригласить</button>`:''}
+    ${peoplePanel()?`<button class="row" data-action="roles">${icon('shield')}Роли и права</button>`:''}${resources()}</div>`)
 }
 function renderNav() {
   const brand = '<span class="brand"><img src="/mark.svg" alt="">mortcord</span>'
-  put('#servers',`<img class="mark" src="/mark.svg" alt="Mortcord"><span class="divider"></span>
+  put('#servers',`<button class="home-button" data-action="homeMenu" aria-label="Меню Mortcord" title="Открыть меню Mortcord"><img class="mark" src="/mark.svg" alt=""></button><span class="divider"></span>
     <div class="server-list">${state.servers.map(s=>`<button class="server-tile ${s.id===server.id?'current':''}" data-action="server" data-id="${s.id}" title="${escape(s.name)}" aria-label="${escape(s.name)}">
       ${serverImage(s.avatar)||initial(s.name)}</button>`).join('')}</div>
     ${state.canCreateServer===false?'':btn('create','plus','Создать сервер')}${btn('join','compass','Войти на сервер')}${btn('theme','palette','Оформление')}`)
   put('#server',`<div class="brand-row">${brand}${btn('theme','palette','Выбрать дизайн')}</div>
     <button class="cover" data-action="settings" title="${escape(server.name)} · Настройки сервера">
       ${serverImage(server.avatar)}<span class="cut">${escape(server.name)}</span>${icon('down',18)}</button>`)
-  put('#channels',renderChannels('text')+renderChannels('voice'))
+  renderChannels()
   put('#profile',`<button class="row" data-action="profile" title="Настройки профиля">
     ${avatar(state.me,true)}<span class="bio"><strong class="cut">${escape(users.get(state.me).name)}</strong><small>${offline?'Нет связи':'В сети'}</small></span>${icon('settings',19)}</button>${btn('audio','audio','Микрофон и звук')}`)
   put('#top',`${btn('menu','menu','Каналы и серверы')}<strong class="topic">${icon(channel.private?'lock':'hash',24)}<span class="cut">${escape(channel.name)}</span></strong>
@@ -303,11 +353,11 @@ function startScreen(welcome) {
   }
   const canCreate=state.canCreateServer!==false
   put('#home',`<h1>Привет, <bdi>${escape(users.get(state.me).name)}</bdi>!</h1>
-    <p>Для входа на сервер понадобится ссылка от друга.</p>
+    <p>Создайте свой сервер или присоединитесь к друзьям.</p>
     <div class="start-actions">
       ${canCreate?`<button class="primary" data-action="create">${icon('plus')}Создать сервер</button>`:''}
       <button class="${canCreate?'secondary':'primary'}" data-action="join">${icon('compass')}Войти на сервер</button>
-    </div>${archiveList()}`)
+    </div>${magicButton()}${archiveList()}${resources()}`)
   if(wasWelcome && !dialog.open) $('#home .start-actions button').focus({preventScroll:true})
 }
 function render() {
@@ -343,9 +393,12 @@ function render() {
   }
   server=next
   rights=current
-  if(inviteChange && dialog.open && !$('.invites button:disabled')) invitations()
+  if(inviteChange && dialog.open && !$('.invites button:disabled')) links.show()
   const old=channel?.id
   channel=server.channels.find(c=>c.id===channelId&&c.kind==='text')||server.channels.find(c=>c.kind==='text')
+  rights.write=rights.write && channel.canUse!==false
+  if(old && !state.servers.some(s=>s.channels.some(c=>c.id===old))) draft.value=''
+  for(const id of drafts.keys()) if(!state.servers.some(s=>s.channels.some(c=>c.id===id))) drafts.delete(id)
   serverId=server.id
   channelId=channel.id
   if(old!==channelId) {
@@ -357,10 +410,10 @@ function render() {
     search.value=''
     $('#search').hidden=true
     showEmoji(false)
-    document.title='#'+channel.name+' · '+server.name+' · Mortcord'
     localStorage.setItem(storage+'server',serverId)
     localStorage.setItem(storage+'channel',channelId)
   }
+  document.title='#'+channel.name+' · '+server.name+' · Mortcord'
   renderNav()
   renderMessages(old!==channelId)
   roles.sync()
@@ -375,6 +428,8 @@ async function refresh() {
     if(state.me) voice.update(state.me,state.voice)
     else if(voice.session || voice.connecting) voice.leave(true)
     if(changed) render()
+    links.grant()
+    links.pending()
     updates.offer()
   } catch {
     if(!offline) notify('Нет связи с Mortcord. Повторяем подключение…')
@@ -394,6 +449,7 @@ async function poll() {
 const input = (label, placeholder='', value='', max=48) => `<label>${label}
   <input name="name" required autocomplete="off" maxlength="${max}" placeholder="${placeholder}" value="${escape(value)}" autofocus></label>`
 function modal(heading, content, form='', submit='Сохранить') {
+  manage.close()
   audio.release()
   const previousTitle=dialog.querySelector('h2')?.textContent
   dialog.className=dialog.open && previousTitle!==heading?'changing':''
@@ -407,6 +463,42 @@ function modal(heading, content, form='', submit='Сохранить') {
   dialog.querySelector('[autofocus]')?.focus()
 }
 const option = (action,glyph,text,id='') => `<button class="row option" data-action="${action}" data-id="${id}">${icon(glyph)}${text}${icon('right',16)}</button>`
+function magicButton(){
+  return !state.voice?.magic?'':`<button data-action="magic" class="magic-join" ${busy&&matching?'disabled':''}>
+    ${icon('magic',22)}<span><strong>Магия</strong><small>Вступить на случайный сервер и сразу поговорить</small></span>${icon('right',16)}</button>`
+}
+let matching=false
+async function findConversation(button) {
+  if(matching || busy || voice.connecting)return
+  if(voice.channelId) {
+    if(dialog.open) dialog.close()
+    return notify('Завершите текущий разговор перед поиском.')
+  }
+  matching=true
+  busy=true
+  button.disabled=true
+  const label=button.querySelector('strong')
+  if(label) label.textContent='Ищем собеседников…'
+  try {
+    const result=await links.find()
+    snapshot=null
+    serverId=result.id
+    dialog.close()
+    drawer()
+    await refresh()
+    if(server?.id!==result.id || !server.channels.some(c=>c.id===result.channel && c.kind==='voice' && c.canUse))
+      throw new Error('Вступление завершено. Проверьте доступ к голосовому каналу.')
+    await voice.join(result.channel,state.voice.relay===true,state.voice.magic===true)
+    await refresh()
+  } catch(error) {
+    if(dialog.open) dialog.close()
+    notify(error.message)
+  } finally {
+    matching=busy=false
+    for(const item of document.querySelectorAll('[data-action=magic]')) item.disabled=false
+    if(label) label.textContent='Магия'
+  }
+}
 function toggleSearch() {
   $('#search').hidden=!$('#search').hidden
   if($('#search').hidden) {
@@ -418,39 +510,7 @@ function toggleSearch() {
     search.focus()
   }
 }
-const inviteButtons=new WeakMap()
-const joinInvites=new WeakMap()
-function invitations(fresh) {
-  const ttl=$('#inviteTTL')?.value??'604800'
-  const single=$('#singleInvite')?.checked??network()
-  const codes=server.invites.slice().sort((a,b)=>(b.code===fresh)-(a.code===fresh)||b.expires-a.expires)
-  modal('Приглашения',`<div class="invites">
-    <label for="inviteTTL">Срок действия ссылки</label>
-    <select id="inviteTTL">
-      <option value="3600">1 час</option>
-      <option value="86400">24 часа</option>
-      <option value="604800">7 дней</option>
-      <option value="2592000">30 дней</option>
-      <option value="0">Бессрочно</option>
-    </select>
-    <label class="privacy"><input type="checkbox" id="singleInvite" ${single?'checked':''}>Только для одного человека</label>
-    <button class="primary" data-action="newInvite">${icon('plus')}Создать ссылку</button>
-    <p role="alert" class="dialog-error"></p>
-    <small>${ring?'В ссылке есть ключ переписки. Отправьте её лично. Отзыв закроет вход по ссылке, но уже полученный ключ останется у участника.':'Ссылки этой сборки работают только на этом компьютере.'}</small>
-    ${codes.map(({code,expires,once})=>`<article>
-      <div class="invite-code">
-        <input aria-label="Ссылка на сервер" value="${escape(ring?'mortcord://join/#'+code.slice(0,4)+'…':inviteLink(code))}" autocomplete="off" readonly>
-        <button data-action="copy" title="Скопировать ссылку" aria-label="Скопировать ссылку">${icon('copy',17)}Копировать</button>
-      </div>
-      <footer><span>${once?'На одного · ':''}${expires?'До '+new Date(expires*1000).toLocaleString('ru-RU',{dateStyle:'short',timeStyle:'short'}):'Бессрочно'}</span>
-        <button data-action="revoke">Отозвать</button></footer>
-    </article>`).join('')}
-  </div>`)
-  $('#inviteTTL').value=ttl
-  dialog.querySelectorAll('.invites article').forEach((row,i)=>{
-    for(const button of row.querySelectorAll('button')) inviteButtons.set(button,codes[i].code)
-  })
-}
+// Настройки пользователя и сервера.
 function avatarDialog(personal=false) {
   const target=personal?users.get(state.me):server
   modal(personal?'Мой аватар':'Аватар сервера',`<div class="avatar-picker ${personal?'personal':''}">
@@ -493,8 +553,34 @@ function leaveDialog() {
 }
 async function action(button) {
   const {action:a,id,emoji}=button.dataset
+  if(matching && ['voice','homeMenu','create','join','restore','settings','server'].includes(a)) return
   const n=Number(id)
   switch(a) {
+    case 'homeMenu':
+      modal('Mortcord',state.me?
+        magicButton()+(state.canCreateServer===false?'':option('create','plus','Создать сервер'))+
+        option('join','compass','Войти на сервер')+option('profile','settings','Мой профиль')+resources():
+        option('theme','palette','Оформление')+option('updates','download','Обновления')+resources())
+      break
+    case 'magic': await findConversation(button);break
+    case 'magicSettings': manage.magic(n); break
+    case 'telegram':
+    case 'github': {
+      if(window.chrome?.webview) window.chrome.webview.postMessage('open:'+a)
+      else window.open(a==='telegram'?'https://t.me/VKUP_AUTO':'https://github.com/nookie14883/mortcord','_blank','noopener,noreferrer')
+      break
+    }
+    case 'inviteHandler': links.toggle();break
+    case 'fold':
+      if(collapsed.has(n)) collapsed.delete(n)
+      else collapsed.add(n)
+      renderChannels()
+      break
+    case 'section':
+    case 'deleteSection': manage.section(n,a==='deleteSection');break
+    case 'editChannel':
+    case 'accessChannel': manage.channel(n,'text',a==='accessChannel');break
+    case 'deleteChannel': manage.removeChannel(n);break
     case 'menu': drawer('menu'); break
     case 'people':
       if(peoplePanel()) drawer('people')
@@ -536,6 +622,8 @@ async function action(button) {
       modal(server.name,(rights.allowed('invite')?option('invite','invite','Приглашения'):'')+
         (rights.allowed('avatar')?option('avatar','image','Аватар сервера'):'')+
         (rights.allowed('channels')?option('channel','plus','Создать канал','text'):'')+option('roles','shield','Роли и права')+
+        (rights.allowed('channels') && server.sections?option('section','folder','Создать раздел'):'')+
+        (state.voice.magic && ['owner','admin'].includes(rights.member.role)?option('magicSettings','magic','Магия'):'')+
         (state.canCreateServer===false?'':option('create','plus','Создать сервер'))+option('join','compass','Войти на сервер')+
         option('leaveServer','logout','Покинуть сервер'))
       break
@@ -560,23 +648,17 @@ async function action(button) {
     case 'openInvite': {
       const message=channel.messages.find(m=>m.id===n)
       if(!message) return
-      const link=messageLinks(message.text,network())[Number(button.dataset.part)]
-      const invite=parseInvite(link,network())
+      const link=messageLinks(message.text,network(),client.api)[Number(button.dataset.part)]
+      const invite=parseInvite(link,network(),client.api)
       modal('Войти на сервер?',`<p>Приглашение от ${escape(users.get(message.author).name)}. После вступления участники сервера увидят ваш ник и аватар.</p>`,'join','Войти')
-      joinInvites.set($('#edit'),invite)
+      $('#edit').invitation=invite
       break
     }
     case 'join':
       modal('Войти на сервер',input('Ссылка-приглашение','Вставьте ссылку от друга','',180),'join','Войти')
-      $('#edit input').type='password'
+      $('#edit input').spellcheck=false
       break
-    case 'channel':
-      modal('Новый канал',`<div class="type">
-        <label><input type="radio" name="kind" value="text" ${id==='text'?'checked':''}>${icon('hash')} Текстовый</label>
-        <label><input type="radio" name="kind" value="voice" ${id==='voice'?'checked':''}>${icon('volume')} Голосовой</label>
-        </div>`+input('Название канала',id==='text'?'идеи':'Комната')+`
-        ${rights.allowed('private')?'<label class="privacy"><input type="checkbox" name="private"> Только ролям с доступом к закрытым каналам</label>':''}`,'channel','Создать канал')
-      break
+    case 'channel': manage.channel(0,id==='voice'?'voice':'text',false,n||0); break
     case 'profile':
       modal('Мой профиль',`<button type="button" class="row option" data-action="userAvatar">${avatar(state.me)}Изменить аватар${icon('right',16)}</button>`+
         input('Ник','',users.get(state.me).name,32)+
@@ -584,7 +666,9 @@ async function action(button) {
           <button type="button" class="icon" data-action="copyId" aria-label="Скопировать ID">${icon('copy',17)}</button></div>`,'profile')
       dialog.insertAdjacentHTML('beforeend',archiveList())
       dialog.insertAdjacentHTML('beforeend',`<p class="version">Mortcord ${escape(client.version)} · ${ring?'Бета':'Локально'}</p>
-        ${option('audio','audio','Микрофон и звук')}${option('updates','download','Обновления')}`)
+        ${option('audio','audio','Микрофон и звук')}${option('updates','download','Обновления')}
+        ${ring?`<button class="row option" data-action="inviteHandler" title="Изменить обработчик ссылок mortcord:// для этого пользователя Windows">${icon('link')}Открывать ссылки из браузера<small></small></button>`:''}${resources()}`)
+      links.sync()
       break
     case 'audio': audio.show(); break
     case 'updates': updates.show(); break
@@ -594,46 +678,15 @@ async function action(button) {
       button.innerHTML=icon('check',17)
       break
     case 'member': roles.member(n); break
-    case 'invite': invitations(); break
+    case 'invite': links.show(); break
     case 'newInvite':
-    case 'revoke': {
-      const create=a==='newInvite'
-      const code=create?randomHex(16):inviteButtons.get(button)
-      if(!code) return
-      const current=serverId
-      button.disabled=true
-      try {
-        if(create && ring) ring.invite(current,code)
-        const command=create?($('#singleInvite').checked?'invite_once':'invite'):'revoke'
-        if(create) await api(command,current,code,$('#inviteTTL').value)
-        else await api(command,current,code)
-        await refresh()
-        if(dialog.open && $('.invites') && current===serverId) invitations(code)
-      } catch(err) {
-        if($('.dialog-error')) $('.dialog-error').textContent=err.message
-        button.disabled=false
-      }
-      break
-    }
-    case 'copy': {
-      const code=inviteButtons.get(button)
-      if(!code || !rights.allowed('invite') || !server.invites.some(t=>t.code===code)) return invitations()
-      // Собираем полное приглашение только в момент копирования.
-      const full=ring?ring.invite(server.id,code):inviteLink(code)
-      try { await navigator.clipboard.writeText(full); button.innerHTML=icon('check',17)+'Скопировано' }
-      catch {
-        if(!button.isConnected || !dialog.open) return
-        const field=button.parentElement.querySelector('input')
-        field.value=full
-        field.onblur=()=>{field.value=field.defaultValue}
-        field.select()
-      }
-      break
-    }
+    case 'revoke':
+    case 'copy': await links.change(button); break
     case 'roles': roles.list(); break
     case 'newRole': roles.editor(); break
     case 'editRole': roles.editor(id); break
     case 'deleteRole': roles.confirm('roleDelete',id); break
+    case 'restoreRole': roles.confirm('roleRestore',id); break
     case 'kick': roles.confirm('kick',id); break
     case 'muteText':
     case 'muteVoice':
@@ -663,8 +716,8 @@ async function action(button) {
       await refresh()
       break
     case 'voice':
-      if(!rights.allowed('voice')) return notify('Голосовые каналы недоступны для вашей роли')
-      await voice.join(n,state.voice.relay===true)
+      if(!rights.allowed('voice') || server.channels.find(c=>c.id===n)?.canUse===false) return notify('Канал недоступен для вашей роли')
+      await voice.join(n,state.voice.relay===true,state.voice.magic===true)
       await refresh()
       break
     case 'retryVoice':
@@ -694,7 +747,7 @@ async function edit(form) {
       }
       break
     case 'join': {
-      const invite=joinInvites.get(form)??parseInvite(name,network())
+      const invite=form.invitation??parseInvite(name,network(),client.api)
       result=await api('join_server',invite.code)
       serverId=result.id
       if(ring) {
@@ -715,14 +768,20 @@ async function edit(form) {
       await api('leave',serverId,data.get('successor')||'')
       if(server.channels.some(c=>c.id===voice.channelId)) await voice.leave()
       break
+    case 'sectionSave':
+    case 'sectionDelete':
+    case 'magicSettings':
+    case 'channelDelete':
     case 'channel':
-      result=await api('create_channel',serverId,data.get('kind'),name,data.has('private')?'1':'0')
-      if(data.get('kind')==='text') channelId=result.id
-      else notify('Голосовой канал создан')
+      result=await manage.submit(form,data)
+      if(type==='channel' && !form.dataset.target && data.get('kind')==='text') channelId=result.id
+      if(type==='magicSettings') notify(data.has('enabled')?'Магия включена':'Магия выключена')
+      if(type==='sectionSave') collapsed.delete(result.id)
       break
     case 'role':
     case 'roleSave':
     case 'roleDelete':
+    case 'roleRestore':
     case 'kick': return roles.submit(form,data)
     case 'profile': await api('rename',name); break
   }
@@ -836,6 +895,7 @@ async function launch() {
   if(client.api!=='/api') {
     ring=await keyring(profile.token,storage)
     profile.token=await sha256(profile.token)
+    links.ready()
   }
   poll()
 }

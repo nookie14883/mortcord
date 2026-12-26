@@ -41,6 +41,11 @@ const paths = {
   announcement:'M4 9h4l12-5v15L8 14H4q-2 0-2-2v-1q0-2 2-2Zm4 0v5l2 6H6l-2-6',
   react:'M12 3a9 9 0 1 0 9 9M9 9v1m5-1v1m-6 4q4 5 8 0m3-13v7m-3.5-3.5h7',
   copy:'M8 8h12v13H8ZM4 16V3h11',
+  folder:'M3 19V5q0-1 1-1h5l3 3h8q1 0 1 1v11q0 1-1 1H4q-1 0-1-1ZM12 10v7m-3.5-3.5h7',
+  deaf:'M3 3l18 18M3 16v-4q0-2 1-4m3-4a9 9 0 0 1 14 8v4M3 13h4v7H5a2 2 0 0 1-2-2Zm14 0h4m-4 4v3h3',
+  magic:'m4 20-1-1L15 7l2 2L5 21Zm7-9 2 2M5 2v6M2 5h6m11 7v7m-3.5-3.5h7M19 2v4m-2-2h4',
+  link:'m9 15 6-6m-5-2 2.7-2.7a5 5 0 0 1 7 7L17 14m-3 3-2.7 2.7a5 5 0 0 1-7-7L7 10',
+  bars:'M4 20v-3m5 3v-8m5 8V8m5 12V4',
 }
 export function icon(name, size = 20) {
   return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${paths[name]}"/></svg>`

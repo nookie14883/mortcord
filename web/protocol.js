@@ -4,7 +4,7 @@ const list=(v,max)=>Array.isArray(v) && v.length<=max
 const string=(v,max)=>typeof v==='string' && v.length<=max
 const name=v=>string(v,96) && !!v.trim()
 const portrait=(v,max)=>v===null || string(v,max) && /^\/9j\/[a-zA-Z0-9+/]*={0,2}$/.test(v)
-const validRole=v=>string(v,24) && /^(owner|admin|moderator|member|guest|r[1-9]\d*)$/.test(v)
+const validRole=v=>string(v,24) && /^(owner|admin|moderator|member|guest|none|r[1-9]\d*)$/.test(v)
 const invalid=()=>new Error('Не удалось проверить ответ Mortcord.')
 
 function unique(rows,max) {
@@ -15,6 +15,15 @@ function unique(rows,max) {
     ids.add(row.id)
   }
   return ids
+}
+
+// До версии 0.9 клиент понимал только guest. Одинаково для локального и сетевого движков.
+export function normalizeRoles(server) {
+  if(server.baseRole===undefined) return
+  if(server.baseRole?.id!=='none'||!list(server.roles,17)) throw invalid()
+  server.roles.push(server.baseRole)
+  delete server.baseRole
+  for(const m of server.members) if(m.unassigned===true) m.role='none'
 }
 
 export function checkState(data) {
@@ -31,7 +40,13 @@ export function checkState(data) {
     const members=unique(server.members,32)
     if(!name(server.name) || !portrait(server.avatar,61440) || !members.has(data.me) ||
        server.members.some(m=>!users.has(m.id) || !validRole(m.role))) throw invalid()
-    if(!list(server.roles,17) || server.roles.some(r=>!validRole(r?.id) || !name(r.name)
+    normalizeRoles(server)
+    if(server.sections!==undefined) {
+      unique(server.sections,12)
+      if(server.sections.some(s=>!name(s.name))) throw invalid()
+    }
+    if(server.magic!=null && !id(server.magic)) throw invalid()
+    if(!list(server.roles,18) || server.roles.some(r=>!validRole(r?.id) || !name(r.name)
       || !list(r.permissions,8) || r.permissions.some(k=>!string(k,32)))) throw invalid()
     if(!list(server.invites,10) || server.invites.some(t=>!string(t?.code,32)
       || !/^[0-9a-f]{32}$/i.test(t.code) || !Number.isSafeInteger(t.expires) || t.expires<0
@@ -39,6 +54,10 @@ export function checkState(data) {
     if(!list(server.channels,24) || !server.channels.some(c=>c?.kind==='text')) throw invalid()
     for(const c of server.channels) {
       if(!id(c?.id) || channels.has(c.id) || !name(c.name) || !['text','voice'].includes(c.kind)) throw invalid()
+      if(c.section && !id(c.section)) throw invalid()
+      for(const roles of [c.visibleRoles,c.useRoles]) {
+        if(roles!=null && roles!=='@private' && (!list(roles,18)||roles.some(r=>!validRole(r)))) throw invalid()
+      }
       channels.add(c.id)
       if(c.kind==='voice') rooms.set(c.id,members)
       unique(c.messages,c.kind==='text'?80:0)
@@ -51,8 +70,12 @@ export function checkState(data) {
   }
   const voice=data.voice
   unique(voice?.members,64)
-  if((voice.relay!==undefined && typeof voice.relay!=='boolean')
+  if(data.magicRequests!==undefined && (!list(data.magicRequests,4)||data.magicRequests.some(r=>
+    !id(r?.user)||!id(r.server)||!id(r.channel)||!string(r.key,130)||!/^04[0-9a-f]{128}$/.test(r.key)))) throw invalid()
+  if([voice.relay,voice.magic,voice.status].some(v=>v!==undefined && typeof v!=='boolean')
      || voice.members.some(m=>!rooms.get(m.channel)?.has(m.id) || !id(m.session) || typeof m.muted!=='boolean'
+       || (m.status!==undefined && !['mic','deaf','on'].includes(m.status))
+       || (m.v4!==undefined && typeof m.v4!=='boolean')
        || (m.key!==undefined && (!string(m.key,130) || !/^04[0-9a-f]{128}$/.test(m.key)))
        || (m.relay!==undefined && (typeof m.relay!=='boolean' || !m.key)))
      || !list(voice.signals,7) || voice.signals.some(s=>!id(s?.from) || !id(s.session) || !string(s.payload,16384))) throw invalid()

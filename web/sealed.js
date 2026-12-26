@@ -19,10 +19,12 @@ export function inviteLink(code) {
 }
 
 // Older clients shared the same payload without the URI prefix.
-export function parseInvite(value, network) {
+export function parseInvite(value, network, api='') {
   if(typeof value==='string') {
     const text=value.toLowerCase()
-    const payload=text.startsWith(linkPrefix)?text.slice(linkPrefix.length):text
+    const web=api.toLowerCase()+'#join/'
+    const payload=network && api && text.startsWith(web)?text.slice(web.length):
+      text.startsWith(linkPrefix)?text.slice(linkPrefix.length):text
     const pattern=network?/^[0-9a-f]{32}\.[0-9a-f]{64}$/:/^[0-9a-f]{32}$/
     if(pattern.test(payload)) {
       const [code,key]=payload.split('.')
@@ -31,6 +33,22 @@ export function parseInvite(value, network) {
   }
   throw new Error('Проверьте приглашение. Вставьте ссылку целиком.')
 }
+
+// Одноразовая пара ключей для получения обычного приглашения через Магию.
+const curve={name:'ECDH',namedCurve:'P-256'}
+export async function ticket() {
+  const pair=await crypto.subtle.generateKey(curve,false,['deriveKey'])
+  const pub=hex(new Uint8Array(await crypto.subtle.exportKey('raw',pair.publicKey)))
+  return {pub,privateKey:pair.privateKey}
+}
+async function exchange(privateKey, pub) {
+  if(typeof pub!=='string' || !/^04[0-9a-f]{128}$/.test(pub)) throw new Error(invalid)
+  const bytes=Uint8Array.from(pub.match(/../g),v=>parseInt(v,16))
+  const publicKey=await crypto.subtle.importKey('raw',bytes,curve,false,[])
+  return crypto.subtle.deriveKey({name:'ECDH',public:publicKey},privateKey,
+    {name:'AES-GCM',length:256},false,['encrypt','decrypt'])
+}
+const magicContext=(id,user,pub)=>'mortcord-magic1:'+id+':'+user+':'+pub
 
 // mc1. + Base64(12 байт IV, шифртекст, 16 байт тега GCM).
 async function encrypt(key, context, bytes) {
@@ -185,6 +203,16 @@ export async function keyring(masterHex,storagePrefix) {
 
   return {
     create:id=>accept(id,hex(crypto.getRandomValues(new Uint8Array(32)))),
+    async grant(id,user,pub) {
+      const {privateKey,pub:sender}=await ticket()
+      return sender+await encrypt(await exchange(privateKey,pub),magicContext(id,user,pub),bytesOfKey(required(id).secret))
+    },
+    async receive(id,user,{pub,privateKey},envelope) {
+      if(typeof envelope!=='string' || envelope.length!==214) throw new Error(invalid)
+      const key=await exchange(privateKey,envelope.slice(0,130))
+      const bytes=await decrypt(key,magicContext(id,user,pub),envelope.slice(130))
+      await accept(id,hex(bytes))
+    },
     invite(id,code) {
       if(typeof code !== 'string' || !/^[0-9a-f]{32}$/i.test(code)) throw new Error('Неверный код приглашения.')
       return inviteLink(code.toLowerCase()+'.'+required(id).secret)

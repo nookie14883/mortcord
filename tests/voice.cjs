@@ -9,6 +9,13 @@ const host = 'http://127.0.0.1:4142'
 function observeAudio(synthetic) {
   window.cues = []
   window.playbacks = []
+  window.voiceStatuses = []
+  const requestApi = window.fetch
+  window.fetch = (url,options) => {
+    if (typeof options?.body==='string' && options.body.startsWith('voice_status\0'))
+      voiceStatuses.push(options.body.split('\0')[2])
+    return requestApi(url,options)
+  }
   const start = AudioBufferSourceNode.prototype.start
   AudioBufferSourceNode.prototype.start = function (...args) {
     const data = this.buffer.getChannelData(0)
@@ -86,6 +93,8 @@ async function received(page, matches, label) {
 const silent = (p,label) => received(p, rms=>rms < .003, label)
 const audible = (p,label) => received(p, rms=>rms > .05, label)
 const listener = page => page.locator('#channels .listener').filter({hasText:'Борис'})
+const status = (page,name,value) => page.locator('#channels .listener[data-voice-status="'+value+'"]')
+  .filter({hasText:name}).waitFor({state:'attached'})
 async function speaking(page, active) {
   // При отключении из канала исчезает вся строка участника.
   await listener(page).locator('.avatar.speaking').waitFor({state:active?'attached':'detached'})
@@ -395,6 +404,14 @@ async function main() {
     await Promise.all([owner, peer].map(waitForAudio))
     for (const page of [owner,peer]) {
       assert.equal(await page.evaluate(() => window.call.getConfiguration().iceServers.length), 0)
+      assert.ok(await page.evaluate(async () => {
+        const stats=await window.call.getStats()
+        const sender=[...stats.values()].find(s=>s.type==='outbound-rtp' && s.kind==='audio')
+        const codec=stats.get(sender?.codecId)
+        const params=window.call.remoteDescription.sdp.split('\r\n').find(s=>s.startsWith('a=fmtp:'+codec?.payloadType+' '))
+        return codec?.mimeType.toLowerCase()==='audio/opus' && params?.includes('useinbandfec=1') &&
+          params.includes('maxaveragebitrate=48000') && params.includes('stereo=0')
+      }), 'Согласованный Opus и исправление потерь')
       assert.equal(await page.locator('#call .relay-status').count(),0)
       assert.equal(await page.evaluate(()=>window.mic.readyState),'live')
     }
@@ -416,9 +433,12 @@ async function main() {
     await peer.waitForFunction(()=>!window.mic.enabled)
     await setServerMute(owner,peer,false)
     await audible(owner,'Не восстановился голос после снятия серверного мута')
+    // Ни PTT, ни локальная проба, ни модератор не меняют публичный переключатель.
+    assert.deepEqual(await peer.evaluate(()=>voiceStatuses),[])
     await click(peer, 'mute')
     assert.equal(await peer.evaluate(() => window.mic.enabled), false)
     await silent(owner,'Микрофон не выключился')
+    await status(owner,'Борис','mic')
     await Promise.all([speaking(peer,false),speaking(owner,false)])
     await setServerMute(owner,peer,true)
     await setServerMute(owner,peer,false)
@@ -428,12 +448,16 @@ async function main() {
     await click(peer, 'mute')
     assert.equal(await peer.evaluate(() => window.mic.enabled), true)
     await audible(owner,'Микрофон не включился')
+    await status(owner,'Борис','on')
+    assert.deepEqual(await peer.evaluate(()=>voiceStatuses),['mic','on'])
     await click(owner, 'deafen')
     assert.deepEqual(await owner.evaluate(() => [window.speaker.muted, window.mic.enabled]), [true, false])
     await speaking(owner,false)
+    await status(peer,'Алиса','deaf')
     await click(owner, 'deafen')
     assert.deepEqual(await owner.evaluate(() => [window.speaker.muted, window.mic.enabled]), [false, true])
     await speaking(owner,true)
+    await status(peer,'Алиса','on')
     await checkCues(owner,'deafen','undeafen')
 
     await click(peer, 'deafen')

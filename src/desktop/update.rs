@@ -216,9 +216,11 @@ pub(super) fn confirm() {
                 *s = State::Error(PROMPT_ERROR);
             } else if response != IDOK || window().is_null() {
                 *pending = false;
+            } else if super::call_active() {
+                *s = State::Error("Сначала выйдите из голосового канала.");
             } else if let Err(message) = install::apply(current, bytes) {
                 *s = State::Error(message);
-            } else if unsafe { PostMessageW(window(), WM_CLOSE, 0, 0) } == 0 {
+            } else if !super::close_after_update() {
                 *s = State::Error("Обновление установлено. Закройте окно Mortcord вручную.");
             }
         }

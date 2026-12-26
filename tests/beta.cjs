@@ -1,4 +1,4 @@
-// Изолированный клиент, два профиля WebView2 и настоящий локальный API беты.
+// Изолированные профили WebView2 и настоящий локальный API беты.
 const assert = require('node:assert/strict')
 const { spawn } = require('node:child_process')
 const { createHash, randomBytes } = require('node:crypto')
@@ -16,10 +16,10 @@ assert.equal(path.dirname(target), root)
 assert.equal(path.dirname(exe), path.join(target, 'debug'))
 const host = 'http://127.0.0.1:4141'
 const api = 'http://127.0.0.1:47831/mortcord/v1'
-const version = '0.8.1'
+const version = '0.9.0'
 const hash = text => createHash('sha256').update(text, 'ascii').digest('hex')
 const random = size => randomBytes(size).toString('hex')
-const assets = new Set(['index.html', 'app.js', 'profile.js', 'protocol.js', 'icons.js', 'voice.js', 'sounds.js', 'sealed.js','mic.js','audio.js','settings.css','updates.js',
+const assets = new Set(['index.html', 'app.js', 'profile.js', 'protocol.js', 'icons.js', 'voice.js', 'sounds.js', 'sealed.js','mic.js','audio.js','settings.css','updates.js','manage.js','manage.css','invitations.js',
   'style.css', 'setup.css', 'roles.js', 'roles.css', 'mark.svg', 'files.js', 'horizon.svg','timeline.js','relay.js','codec.js'])
 const errors = []
 const requests = []
@@ -56,11 +56,38 @@ async function call(master, expected, ...fields) {
   return JSON.parse(result.body)
 }
 
+function fakeClipboard() {
+  Object.defineProperty(navigator,'clipboard',{value:{
+    async writeText(value) { window.testCopy = value }
+  }})
+}
+
+function localVoice() {
+  // Не запускаем ICE и STUN. Реальный звук идёт через локальный резервный API.
+  window.RTCPeerConnection=class extends window.RTCPeerConnection {
+    constructor() {super({iceServers:[],iceTransportPolicy:'relay'})}
+    async setLocalDescription() {throw new DOMException('Локальный тест','OperationError')}
+  }
+  navigator.mediaDevices.getUserMedia=async()=>{
+    const ctx=new AudioContext()
+    const tone=ctx.createOscillator(), gain=ctx.createGain(), output=ctx.createMediaStreamDestination()
+    gain.gain.value=.15
+    tone.connect(gain).connect(output)
+    tone.start()
+    await ctx.resume()
+    const track=output.stream.getAudioTracks()[0], stop=track.stop.bind(track)
+    track.stop=()=>{stop();ctx.close()}
+    return output.stream
+  }
+}
+
 async function client(browser, master) {
   const context = await browser.newContext({
     locale:'ru-RU', viewport:{width:1440,height:890}, reducedMotion:'reduce', serviceWorkers:'block'
   })
   context.setDefaultTimeout(11000)
+  await context.addInitScript(fakeClipboard)
+  await context.addInitScript(localVoice)
   const vault = new Map()
   let releaseChecks=0
   await context.exposeFunction('testVault',request=>{
@@ -114,7 +141,10 @@ async function client(browser, master) {
           const flipped=(chunk[0]==='A'?'B':'A')+chunk.slice(1)
           result.body=Buffer.from(JSON.stringify({chunk:flipped}))
         }
-        if (result.status >= 300) errors.push('HTTP ' + result.status)
+        if (result.status >= 300) {
+          const op=data.toString('ascii',0,24).split('\0')[0]
+          errors.push('HTTP '+result.status+(/^[a-z_]{1,23}$/.test(op)?' '+op:''))
+        }
         return await route.fulfill(result)
       }
       errors.push('Попытка запроса за пределами теста')
@@ -159,21 +189,120 @@ async function invite(p,reusable=false) {
     await single.uncheck()
     await ttl.selectOption('0')
   }
+  await p.evaluate(()=>{window.testCopy=null})
   await click(p,'newInvite')
-  // Перехватываем копирование внутри страницы, системный буфер обмена не нужен.
-  await p.evaluate(()=>Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>{window.testCopy=text}}}))
-  await p.locator('dialog [data-action=copy]').click()
+  await p.waitForFunction(()=>typeof window.testCopy==='string')
   const invitation=await p.evaluate(()=>window.testCopy)
-  const match=/^mortcord:\/\/join\/#([a-f0-9]{32})\.([a-f0-9]{64})$/.exec(invitation)
+  const prefix=api+'#join/'
+  assert.ok(invitation.startsWith(prefix))
+  const match=/^([a-f0-9]{32})\.([a-f0-9]{64})$/.exec(invitation.slice(prefix.length))
   assert.ok(match)
   const [,code,key]=match
+  await p.evaluate(()=>{window.testCopy=null})
+  await p.locator('dialog [data-action=copy]').first().click()
+  assert.ok(await p.evaluate(()=>window.testCopy)===invitation)
   assert.ok(!(await p.locator('dialog').innerHTML()).includes(key))
   const fields=await p.locator('dialog input').evaluateAll(inputs=>inputs.map(input=>input.value))
   assert.ok(fields.every(value=>!value.includes(key)))
   return {invitation,code,key}
 }
 
+async function invitationPage(browser) {
+  stage = 'Страница приглашения без передачи ключа в HTTP'
+  const context = await browser.newContext({serviceWorkers:'block'})
+  context.setDefaultTimeout(5000)
+  const base = 'https://chat.example.invalid/mortcord/v1'
+  const code = random(16), key = random(32), link = base+'#join/'+code+'.'+key
+  const seen = []
+  try {
+    await context.addInitScript(fakeClipboard)
+    await context.route('**/*',async route => {
+      const request = route.request()
+      const suffix = request.url() === base ? '' : request.url() === base+'?open.js' ? '?open.js' : null
+      const headers = JSON.stringify(await request.allHeaders())
+      if(suffix === null || request.method() !== 'GET' || request.postData() !== null ||
+          headers.includes(code) || headers.includes(key) || headers.includes('#join/')) {
+        errors.push('Лишний запрос на странице приглашения')
+        return route.abort()
+      }
+      const response = await context.request.get(api+suffix,{timeout:5000,maxRedirects:0,
+        headers:{'x-forwarded-proto':'https','x-forwarded-for':'192.0.2.2'}})
+      seen.push([suffix,response.status()])
+      await route.fulfill({response})
+    })
+    const page = await context.newPage()
+    page.on('pageerror',() => errors.push('Ошибка страницы приглашения'))
+    await page.goto(link)
+    assert.equal(page.url(),base)
+    const open = page.getByRole('link',{name:'Открыть Mortcord'})
+    assert.equal(await open.getAttribute('href'),'mortcord://join/#'+code+'.'+key)
+    await page.locator('#copy').click()
+    assert.equal(await page.evaluate(() => window.testCopy),link)
+    assert.deepEqual(seen,[['',200],['?open.js',200]])
+  } finally {
+    await context.close()
+  }
+}
+
+async function magic(browser,admin,participant,server,history,key) {
+  stage='Магия — открытие голосового канала владельцем'
+  const room=server.channels.find(c=>c.kind==='voice').id
+  await admin.keyboard.press('Escape')
+  await admin.click('.cover')
+  await click(admin,'magicSettings')
+  await admin.check('#edit input[name=enabled]')
+  await admin.selectOption('#edit select[name=room]',String(room))
+  await admin.click('#edit .primary')
+  await participant.locator('#channels .magic-flag').waitFor()
+  await click(participant,'voice',room)
+  await participant.locator('#channels .listener').waitFor()
+
+  stage='Магия — поиск новичком и чтение истории'
+  const master=random(32), guest=await client(browser,master)
+  await register(guest,'Тася')
+  const start=requests.length
+  await guest.click('#home [data-action=magic]')
+  await message(guest,history)
+  stage='Магия — вход в разговор и подтверждение выдачи ключа'
+  await guest.locator('#call [data-action=leave]').waitFor()
+  await guest.locator('#channels .listener').filter({hasText:'Лина'}).waitFor()
+  await participant.locator('#channels .listener').filter({hasText:'Тася'}).waitFor()
+  const state=await call(master,200,'state')
+  assert.deepEqual(state.servers.map(s=>s.id),[server.id])
+  assert.equal(state.servers[0].members.find(m=>m.id===state.me)?.role,'member')
+  assert.equal(state.voice.members.length,2)
+  assert.ok(state.voice.members.every(m=>m.channel===room && m.v4))
+  const source=state.voice.members.find(m=>m.id!==state.me)
+  const flow=requests.slice(start).map(body=>body.split('\0'))
+  const seek=flow.find(r=>r[0]==='magic_seek')
+  assert.ok(seek && /^04[0-9a-f]{128}$/.test(seek[1]))
+  const grant=flow.find(r=>r[0]==='magic_grant')
+  assert.ok(grant && grant[1]===String(source.session) && grant[2]===String(state.me))
+  assert.ok(grant[3]===seek[1] && grant[4].length===214 && grant[4].slice(130,134)==='mc1.')
+  assert.ok(flow.some(r=>r[0]==='magic_join' && r[1]===seek[1]))
+  assert.ok(flow.every(r=>r[0]!=='join_server'))
+
+  stage='Магия — двусторонний звук и повторный вход без новой выдачи ключа'
+  for(const [page,id] of [[participant,state.me],[guest,source.id]]) {
+    await page.locator('#channels .listener[data-id="'+id+'"] .avatar.speaking').waitFor()
+  }
+  // Дождаться тишины, чтобы не слать кадры уже вышедшему собеседнику до следующего опроса.
+  await participant.click('#call [data-action=mute]')
+  await guest.locator('#channels .listener[data-id="'+source.id+'"][data-voice-status=mic]').waitFor()
+  await guest.click('#call [data-action=leave]')
+  await participant.locator('#channels .listener').filter({hasText:'Тася'}).waitFor({state:'hidden'})
+  await participant.click('#call [data-action=leave]')
+  await guest.reload()
+  await message(guest,history)
+  assert.equal(requests.filter(body=>body.startsWith('magic_grant\0')).length,1)
+  assert.ok(!requests.some(body=>body.includes(history)||body.includes(master)||body.includes(key)))
+  const stored=await guest.evaluate(()=>JSON.stringify(localStorage))
+  assert.ok(![key,history,master].some(s=>stored.includes(s)))
+  return [master,hash(master),seek[1],grant[4]]
+}
+
 async function scenario(browser, owner, member) {
+  await invitationPage(browser)
   stage = 'Проверка CORS и входа без приглашения'
   const cors = await proxy('OPTIONS', null, Buffer.alloc(0))
   assert.equal(cors.status, 204)
@@ -207,7 +336,11 @@ async function scenario(browser, owner, member) {
   assert.equal(initial.servers.length,0)
   assert.equal(initial.canCreateServer,true)
   await click(b,'join')
-  await enter(b,'#edit input[name=name]',invitation)
+  const field=b.locator('#edit input[name=name]')
+  await field.fill(invitation)
+  assert.equal(await field.evaluate(input=>input.type),'text')
+  assert.ok(await field.inputValue()===invitation)
+  await field.press('Enter')
   await message(b,first)
   assert.ok(requests.includes(['join_server',code].join('\0')))
   const third=random(32)
@@ -378,9 +511,10 @@ async function scenario(browser, owner, member) {
   await b.locator('dialog [data-action=copy]').waitFor({state:'hidden'})
   assert.equal((await invites()).length,0)
   await call(owner,400,'join_server',shared.code)
+  const protectedValues=await magic(browser,b,a,mine,greeting,shared.key)
   assert.ok(requests.every(body=>!body.includes(key) && !body.includes(shared.key)))
   assert.deepEqual(errors,[])
-  return [...secrets,code,shared.code,shared.key,greeting,pubA,pubB,packet]
+  return [...secrets,...protectedValues,code,shared.code,shared.key,greeting,pubA,pubB,packet]
 }
 
 async function main() {
@@ -407,7 +541,8 @@ async function main() {
     stage = 'Открытие Chromium'
     browser = await chromium.launch({
       executablePath:process.env.MORTCORD_CHROMIUM || undefined, chromiumSandbox:true,
-      args:['--disable-background-networking','--disable-component-update','--disable-sync',
+      args:['--use-fake-device-for-media-stream','--mute-audio',
+        '--disable-background-networking','--disable-component-update','--disable-sync',
         '--metrics-recording-only','--no-default-browser-check','--disable-breakpad',
         '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1']
     })
@@ -422,11 +557,11 @@ async function main() {
   stage = 'Защищённый журнал'
   const saved = fs.readFileSync(journal,'utf8')
   assert.ok(saved.length>0 && !secrets.some(value=>saved.includes(value)))
-  console.log('OK: регистрация, серверы, ссылки и отзыв, шифрование, журнал, вложения, роли, резервный голос и мут')
+  console.log('OK: регистрация, серверы, ссылки и отзыв, Магия, шифрование, журнал, вложения, роли, резервный голос и мут')
 }
 
 // Не выводим тела запросов и значения полей приглашения даже при сбое Playwright.
 main().catch(error=>{
-  console.error(stage + ' — ' + error.name, errors)
+  console.error(stage + ' — ' + error.name, error.stack?.match(/beta\.cjs:\d+/)?.[0]||'',errors)
   process.exitCode = 1
 })

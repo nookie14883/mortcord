@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex,nofollow">
+  <link rel="icon" href="data:,">
+  <title>Приглашение в Mortcord</title>
+  <style>
+    *{box-sizing:border-box}
+    body{margin:0;min-height:100dvh;display:grid;place-items:center;padding:20px;
+      font:16px/1.5 "Segoe UI",sans-serif;background:radial-gradient(ellipse at top,#2b2649,#10101b 65%);color:#f5f4ff}
+    main{max-width:426px;text-align:center;padding:32px;border-radius:26px;background:#1b1b29;border:1px solid #37344b;box-shadow:0 12px 70px #0004}
+    svg{width:53px;color:#bba6ff}h1{font-size:25px;margin:12px auto 8px}p{color:#c6c4df;margin:0 0 24px}
+    a,button{color:#c7b9ff;font:inherit;cursor:pointer;background:none;border:0}
+    #open{display:block;text-decoration:none;background:#bba6ff;color:#201632;font-weight:650;padding:13px;border-radius:12px;margin:14px 0}
+    #open:hover{background:#ccbaff}small{display:block;color:#a6a4bf;margin:22px 0 14px}input{width:100%;font:inherit}
+  </style>
+  <script defer src="/mortcord/v1?open.js"></script>
+</head>
+<body>
+  <main>
+    <svg viewBox="0 0 48 48" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="M4 35 6 9Q7 2 14 7l10 8L34 7q7-5 8 2l2 26q0 8-8 5l-6-4-4 5h-4l-4-5-6 4q-8 3-8-5ZM14 26a3 5 0 1 0 6 0 3 5 0 1 0-6 0m14 0a3 5 0 1 0 6 0 3 5 0 1 0-6 0"/></svg>
+    <h1>Приглашение в Mortcord</h1>
+    <p id="message">Для входа нужна полная ссылка от друга.</p>
+    <div id="actions" hidden>
+      <a id="open">Открыть Mortcord</a>
+      <button id="copy">Скопировать ссылку</button>
+      <input id="url" aria-label="Ссылка" readonly hidden>
+      <small>Если приложение не открылось, вставьте ссылку в «Войти на сервер». Открытие из браузера можно включить в профиле Mortcord.</small>
+    </div>
+    <a href="https://github.com/nookie14883/mortcord/releases/latest" rel="noreferrer">Скачать для Windows</a>
+  </main>
+</body>
+</html>

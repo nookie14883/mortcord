@@ -164,8 +164,11 @@ struct Peer {
     channel: u64,
     v2: bool,
     muted: bool,
+    // Informational only. A local status cannot override moderation.
+    status: &'static str,
     session: u64,
     relay: Option<Relay>,
+    v4: bool,
     last_seen: Instant,
     inbox: Vec<Signal>,
     // At most one offer and one answer per pair, even after draining the inbox.
@@ -319,8 +322,10 @@ impl Voice {
                 channel,
                 v2,
                 muted,
+                status: "on",
                 session,
                 relay: None,
+                v4: false,
                 last_seen: Instant::now(),
                 inbox: Vec::new(),
                 received: BTreeSet::new(),
@@ -340,6 +345,21 @@ impl Voice {
                 if self.peers.get(&user).is_some_and(|p| p.session == session) {
                     self.leave(user);
                 }
+                Ok("{}".into())
+            }
+            ("voice_status", [session, status]) => {
+                let session = id(session)?;
+                let peer = self
+                    .peers
+                    .get_mut(&user)
+                    .filter(|p| p.session == session)
+                    .ok_or(INVALID)?;
+                peer.status = match *status {
+                    "on" => "on",
+                    "mic" => "mic",
+                    "deaf" => "deaf",
+                    _ => return Err(INVALID.into()),
+                };
                 Ok("{}".into())
             }
             ("voice_fallback", [channel, session, to, target]) => {
@@ -383,6 +403,30 @@ impl Voice {
         }
     }
 
+    pub(crate) fn join_v4(
+        &mut self,
+        user: u64,
+        channel: u64,
+        muted: bool,
+        key: &str,
+    ) -> Result<String, String> {
+        let reply = self.join_v3(user, &channel.to_string(), muted, key)?;
+        self.peers.get_mut(&user).unwrap().v4 = true;
+        Ok(reply)
+    }
+
+    pub(crate) fn v4_room(&self, user: u64, session: Option<u64>) -> Option<u64> {
+        self.peers
+            .get(&user)
+            .filter(|p| p.v4 && Some(p.session) == session)
+            .map(|p| p.channel)
+    }
+
+    pub(crate) fn open_conversation(&self, channel: u64) -> bool {
+        let mut room = self.peers.values().filter(|p| p.channel == channel);
+        room.clone().count() < MAX_ROOM && room.any(|p| p.v4 && !p.muted && p.status != "deaf")
+    }
+
     pub fn state(&mut self, user: u64, visible: &[u64], session: Option<u64>) -> String {
         let viewer = self.peers.get(&user);
         let members = self
@@ -393,7 +437,7 @@ impl Voice {
                     && viewer.is_none_or(|v| v.channel != p.channel || v.compatible(p))
             })
             .map(|(id, p)| {
-                let extra = match (viewer, &p.relay) {
+                let mut extra = match (viewer, &p.relay) {
                     (Some(v), Some(other))
                         if *id != user
                             && v.channel == p.channel
@@ -404,8 +448,16 @@ impl Voice {
                     }
                     _ => String::new(),
                 };
+                if p.v4 {
+                    extra.push_str(r#","v4":true"#);
+                }
+                let status = match p.status {
+                    "mic" => r#","status":"mic""#,
+                    "deaf" => r#","status":"deaf""#,
+                    _ => "",
+                };
                 format!(
-                    r#"{{"id":{id},"channel":{},"session":{},"muted":{}{extra}}}"#,
+                    r#"{{"id":{id},"channel":{},"session":{},"muted":{}{status}{extra}}}"#,
                     p.channel, p.session, p.muted
                 )
             })
@@ -430,7 +482,7 @@ impl Voice {
         }
         let requested = session.map_or_else(|| "null".into(), |id| id.to_string());
         format!(
-            r#"{{"members":[{members}],"signals":[{}],"requested":{requested},"relay":true}}"#,
+            r#"{{"members":[{members}],"signals":[{}],"requested":{requested},"relay":true,"status":true,"magic":true}}"#,
             signals.join(",")
         )
     }
@@ -503,13 +555,41 @@ mod tests {
     }
 
     #[test]
+    fn status_is_scoped_to_the_current_session_and_cannot_unmute() {
+        let mut v = Voice::default();
+        v.join(10, "5", true, true).unwrap();
+        v.join(20, "5", true, false).unwrap();
+        assert!(v.state(20, &[5], Some(2)).contains(r#""status":true"#));
+        for value in ["mic", "deaf", "on"] {
+            v.execute(10, "voice_status", &["1", value]).unwrap();
+            let state = v.state(20, &[5], Some(2));
+            assert!(state.contains(r#""id":10,"channel":5,"session":1,"muted":true"#));
+            assert_eq!(
+                state.contains(&format!(r#""status":"{value}""#)),
+                value != "on"
+            );
+            assert!(!v.state(30, &[6], None).contains(r#""id":10"#));
+        }
+        assert!(v.execute(20, "voice_status", &["1", "deaf"]).is_err());
+        assert!(v.execute(10, "voice_status", &["1", "hidden"]).is_err());
+        v.execute(10, "voice_status", &["1", "mic"]).unwrap();
+        v.join(10, "5", true, false).unwrap();
+        assert!(v.execute(10, "voice_status", &["1", "deaf"]).is_err());
+        assert_eq!(v.peers[&10].status, "on");
+        v.peers.get_mut(&10).unwrap().last_seen -= TIMEOUT;
+        v.execute(10, "voice_status", &["3", "mic"]).unwrap();
+        v.expire();
+        assert!(v.active(10).is_none());
+    }
+
+    #[test]
     fn private_signals_are_delivered_once() {
         let mut v = pair();
         v.execute(10, "voice_signal", &["5", "20", &test_offer(1, 2)])
             .unwrap();
         assert_eq!(
             v.state(30, &[6], None),
-            r#"{"members":[],"signals":[],"requested":null,"relay":true}"#
+            r#"{"members":[],"signals":[],"requested":null,"relay":true,"status":true,"magic":true}"#
         );
         assert!(!v.state(10, &[5], Some(1)).contains("offer"));
         assert!(!v.state(30, &[5], Some(2)).contains("offer"));

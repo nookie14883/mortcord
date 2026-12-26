@@ -373,6 +373,34 @@ fn bridge_is_available_only_on_the_main_page() {
     }
 }
 
+fn external_url(action: &str) -> Option<&'static str> {
+    match action {
+        "open:telegram" => Some("https://t.me/VKUP_AUTO"),
+        "open:github" => Some("https://github.com/nookie14883/mortcord"),
+        _ => None,
+    }
+}
+
+#[test]
+fn opens_only_the_two_explicit_destinations() {
+    assert_eq!(
+        external_url("open:telegram"),
+        Some("https://t.me/VKUP_AUTO")
+    );
+    assert_eq!(
+        external_url("open:github"),
+        Some("https://github.com/nookie14883/mortcord")
+    );
+    for action in [
+        "open:github/other",
+        "open:https://github.com",
+        "open:telegram ",
+        "open:",
+    ] {
+        assert!(external_url(action).is_none());
+    }
+}
+
 // A native-only bridge lets the current Windows user reopen a profile without
 // persisting the key in localStorage. The HTTP server has no identity endpoint.
 unsafe extern "system" fn profile_message(_: Raw, view: Raw, args: Raw) -> HRESULT {
@@ -400,6 +428,32 @@ unsafe extern "system" fn profile_message(_: Raw, view: Raw, args: Raw) -> HRESU
         }
         if let Some(key) = value.strip_prefix("ptt:") {
             super::ptt::configure(key);
+            return S_OK;
+        }
+        if matches!(value.as_str(), "call:active" | "call:idle") {
+            super::set_call(value == "call:active");
+            return S_OK;
+        }
+        if let Some(address) = external_url(&value) {
+            let url = wide(address.as_ref());
+            let result = windows_sys::Win32::UI::Shell::ShellExecuteW(
+                super::window(),
+                w!("open"),
+                url.as_ptr(),
+                null(),
+                null(),
+                1,
+            );
+            if result as isize <= 32 {
+                return (api.post_string)(view, w!("open:error"));
+            }
+            return S_OK;
+        }
+        if let Some(command) = value.strip_prefix("invites:") {
+            if let Some(reply) = super::invites::handle(command) {
+                let text = wide(reply.as_ref());
+                return (api.post_string)(view, text.as_ptr());
+            }
             return S_OK;
         }
         if let Some(command) = value.strip_prefix("update:") {
@@ -440,6 +494,7 @@ unsafe extern "system" fn navigating(_: Raw, _: Raw, args: Raw) -> HRESULT {
         if !trusted_page(args, methods.uri) {
             return (methods.cancel)(args, 1);
         }
+        super::invites::navigating();
     }
     S_OK
 }
@@ -464,7 +519,7 @@ fn with_controller(f: impl FnOnce(Raw, &Controller)) {
 pub(super) fn resize(visible: bool) {
     with_controller(|ptr, api| unsafe {
         let mut rect = RECT::default();
-        if visible && GetClientRect(window(), &mut rect) != 0 {
+        if visible && GetClientRect(window(), &mut rect) != 0 && rect.right > 0 && rect.bottom > 0 {
             (api.bounds)(ptr, rect);
         }
         (api.visible)(ptr, visible.into());
@@ -481,16 +536,25 @@ pub(super) fn focus() {
     });
 }
 pub(super) fn ptt(down: bool) {
+    post(if down { w!("ptt:down") } else { w!("ptt:up") });
+}
+pub(super) fn post_invite(link: &str) -> bool {
+    let message = wide(std::ffi::OsStr::new(&format!("invite:{link}")));
+    post(message.as_ptr())
+}
+fn post(text: PCWSTR) -> bool {
+    let mut sent = false;
     with_controller(|ptr, api| unsafe {
         let mut view = null_mut();
         if (api.view)(ptr, &mut view) >= 0 && !view.is_null() {
             let methods = &**view.cast::<*const View>();
             if trusted_page(view, methods.source) {
-                (methods.post_string)(view, if down { w!("ptt:down") } else { w!("ptt:up") });
+                sent = (methods.post_string)(view, text) >= 0;
             }
             (methods.base.Release)(view);
         }
     });
+    sent
 }
 pub(super) fn close() {
     let ptr = ACTIVE.replace(null_mut());

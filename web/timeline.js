@@ -4,11 +4,13 @@ import {attachment,fileCard} from './files.js'
 const clock=new Intl.DateTimeFormat('ru-RU',{hour:'2-digit',minute:'2-digit'})
 const calendar=new Intl.DateTimeFormat('ru-RU',{day:'numeric',month:'long',year:'numeric'})
 // Keep the full invitation out of the DOM. Only the message ID and part index are rendered.
-export const messageLinks=(text,network)=>text.split(network
-  ? /(\bmortcord:\/\/join\/#[\da-f]{32}\.[\da-f]{64}\b)/gi
-  : /(\bmortcord:\/\/join\/#[\da-f]{32}\b(?!\.))/gi)
+export function messageLinks(text,network,api='') {
+  if(!network) return text.split(/(\bmortcord:\/\/join\/#[\da-f]{32}\b(?!\.))/gi)
+  const web=api?'|'+api.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')+'#join/':''
+  return text.split(new RegExp('(\\b(?:mortcord://join/#'+web+')[\\da-f]{32}\\.[\\da-f]{64}\\b)','gi'))
+}
 
-export function createTimeline({feed,latest,results,escape,avatar,btn,paintAvatars,network}) {
+export function createTimeline({feed,latest,results,escape,avatar,btn,paintAvatars,network,endpoint}) {
   const list=feed.querySelector('#messages')
   const template=document.createElement('template')
   let rows=new Map(), lastId=0, filter='', empty=''
@@ -27,7 +29,7 @@ export function createTimeline({feed,latest,results,escape,avatar,btn,paintAvata
   })
 
   function text(m,pattern) {
-    return messageLinks(m.text,network()).map((part,i)=>{
+    return messageLinks(m.text,network(),endpoint()).map((part,i)=>{
       if(i%2) return `<button type="button" class="chat-invite" data-action="openInvite" data-id="${m.id}" data-part="${i}">${icon('invite',17)}Войти на сервер${icon('right',16)}</button>`
       if(!pattern) return escape(part)
       return part.split(pattern).map((value,index)=>index%2?'<mark>'+escape(value)+'</mark>':escape(value)).join('')
