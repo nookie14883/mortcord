@@ -57,6 +57,11 @@ fn asset(path: &str) -> Option<(&'static str, &'static str)> {
         "/app.js" => ("text/javascript", include_str!("../web/app.js")),
         "/manage.js" => ("text/javascript", include_str!("../web/manage.js")),
         "/manage.css" => ("text/css", include_str!("../web/manage.css")),
+        "/audio.css" => ("text/css", include_str!("../web/audio.css")),
+        "/video.js" => ("text/javascript", include_str!("../web/video.js")),
+        "/video.css" => ("text/css", include_str!("../web/video.css")),
+        "/mentions.js" => ("text/javascript", include_str!("../web/mentions.js")),
+        "/mentions.css" => ("text/css", include_str!("../web/mentions.css")),
         "/invitations.js" => ("text/javascript", include_str!("../web/invitations.js")),
         "/timeline.js" => ("text/javascript", include_str!("../web/timeline.js")),
         "/icons.js" => ("text/javascript", include_str!("../web/icons.js")),
@@ -205,7 +210,7 @@ fn reply(socket: TcpStream, status: &str, mime: &str, data: &str) -> io::Result<
     let header = format!(
         "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\nContent-Type: {mime}; charset=utf-8\r\n\
         Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\
-        Cross-Origin-Resource-Policy: same-origin\r\nPermissions-Policy: camera=(), geolocation=(), display-capture=(), microphone=(self)\r\n\
+        Cross-Origin-Resource-Policy: same-origin\r\nPermissions-Policy: camera=(self), geolocation=(), display-capture=(self), microphone=(self)\r\n\
         Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; worker-src 'self'; media-src 'self' blob:; connect-src 'self' {remote} https://api.github.com/repos/nookie14883/mortcord/releases/latest; img-src 'self' data: blob:; base-uri 'none'; frame-ancestors 'none'; object-src 'none'; form-action 'none'\r\n\r\n",
         data.len()
     );

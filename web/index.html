@@ -10,6 +10,9 @@
   <link rel="stylesheet" href="/settings.css">
   <link rel="stylesheet" href="/roles.css">
   <link rel="stylesheet" href="/manage.css">
+  <link rel="stylesheet" href="/audio.css">
+  <link rel="stylesheet" href="/video.css">
+  <link rel="stylesheet" href="/mentions.css">
   <script type="module" src="/app.js"></script>
 </head>
 <body>
@@ -61,6 +64,7 @@
         <output aria-label="Число совпадений" id="results"></output>
         <button data-action="search" aria-label="Закрыть поиск" title="Закрыть поиск (Esc)" class="icon"></button>
       </div>
+      <section id="videos" aria-label="Видео звонка" hidden></section>
       <section id="feed" aria-label="Чат" tabindex="0">
         <div id="messages"></div>
       </section>

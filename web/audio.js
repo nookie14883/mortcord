@@ -11,7 +11,7 @@ const range=(id,label,min,max)=>`<div class="mic-range"><label for="mic${id}">${
     <output for="mic${id}" id="read${id}"></output>
     <input id="mic${id}" type="range" min="${min}" max="${max}" step="1"></div>`
 
-export function audioControls(voice,dialog,modal,notify,network=()=>false) {
+export function audioControls(voice,dialog,modal,notify) {
   const mic=voice.mic
   const native=window.chrome?.webview
   let capturing=false, localDown=false, nativeDown=false, registered='', timeout, display
@@ -73,7 +73,7 @@ export function audioControls(voice,dialog,modal,notify,network=()=>false) {
     const el=dialog.open && panel()
     if(!el && mic.testing) mic.test(false)
     const live=voice.channelId && !voice.muted && !voice.deafened && !voice.serverMuted &&
-      mic.settings.gain && (mic.settings.mode!=='ptt' || localDown || nativeDown)
+      (mic.settings.calibrate || mic.settings.gain) && (mic.settings.mode!=='ptt' || localDown || nativeDown)
     if(voice.channelId) status()
     if(el) meter(el)
     // AudioWorklet выдаёт уровень до 30 раз/с независимо от частоты экрана.
@@ -87,7 +87,7 @@ export function audioControls(voice,dialog,modal,notify,network=()=>false) {
     const muted=voice.muted||voice.deafened||voice.serverMuted
     const label=voice.serverMuted?'Микрофон отключён на сервере':mic.testing?'Проверка · звук только у вас':
       muted?'Микрофон выключен':mic.transmitting?'Передача голоса':
-      s.mode==='ptt'?'Удерживайте '+keyLabel(s.key):s.mode==='voice'?'Активация голосом':'Микрофон включён'
+      s.mode==='ptt'?'Удерживайте '+keyLabel(s.key):'Активация голосом'
     if(row.textContent!==label) row.textContent=label
     const speaking=!muted && mic.speaking
     if(row.classList.contains('speaking')!==speaking) row.classList.toggle('speaking',speaking)
@@ -167,14 +167,16 @@ export function audioControls(voice,dialog,modal,notify,network=()=>false) {
     if(!el || !dialog.open || document.hidden) return
     const s=mic.settings
     for(const button of el.querySelectorAll('[data-mode]')) button.setAttribute('aria-pressed',String(s.mode===button.dataset.mode))
-    byId('voiceGate').hidden=s.mode!=='voice'
+    byId('micManual').hidden=!!s.calibrate
+    byId('voiceGate').hidden=s.mode!=='voice' || !!s.calibrate
     byId('pttOptions').hidden=s.mode!=='ptt'
+    byId('autoHint').textContent=s.mode==='ptt'?'Подстраивает усиление под голос':'Подстраивает порог и усиление под голос'
     byId('micKey').textContent=capturing?'Нажмите клавишу…':keyLabel(s.key)
     byId('micGlobal').closest('label').hidden=!native || !backgroundKey.test(s.key)
-    byId('pttHint').textContent=s.global && native?'Удерживайте клавишу в игре или в Mortcord.':
-      native?'В окне Mortcord. Для работы в фоне выберите F1–F12 или боковую кнопку мыши.':
-      'Удерживайте кнопку, пока открыто окно Mortcord.'
-    for(const id of ['Noise','Agc','Echo','Global']) byId('mic'+id).checked=s[id.toLowerCase()]
+    byId('pttHint').textContent=s.global && native?'Работает и в других окнах.':
+      native && !backgroundKey.test(s.key)?'Для работы в фоне выберите F1–F12 или боковую кнопку мыши.':
+      'Удерживайте кнопку в окне Mortcord.'
+    for(const id of ['Noise','Agc','Echo','Global','Calibrate']) byId('mic'+id).checked=s[id.toLowerCase()]
     for(const id of ['Threshold','Gain']) {
       const val=s[id.toLowerCase()]
       byId('mic'+id).value=val
@@ -202,10 +204,10 @@ export function audioControls(voice,dialog,modal,notify,network=()=>false) {
     byId('micMeter').hidden=phase==='playing'
     const hint=byId('micHint')
     hint.classList.toggle('invalid',!!mic.testWarning)
-    hint.textContent=mic.testWarning || (voice.channelId && voice.deafened?'Включите звук в звонке, чтобы прослушать пробную фразу.':
-      phase==='recording'?'Скажите пару слов. Только вы услышите запись.':
+    hint.textContent=mic.testWarning || (voice.channelId && voice.deafened?'Для проверки включите звук в звонке.':
+      phase==='recording'?'Скажите пару слов. Запись услышите только вы.':
       phase==='playing'?'Звук только у вас. Запись не сохраняется.':
-      'Проба на 3 секунды с прослушиванием.'+(voice.channelId?' На это время передача в канал приостановится.':' Запись не сохраняется.'))
+      voice.channelId?'На время проверки передача в канал остановится.':'Проба на 3 секунды. Запись не сохраняется.')
   }
   async function apply(patch) {
     error('')
@@ -242,8 +244,9 @@ export function audioControls(voice,dialog,modal,notify,network=()=>false) {
   function show() {
     capturing=false
     modal('Микрофон и звук',`<section id="micPanel">
-      <label for="micDevice">Устройство ввода</label>
-      <select id="micDevice"><option value="">Системный микрофон</option></select>
+      <div class="mic-device">${icon('mic',18)}
+        <select id="micDevice" aria-label="Устройство ввода"><option value="">Системный микрофон</option></select>
+      </div>
       <div class="mic-monitor"><div class="mic-readout">
           <div><span id="micStatus"></span><span id="micLevel"></span></div>
           <meter id="micMeter" aria-label="Уровень микрофона" min="-100" max="0" value="-100"></meter>
@@ -254,24 +257,32 @@ export function audioControls(voice,dialog,modal,notify,network=()=>false) {
       <fieldset id="micOptions" aria-label="Настройки передачи">
       <div class="mic-modes" role="group" aria-label="Активация микрофона">
         <button data-mode="voice">${icon('audio',17)}По голосу</button>
-        <button data-mode="ptt">Рация</button>
-        <button data-mode="open">Всегда</button>
+        <button data-mode="ptt">${icon('mic',17)}Рация</button>
       </div>
-      <section id="voiceGate">${range('Threshold','Порог активации',-70,-15)}
-        <small>Чем левее ползунок, тем тише можно говорить.</small>
-      </section>
       <section id="pttOptions">
         <div class="mic-key"><strong>Кнопка рации</strong><button id="micKey" type="button" class="secondary"></button></div>
         ${toggle('Global','Рация в фоне')}
         <small id="pttHint"></small>
       </section>
-      ${range('Gain','Усиление',0,200)}
-      <div class="mic-filters">${toggle('Noise','Подавление шума')}${toggle('Echo','Устранение эха')}${toggle('Agc','Автогромкость')}</div>
+      <label class="mic-toggle mic-calibration">
+        <span>Автокалибровка<small id="autoHint"></small></span>
+        <input id="micCalibrate" type="checkbox" role="switch" aria-label="Автокалибровка" aria-describedby="autoHint">
+      </label>
+      <div id="micManual">
+        <div class="mic-levels">
+          <div id="voiceGate">${range('Threshold','Порог активации',-70,-15)}</div>
+          ${range('Gain','Усиление',0,200)}
+        </div>
+        ${toggle('Agc','Автогромкость устройства')}
+      </div>
+      <div class="mic-filters">
+        ${toggle('Noise','Подавление шума<small>Фон и щелчки клавиш</small>')}
+        ${toggle('Echo','Подавление эха')}
+      </div>
       <div class="cue-volume">${range('Cues','Звуки звонка',0,100)}
         <button type="button" class="secondary" id="cuePreview" title="Послушать звук входа" aria-label="Послушать звук входа">${icon('volume',18)}</button>
       </div>
       </fieldset>
-      ${network()?'<small>При прямом подключении собеседники и Google STUN видят ваш IP. Если связь не установится, зашифрованный звук пойдёт через Mortcord.</small>':''}
       <div id="micError" role="alert"></div>
       <footer><button id="micReset">Сбросить</button><button class="primary" data-action="close">Готово</button></footer>
     </section>`)
@@ -286,7 +297,7 @@ export function audioControls(voice,dialog,modal,notify,network=()=>false) {
       if(button.id==='micReset') {
         stopCue()
         voice.sounds.setVolume()
-        await apply({mode:'voice',gain:100,threshold:-45,key:'F8',noise:true,echo:true,agc:false,deviceId:'',global:false})
+        await apply({mode:'voice',gain:100,threshold:-45,key:'F8',noise:true,echo:true,agc:false,calibrate:false,deviceId:'',global:false})
       }
       if(button.id==='micTest') {
         stopCue()

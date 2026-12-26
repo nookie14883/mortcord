@@ -10,6 +10,23 @@ function observeAudio(synthetic) {
   window.cues = []
   window.playbacks = []
   window.voiceStatuses = []
+  const connect=AudioNode.prototype.connect
+  AudioNode.prototype.connect=function(node,...args){
+    if(this instanceof MediaStreamAudioSourceNode && node instanceof GainNode) {
+      const meter=window.playbackMeter=this.context.createAnalyser()
+      meter.fftSize=2048
+      connect.call(node,meter)
+      window.remoteGain=node.gain
+    }
+    return connect.call(this,node,...args)
+  }
+  window.level=()=>{
+    const meter=window.playbackMeter
+    if(!meter) return -1
+    const data=new Float32Array(meter.fftSize)
+    meter.getFloatTimeDomainData(data)
+    return Math.sqrt(data.reduce((sum,v)=>sum+v*v,0)/data.length)
+  }
   const requestApi = window.fetch
   window.fetch = (url,options) => {
     if (typeof options?.body==='string' && options.body.startsWith('voice_status\0'))
@@ -67,25 +84,24 @@ function observeAudio(synthetic) {
 }
 
 // Два соседних окна на приёмнике должны соответствовать ожидаемому уровню.
-// Время отсчитывается по декодированным сэмплам, чтобы обрыв связи не
-// выглядел как корректное выключение передачи.
+// Chromium считает totalAudioEnergy по штатному проигрывателю, который теперь
+// заглушён. Измеряем после GainNode и проверяем, что пакеты продолжают идти.
 async function received(page, matches, label) {
   const stats = () => page.evaluate(async () => {
     const report = [...(await window.call.getStats()).values()]
     const incoming = report.find(s => s.type === 'inbound-rtp' && s.kind === 'audio')
-    return [incoming.totalAudioEnergy,incoming.totalSamplesDuration]
+    return [window.level(),incoming.packetsReceived]
   })
-  let [energy,time] = await stats()
+  let [,packets] = await stats()
   let count = 0, rms
   for (let i = 0; i < 30; i++) {
     await delay(180)
-    const [next,duration] = await stats()
-    if (duration-time < 0.08) continue
-    rms = Math.sqrt((next-energy)/(duration-time))
+    const [next,received] = await stats()
+    if (received===packets || next<0) continue
+    rms = next
     count = matches(rms) ? count+1 : 0
     if (count === 2) return rms
-    energy = next
-    time = duration
+    packets = received
   }
   throw new Error(label + ', RMS на приёмнике ' + rms)
 }
@@ -108,6 +124,34 @@ async function audioPanel(page) {
   await page.locator('dialog #micPanel').waitFor()
 }
 
+async function checkListenerVolume(owner,peer) {
+  const server=owner.locator('.server-tile.current')
+  await server.hover()
+  await owner.locator('#server-preview').filter({hasText:'Борис'}).waitFor()
+  assert.equal(await owner.locator('#server-preview .avatar').count(),2)
+  const listener=owner.locator('#channels .listener').filter({hasText:'Борис'})
+  await listener.click({button:'right'})
+  await owner.locator('#server-preview').waitFor({state:'hidden'})
+  const level=owner.locator('#actions #listenVolume')
+  assert.equal(await level.inputValue(),'100')
+  await owner.waitForFunction(()=>window.level()>.03)
+  const normal=await owner.evaluate(()=>window.level())
+  await level.fill('35')
+  await owner.waitForFunction(r=>level()>r*.25 && level()<r*.45,normal)
+  await level.fill('0')
+  await owner.waitForFunction(()=>level()===0)
+  assert.equal(await peer.evaluate(()=>window.mic.enabled),true)
+  await level.fill('175')
+  await owner.waitForFunction(r=>level()>r*1.5 && level()<r*2,normal)
+  await owner.keyboard.press('Escape')
+  await owner.locator('#people .member').filter({hasText:'Борис'}).click({button:'right'})
+  assert.equal(await level.inputValue(),'175')
+  await owner.locator('#actions .listen-reset').click()
+  await owner.waitForFunction(r=>level()>r*.9 && level()<r*1.1,normal)
+  assert.equal(await level.inputValue(),'100')
+  await owner.keyboard.press('Escape')
+}
+
 async function checkMicSetup(page) {
   await audioPanel(page)
   assert.equal(await page.evaluate(()=>!!window.mic),false)
@@ -120,6 +164,9 @@ async function checkMicSetup(page) {
   await page.click('#micTest')
   await page.waitForFunction(()=>window.mic.readyState === 'ended')
   await page.click('[data-mode=voice]')
+  await page.check('#micCalibrate')
+  assert.equal(await page.locator('#micManual').isVisible(),false)
+  await page.uncheck('#micCalibrate')
   await page.fill('#micThreshold','-30')
   await page.fill('#micGain','50')
   await page.uncheck('#micEcho')
@@ -215,10 +262,11 @@ async function checkTransmission(sender,receiver) {
   await audible(receiver,'Восстановление усиления')
   await sender.fill('#micThreshold','-15')
   await silent(receiver,'Повышенный порог не закрыл передачу')
-  await sender.click('[data-mode=open]')
-  await audible(receiver,'Открытый микрофон')
+  assert.equal(await sender.locator('[data-mode=open]').count(),0)
+  await sender.fill('#micThreshold','-55')
+  await audible(receiver,'Понижение порога активации')
   await sender.evaluate(()=>{ window.amplitude.value = 0 })
-  await silent(receiver,'Тишина при открытом микрофоне')
+  await silent(receiver,'Тишина при низком пороге')
   await Promise.all([speaking(sender,false),speaking(receiver,false)])
   await sender.evaluate(()=>{ window.amplitude.value = .15 })
   await Promise.all([speaking(sender,true),speaking(receiver,true)])
@@ -253,13 +301,13 @@ async function setServerMute(owner,peer,muted) {
   await owner.locator('[data-action=muteVoice]').click()
   await owner.locator('[data-action=muteVoice][aria-pressed='+muted+']').waitFor()
   await peer.waitForFunction(on=>document.querySelector('#transmission')?.textContent.includes('отключён на сервере')===on,muted)
-  await owner.waitForFunction(on=>window.speaker.muted===on && window.speaker.srcObject.getAudioTracks()[0].enabled!==on,muted)
+  await owner.waitForFunction(on=>window.speaker.muted && (window.remoteGain.value===0)===on && window.speaker.srcObject.getAudioTracks()[0].enabled!==on,muted)
   for (const page of [owner,peer]) {
     assert.equal(await page.evaluate(()=>window.call.connectionState),'connected')
   }
   if (muted) {
     assert.equal(await peer.evaluate(()=>window.call.getSenders()[0].track.enabled),false)
-    assert.equal(await peer.evaluate(()=>window.speaker.muted),false)
+    assert.equal(await peer.evaluate(()=>window.remoteGain.value),1)
     await Promise.all([speaking(peer,false), speaking(owner,false)])
   }
 }
@@ -329,13 +377,22 @@ async function waitForAudio(page) {
     const playing = await page.evaluate(async () => {
       if (window.call?.connectionState !== 'connected' || !window.speaker?.currentTime) return false
       const stats = [...(await window.call.getStats()).values()]
-      return stats.some(s => s.type === 'inbound-rtp' && s.bytesReceived > 0 && s.totalAudioEnergy > 0)
+      return stats.some(s => s.type === 'inbound-rtp' && s.kind==='audio' && s.bytesReceived > 0 && window.level()>.003)
         && stats.some(s => s.type === 'outbound-rtp' && s.bytesSent > 0)
     })
     if (playing) return
     await delay(200)
   }
-  throw new Error('Нет двустороннего звука в ' + page.url())
+  const info=await page.evaluate(async()=>({
+    connection:window.call?.connectionState,signaling:window.call?.signalingState,
+    playing:!!window.speaker?.currentTime,mic:window.mic?.enabled,level:window.level?.(),synthetic:!!window.amplitude,
+    rec:window.speaker?.srcObject?.getAudioTracks()[0]?.enabled, ctx:window.playbackMeter?.context.state,
+    tx:window.call?.getSenders()?.find(t=>t.track?.kind==='audio')?.track.enabled,
+    route:document.querySelector('#call .relay-status')?.textContent,
+    audio:[...(await window.call?.getStats())?.values()??[]].filter(s=>s.kind==='audio'&&s.type.endsWith('-rtp'))
+      .map(s=>[s.type,s.bytesReceived??s.bytesSent,s.totalAudioEnergy])
+  }))
+  throw new Error('Нет двустороннего звука '+JSON.stringify(info))
 }
 
 async function main() {
@@ -422,6 +479,7 @@ async function main() {
     await checkCues(peer,'join')
     await checkCues(owner,'peerIn')
 
+    await checkListenerVolume(owner,peer)
     await checkTransmission(peer,owner)
     await owner.locator('#people .member').filter({hasText:'Борис'}).click()
     await setServerMute(owner,peer,true)
@@ -451,17 +509,17 @@ async function main() {
     await status(owner,'Борис','on')
     assert.deepEqual(await peer.evaluate(()=>voiceStatuses),['mic','on'])
     await click(owner, 'deafen')
-    assert.deepEqual(await owner.evaluate(() => [window.speaker.muted, window.mic.enabled]), [true, false])
+    await owner.waitForFunction(()=>window.remoteGain.value===0 && window.level()===0 && !window.mic.enabled)
     await speaking(owner,false)
     await status(peer,'Алиса','deaf')
     await click(owner, 'deafen')
-    assert.deepEqual(await owner.evaluate(() => [window.speaker.muted, window.mic.enabled]), [false, true])
+    await owner.waitForFunction(()=>window.remoteGain.value===1 && window.level()>.03 && window.mic.enabled)
     await speaking(owner,true)
     await status(peer,'Алиса','on')
     await checkCues(owner,'deafen','undeafen')
 
     await click(peer, 'deafen')
-    assert.equal(await peer.evaluate(() => window.speaker.muted),true)
+    await peer.waitForFunction(()=>window.remoteGain.value===0 && window.level()===0)
     await silent(owner,'Отключение звука не выключило микрофон')
     await room(peer, 'Переговорная').click()
     await owner.waitForFunction(() => window.call.connectionState === 'closed')

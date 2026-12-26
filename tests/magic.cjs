@@ -38,9 +38,10 @@ const lobby = p => p.locator('#call .call-name').filter({hasText:'Лобби'}).
 const status = (p,name,value) => p.locator('#channels .listener[data-voice-status="'+value+'"]')
   .filter({hasText:name}).waitFor()
 async function hear(p) {
-  await p.waitForFunction(async () => window.pc?.connectionState==='connected' &&
-    [...(await window.pc.getStats()).values()].some(row =>
-      row.type==='inbound-rtp' && row.kind==='audio' && row.totalAudioEnergy>0))
+  await p.waitForFunction(() => window.pc?.connectionState==='connected' &&
+    document.querySelectorAll('#channels .listener .avatar.speaking').length===2)
+  assert.ok(await p.evaluate(async()=>[...(await window.pc.getStats()).values()].some(row =>
+    row.type==='inbound-rtp' && row.kind==='audio' && row.bytesReceived>0)))
 }
 async function configure(owner,enabled) {
   await owner.click('#server .cover')

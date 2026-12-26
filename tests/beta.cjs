@@ -16,11 +16,12 @@ assert.equal(path.dirname(target), root)
 assert.equal(path.dirname(exe), path.join(target, 'debug'))
 const host = 'http://127.0.0.1:4141'
 const api = 'http://127.0.0.1:47831/mortcord/v1'
-const version = '0.9.0'
+const version = '0.10.0'
 const hash = text => createHash('sha256').update(text, 'ascii').digest('hex')
 const random = size => randomBytes(size).toString('hex')
 const assets = new Set(['index.html', 'app.js', 'profile.js', 'protocol.js', 'icons.js', 'voice.js', 'sounds.js', 'sealed.js','mic.js','audio.js','settings.css','updates.js','manage.js','manage.css','invitations.js',
-  'style.css', 'setup.css', 'roles.js', 'roles.css', 'mark.svg', 'files.js', 'horizon.svg','timeline.js','relay.js','codec.js'])
+  'style.css', 'setup.css', 'roles.js', 'roles.css', 'mark.svg', 'files.js', 'horizon.svg','timeline.js','relay.js','codec.js',
+  'audio.css','video.js','video.css','mentions.js','mentions.css'])
 const errors = []
 const requests = []
 let stage = 'Запуск тестового API'
@@ -271,7 +272,7 @@ async function magic(browser,admin,participant,server,history,key) {
   assert.deepEqual(state.servers.map(s=>s.id),[server.id])
   assert.equal(state.servers[0].members.find(m=>m.id===state.me)?.role,'member')
   assert.equal(state.voice.members.length,2)
-  assert.ok(state.voice.members.every(m=>m.channel===room && m.v4))
+  assert.ok(state.voice.video && state.voice.members.every(m=>m.channel===room && m.v4 && m.v5))
   const source=state.voice.members.find(m=>m.id!==state.me)
   const flow=requests.slice(start).map(body=>body.split('\0'))
   const seek=flow.find(r=>r[0]==='magic_seek')

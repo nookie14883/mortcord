@@ -19,7 +19,11 @@ async function fixture(browser,html) {
 }
 
 async function checkMeter(browser) {
-  const page=await fixture(browser,'<div id="transmission"></div><dialog></dialog>')
+  const page=await fixture(browser,'<!doctype html><div id="transmission"></div><dialog id="dialog"></dialog>')
+  await page.emulateMedia({reducedMotion:'reduce'})
+  for (const file of ['style.css','settings.css','audio.css']) {
+    await page.addStyleTag({path:path.join(__dirname,'../web',file)})
+  }
   await page.clock.install({time:new Date('2026-01-01T00:00:00Z')})
   await page.clock.pauseAt(new Date('2026-01-01T00:01:00Z'))
   await page.evaluate(async()=>{
@@ -31,13 +35,17 @@ async function checkMeter(browser) {
     window.db=-100
     const mic={
       settings:{mode:'voice',key:'F8',gain:100,threshold:-45},speaking:false,devices:async()=>[],press(){},
+      async configure(patch) {Object.assign(this.settings,patch)},
       get level(){counts.level++;return db},
       get transmitting(){counts.status++;return true},
       testPhase:'',get testing(){return !!this.testPhase},testProgress:0,
       async test(enable){this.testPhase=enable?'recording':''}
     }
     window.voice={mic,sounds:{volume:75},channelId:null,connecting:false}
-    window.ui=audioControls(voice,dialog,(_,html)=>{dialog.innerHTML=html;dialog.showModal()})
+    window.ui=audioControls(voice,dialog,(title,html)=>{
+      dialog.innerHTML='<header><h2>'+title+'</h2><button class="icon">×</button></header>'+html
+      dialog.showModal()
+    })
     ui.show()
     const observer=new MutationObserver(records=>{counts.writes+=records.length})
     for(const el of document.querySelectorAll('.mic-readout,#transmission'))
@@ -54,6 +62,22 @@ async function checkMeter(browser) {
   }
   const idle={level:0,status:0,writes:0}
   assert.deepEqual(await measure(),idle)
+  const fits=()=>page.locator('#dialog').evaluate(el=>el.clientHeight>=el.scrollHeight && el.clientWidth>=el.scrollWidth)
+  assert.ok(await fits(),'Настройки не помещаются на экране 1280 × 720')
+  assert.deepEqual(await page.locator('[data-mode]').evaluateAll(list=>list.map(b=>b.dataset.mode)),['voice','ptt'])
+  const click=id=>page.evaluate(id=>document.querySelector(id).click(),id)
+  await click('#micCalibrate')
+  for (const id of ['#micGain','#micThreshold','#micAgc']) assert.equal(await page.isVisible(id),false)
+  await click('[data-mode=ptt]')
+  assert.equal(await page.isVisible('#micKey'),true)
+  await page.setViewportSize({width:340,height:650})
+  assert.ok(await page.locator('#dialog').evaluate(el=>el.clientWidth>=el.scrollWidth),'Горизонтальная прокрутка на узком экране')
+  await page.setViewportSize({width:1280,height:720})
+  await click('#micCalibrate')
+  assert.equal(await page.isVisible('#micGain'),true)
+  assert.equal(await page.isVisible('#micThreshold'),false)
+  await click('[data-mode=voice]')
+  assert.equal(await page.isVisible('#micThreshold'),true)
   await page.evaluate(()=>{voice.channelId=7;window.db=-32;ui.sync()})
   const stable=await measure()
   assert.ok(stable.level>=20 && stable.level<=30)
@@ -81,6 +105,67 @@ async function checkMeter(browser) {
   await page.close()
 }
 
+// Настоящий процессор в OfflineAudioContext. Никаких записей, разрешений или устройств.
+async function checkFilter(browser,rate) {
+  const page=await fixture(browser,'<p>Аудиотест</p>')
+  const result=await page.evaluate(async rate => {
+    const url=URL.createObjectURL(await (await fetch('/mic.js')).blob())
+    const length=rate*3
+    async function render(input,noise,calibrate=false) {
+      const ctx=new OfflineAudioContext(1,length,rate)
+      await ctx.audioWorklet.addModule(url)
+      const source=ctx.createBufferSource(), node=new AudioWorkletNode(ctx,'mortcord-mic')
+      source.buffer=ctx.createBuffer(1,length,rate)
+      source.buffer.copyToChannel(input,0)
+      source.connect(node).connect(ctx.destination)
+      node.port.postMessage({reset:true,enabled:true,automatic:true,gain:1,gainDb:0,threshold:-45,noise,calibrate})
+      source.start()
+      return (await ctx.startRendering()).getChannelData(0)
+    }
+    function rms(samples,start,end,reference) {
+      let sum=0
+      for (let i=Math.round(rate*start); i<Math.round(rate*end); i++) {
+        sum+=(samples[i]-(reference?.[i]||0))**2
+      }
+      return Math.sqrt(sum/((end-start)*rate))
+    }
+    const clean=new Float32Array(length), adapt=new Float32Array(length)
+    let seed=123, room=0
+    const random=()=>((seed=Math.imul(seed,1664525)+1013904223>>>0)/2147483648)-1
+    const sine=hz=>Math.sin(2*Math.PI*hz)
+    for(let i=0;i<length;i++) {
+      const t=i/rate, phase=t*(121+11*t)
+      // Переменный основной тон и гармоники речи, пауза перед первой гласной.
+      if (t>=.7 && t<2) clean[i]=(.08+.024*sine(3*t))*(sine(phase)+.42*sine(3*phase)+.25*sine(8*phase))
+      room=.85*room+.15*random()
+      adapt[i]=t<.65 ? room*.08 : t<.9 ? 0 : sine(phase)*(t<1.9?.018:.45)
+    }
+    const mixed=clean.slice()
+    // Удары и отпускания клавиш с затухающим низким резонансом, в тишине и поверх речи.
+    for (const start of [.08,.12,.19,.3,.44,.51,.92,1.28,1.7]) {
+      for(let j=0;j<rate*.025;j++) {
+        const t=j/rate
+        mixed[Math.round(start*rate)+j]+=.65*random()*Math.exp(-t*520)+.12*sine(710*t)*Math.exp(-t*220)
+      }
+    }
+    const baseline=await render(mixed,false), filtered=await render(mixed,true)
+    const speech=await render(clean,true), auto=await render(adapt,true,true)
+    URL.revokeObjectURL(url)
+    return {
+      clicks:rms(baseline,0,.68), residual:rms(filtered,0,.68),
+      speech:rms(speech,.74,2), onset:rms(speech,.74,.77),
+      mixed:rms(baseline,.8,2,speech), reduced:rms(filtered,.8,2,speech),
+      room:rms(auto,.4,.65), quiet:rms(auto,1.6,1.9), loud:rms(auto,2.4,2.95),
+    }
+  },rate)
+  console.log('RMS',rate,Object.fromEntries(Object.entries(result).map(([k,v])=>[k,+v.toFixed(5)])))
+  assert.ok(result.clicks>.005 && result.residual<.00001,'Щелчки открыли микрофон')
+  assert.ok(result.onset>.02 && result.speech>.05,'Потеряно начало фразы или голос')
+  assert.ok(result.reduced<result.mixed*.4,'Щелчки поверх речи почти не ослаблены')
+  assert.ok(result.room<.001 && result.quiet>.02 && result.loud>.06 && result.loud<.13,'Адаптация к фону и громкости')
+  await page.close()
+}
+
 async function main() {
   const browser = await chromium.launch({
     executablePath:process.env.MORTCORD_CHROMIUM || undefined, chromiumSandbox:true,
@@ -88,6 +173,7 @@ async function main() {
   })
   try {
     await checkMeter(browser)
+    for (const rate of [44100,48000]) await checkFilter(browser,rate)
     const page=await fixture(browser,'<button>Test</button>')
     await page.click('button')
     await page.evaluate(async () => {
@@ -111,6 +197,7 @@ async function main() {
       tone.start()
       navigator.mediaDevices.getUserMedia = async ({audio}) => {
         if (audio.deviceId?.exact === 'missing') throw new DOMException('missing','NotFoundError')
+        window.hardwareAgc = audio.autoGainControl
         const out = context.createMediaStreamDestination()
         gain.connect(out)
         window.raw = out.stream.getAudioTracks()[0]
@@ -118,6 +205,7 @@ async function main() {
         return out.stream
       }
       const create = () => createMic('test.', () => false, message => { throw new Error(message) })
+      localStorage.setItem('test.mic',JSON.stringify({mode:'open'}))
       const ctl = create()
       Object.assign(window,{ctl, mic:ctl.mic, context, create, gain})
       await ctl.mic.test(true)
@@ -125,6 +213,7 @@ async function main() {
     const wait = predicate => page.waitForFunction(predicate,null,{timeout:6500}).catch(error=>{
       throw new Error(predicate.toString()+' — '+error.message)
     })
+    assert.equal(await page.evaluate(()=>mic.settings.mode),'voice')
     await wait(() => mic.testing && mic.level > -30 && !mic.transmitting && !mic.speaking)
     await wait(() => mic.testPhase==='playing' && raw.readyState==='ended')
     assert.ok(await page.evaluate(() => playbacks[0].duration===3 && playbacks[0].peak>0.05 && playbacks[0].peak<0.06))
@@ -179,7 +268,7 @@ async function main() {
       return true
     }),true)
     await wait(() => !mic.transmitting && !raw.enabled && !sent.enabled)
-    await page.evaluate(() => mic.configure({mode:'open',gain:0}))
+    await page.evaluate(() => mic.configure({mode:'voice',threshold:-45,gain:0}))
     await wait(() => !raw.enabled && !sent.enabled)
     await page.evaluate(() => mic.configure({gain:50,deviceId:'second'}))
     await wait(() => mic.transmitting && mic.speaking && amplitude() > 0.04 && amplitude() < 0.065)
@@ -195,9 +284,20 @@ async function main() {
     assert.equal(await page.evaluate(() => !raw.enabled && !sent.enabled && !mic.transmitting),true)
     await page.evaluate(() => ctl.allow(true))
     await page.evaluate(() => { gain.gain.value = 0 })
-    await wait(() => mic.transmitting && !mic.speaking && amplitude() < 0.001)
+    await wait(() => !mic.transmitting && !mic.speaking && amplitude() < 0.001)
     await page.evaluate(() => { gain.gain.value = 0.1 })
     await wait(() => mic.speaking)
+    await page.evaluate(() => mic.configure({agc:true,calibrate:true,threshold:-15,gain:0}))
+    await wait(() => mic.transmitting && amplitude()>.105)
+    assert.equal(await page.evaluate(()=>create().mic.settings.calibrate),true)
+    assert.equal(await page.evaluate(()=>hardwareAgc),false)
+    await page.evaluate(() => ctl.allow(false))
+    await wait(() => !sent.enabled && !raw.enabled && !mic.transmitting)
+    await page.evaluate(() => ctl.allow(true))
+    await page.evaluate(() => mic.configure({calibrate:false}))
+    await wait(() => !sent.enabled && !raw.enabled && !mic.transmitting)
+    assert.equal(await page.evaluate(()=>hardwareAgc),true)
+    await page.evaluate(() => mic.configure({gain:50,threshold:-45}))
     await assert.rejects(page.evaluate(() => mic.configure({deviceId:'missing'})))
     assert.equal(await page.evaluate(() => create().mic.settings.deviceId),'second')
     await page.evaluate(async () => {

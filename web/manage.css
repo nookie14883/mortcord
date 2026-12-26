@@ -9,6 +9,28 @@
 #actions .row:is(:hover,:focus-visible) {background:var(--active);color:var(--accent);outline:0}
 #actions .danger,#actions .danger:is(:hover,:focus-visible) {color:var(--danger)}
 #actions .danger:is(:hover,:focus-visible) {background:color-mix(in srgb,var(--danger) 12%,transparent)}
+#actions .listen {display:grid;grid-template-columns:1fr auto auto;align-items:center;gap:4px;padding:3px 10px 10px;border-bottom:1px solid var(--line);margin-bottom:5px}
+.listen label {display:flex;align-items:center;gap:8px;font-size:13px;font-weight:600;color:var(--fg);margin:0}
+.listen output {font-size:13px;color:var(--accent);font-variant-numeric:tabular-nums}
+.listen-reset {width:23px;height:23px;color:var(--muted)}
+.listen-reset:hover {background:var(--active);color:var(--fg)}
+#listenVolume {grid-column:1/-1;width:100%;margin:1px 0 0;padding:0;border:0;height:18px;accent-color:var(--accent);background:transparent;cursor:pointer}
+#call .controls {gap:6px}
+#call .share[aria-pressed=true] {background:var(--positive);color:var(--rail)}
+[data-theme=white] #call .share[aria-pressed=true] {color:white}
+#call .share[aria-busy=true] {outline:1px dashed var(--accent)}
+#server-preview {pointer-events:none;position:fixed;z-index:16;max-width:min(246px,calc(100vw - 106px));background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:13px;padding:11px 14px;box-shadow:0 10px 32px #08071840}
+#server-preview>strong {display:block;font:750 15px var(--display)}
+.preview-room {display:flex;align-items:center;color:var(--soft);gap:7px;margin:10px 0 6px;font-size:13px}
+.preview-room svg {color:var(--positive);flex:none}
+.preview-row {display:flex;align-items:center;gap:8px}
+.preview-row small,#server-preview>small {display:block;color:var(--muted);font-size:12px}
+#server-preview>small {margin-top:7px}
+.preview-faces {display:flex;align-items:center;flex:none;padding-left:4px}
+.preview-faces .avatar {width:26px;margin-left:-4px;box-shadow:0 0 0 2px var(--panel);font-size:12px}
+@media(prefers-reduced-motion:no-preference) {
+  #server-preview:not([hidden]) {animation:lift .12s var(--ease)}
+}
 #channels .fold {flex:1;min-width:0;justify-content:start;padding:5px 2px;color:var(--muted);font-weight:650;font-size:13px;gap:4px}
 .fold svg {transition:transform .15s}
 .fold[aria-expanded=false] svg {transform:rotate(-90deg)}

@@ -1,0 +1,42 @@
+/* Выбор адресата остаётся у поля ввода и не перекрывает набранный текст. */
+#mentionList {
+  position:absolute;z-index:3;bottom:100%;left:max(var(--gutter),50% - 530px + var(--gutter));
+  width:min(440px,100% - 2 * var(--gutter));max-height:min(310px,42dvh);
+  overflow:auto;overscroll-behavior:contain;padding:5px;border:1px solid var(--line);
+  background:var(--panel);box-shadow:0 12px 32px #09072033;border-radius:15px;
+}
+#mentionList [role=option] {
+  display:flex;align-items:center;gap:10px;padding:7px 10px;border-radius:10px;
+  min-height:44px;color:var(--soft);font-weight:550;cursor:pointer;
+}
+#mentionList [aria-selected=true] {background:var(--active);color:var(--fg)}
+#mentionList [role=option]:hover {box-shadow:inset 0 0 0 1px var(--accent)}
+#mentionList small {margin-left:auto;max-width:45%;flex:none;color:var(--muted);font:12px var(--body)}
+#mentionList :is(.avatar,.mention-role) {width:30px;height:30px;font-size:13px;flex:none}
+.mention-role {display:grid;place-items:center;background:var(--tint);color:var(--accent);border-radius:9px}
+.mention {
+  color:var(--accent);background:var(--tint);font-weight:600;
+  border-radius:5px;padding:1px 3px;box-decoration-break:clone;unicode-bidi:isolate;
+}
+.message:not(.own) .mention.mine {color:var(--accent-ink);background:var(--accent)}
+.message:not(.own) .mention.mine mark {color:inherit;text-decoration:underline}
+.channel[data-action=open]:not(.selected,.has-unread,:hover) {color:var(--muted)}
+.channel.has-unread {color:var(--fg);font-weight:700}
+.channel.has-unread>svg {color:var(--soft)}
+.unread-badge,.mention-badge {margin-left:auto;flex:none;pointer-events:none}
+.unread-badge {width:7px;height:7px;background:var(--accent);border-radius:50%}
+.mention-badge {
+  display:inline-grid;place-items:center;border-radius:12px;min-width:24px;
+  padding:0 6px;font:700 12px/20px var(--body);font-variant-numeric:tabular-nums;
+  background:var(--accent);color:var(--accent-ink);
+}
+.channel :is(.cut+svg,.draft)~:is(.mention-badge,.unread-badge) {margin-left:0}
+.server-tile :is(.mention-badge,.unread-badge) {
+  position:absolute;bottom:0;right:-5px;box-shadow:0 0 0 3px var(--rail);
+}
+.server-tile .unread-badge {right:-2px;width:10px;height:10px}
+.server-tile .mention-badge {font-size:11px;line-height:18px;padding:0 5px}
+@media (prefers-reduced-motion:no-preference) {
+  #mentionList:not([hidden]) {animation:mention-in .13s var(--ease)}
+  @keyframes mention-in {from {opacity:0;transform:translateY(4px)}}
+}

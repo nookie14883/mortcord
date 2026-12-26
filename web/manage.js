@@ -1,6 +1,69 @@
 import {icon} from './icons.js'
 import {access} from './roles.js'
 
+// Use only the channels in this viewer's snapshot, never a global presence list.
+export function serverPreview({context,avatar,escape,paintAvatars}) {
+  const rail=document.querySelector('#servers')
+  const box=document.createElement('div')
+  box.id='server-preview'
+  box.setAttribute('role','tooltip')
+  box.hidden=true
+  document.body.append(box)
+  let tile,timer,previous
+  function hide() {
+    clearTimeout(timer)
+    tile?.removeAttribute('aria-describedby')
+    tile=previous=null
+    box.hidden=true
+    box.replaceChildren()
+  }
+  function update() {
+    if(!tile) return
+    const {state,users}=context()
+    const server=state?.servers?.find(s=>s.id===Number(tile.dataset.id))
+    if(!server || !tile.isConnected || !tile.getClientRects().length || document.querySelector('dialog[open]')) return hide()
+    const rooms=[]
+    for(const c of server.channels) {
+      if(c.kind!=='voice') continue
+      const members=state.voice.members.filter(p=>p.channel===c.id && users.has(p.id))
+      if(members.length)rooms.push({name:c.name,members})
+    }
+    const limit=Math.max(1,Math.min(4,Math.floor((innerHeight-88)/67)))
+    const html=`<strong class="cut">${escape(server.name)}</strong>`+rooms.slice(0,limit).map(({name,members})=>{
+      const shown=members.slice(0,4)
+      const names=members.map(p=>users.get(p.id).name).join(', ')
+      return `<div class="preview-room">${icon('volume',15)}<span class="cut">${escape(name)}</span> · ${members.length}</div>
+        <div class="preview-row"><div class="preview-faces" aria-hidden="true">${shown.map(p=>avatar(p.id)).join('')}</div>
+        <small class="cut">${escape(names)}</small></div>`
+    }).join('')+(rooms.length>limit?`<small>Ещё каналов · ${rooms.length-limit}</small>`:'')
+    if(html!==previous) {
+      previous=html
+      box.innerHTML=html
+      paintAvatars(box)
+    }
+    const rect=tile.getBoundingClientRect()
+    box.hidden=false
+    box.style.left=Math.min(rect.right+14,innerWidth-box.offsetWidth-6)+'px'
+    box.style.top=Math.max(6,Math.min(rect.top+rect.height/2-box.offsetHeight/2,innerHeight-box.offsetHeight-6))+'px'
+  }
+  function show(e) {
+    const next=e.target.closest('.server-tile')
+    if(!next || next===tile || e.pointerType==='touch')return
+    hide()
+    tile=next
+    tile.setAttribute('aria-describedby',box.id)
+    timer=setTimeout(()=>{timer=null;update()},180)
+  }
+  rail.addEventListener('pointerover',show)
+  rail.addEventListener('focusin',e=>{if(e.target.matches(':focus-visible'))show(e)})
+  rail.addEventListener('pointerout',e=>{if(!tile?.contains(e.relatedTarget))hide()})
+  for(const name of ['focusout','pointerdown','scroll','contextmenu'])rail.addEventListener(name,hide)
+  window.addEventListener('blur',hide)
+  window.addEventListener('resize',hide)
+  document.addEventListener('keydown',e=>{if(e.key==='Escape')hide()})
+  return ()=>{if(tile && !timer)update()}
+}
+
 export function management({context,dialog,modal,api,refresh,notify,escape,action,select}) {
   const menu=document.querySelector('#actions')
   const edit=()=>dialog.querySelector('#edit')
@@ -47,7 +110,15 @@ export function management({context,dialog,modal,api,refresh,notify,escape,actio
         rows=item('profile','settings','Мой профиль')+item('userAvatar','image','Изменить аватар')+item('audio','audio','Микрофон и звук')
         if(voice.channelId) rows+=item('mute','muted',voice.muted?'Включить микрофон':'Отключить микрофон')
       } else {
-        rows=item('member','people',person?.canAssign?'Профиль и роль':'Профиль',who)
+        const value=voice.volume(who)
+        rows=`<div class="listen">
+          <label for="listenVolume">${icon('volume',15)}Громкость</label>
+          <output for="listenVolume">${value}%</output>
+          <button type="button" class="listen-reset" aria-label="Вернуть 100%" title="Вернуть 100%">${icon('restore',14)}</button>
+          <input type="range" id="listenVolume" data-id="${who}" min="0" max="200" value="${value}" aria-valuetext="${value}%">
+        </div>`
+        if(person && rights.write) rows+=item('mention','mention','Упомянуть',who)
+        if(person) rows+=item('member','people',person.canAssign?'Профиль и роль':'Профиль',who)
         if(person?.canMute) {
           rows+=item('muteVoice','muted',person.voiceMuted?'Вернуть голос':'Отключить микрофон',who,false,person.voiceMuted)
           rows+=item('muteText','chatOff',person.textMuted?'Вернуть чат':'Запретить писать',who,false,person.textMuted)
@@ -88,18 +159,31 @@ export function management({context,dialog,modal,api,refresh,notify,escape,actio
     const [x,y]=e.clientX||e.clientY?[e.clientX,e.clientY]:[box.x,box.bottom]
     menu.style.left=Math.max(6,Math.min(x,innerWidth-menu.offsetWidth-8))+'px'
     menu.style.top=Math.max(6,Math.min(y,innerHeight-menu.offsetHeight-8))+'px'
-    menu.querySelector('button').focus({preventScroll:true})
+    menu.querySelector('input,button[data-action]')?.focus({preventScroll:true})
   }
   document.addEventListener('contextmenu',open)
   document.addEventListener('pointerdown',e=>{if(!menu.contains(e.target))close()},true)
   window.addEventListener('resize',()=>close())
   window.addEventListener('blur',()=>close())
+  function changeVolume(input,save) {
+    const level=input.valueAsNumber
+    input.setAttribute('aria-valuetext',level+'%')
+    menu.querySelector('output').value=level+'%'
+    context().voice.setVolume(Number(input.dataset.id),level,save)
+  }
+  menu.addEventListener('input',e=>{if(e.target.id==='listenVolume')changeVolume(e.target,false)})
+  menu.addEventListener('change',e=>{if(e.target.id==='listenVolume')changeVolume(e.target,true)})
   menu.addEventListener('keydown',e=>{
+    if(e.target.id==='listenVolume' && !['Escape','Tab'].includes(e.key)) return
     if(['Escape','Tab','ArrowDown','ArrowUp','Home','End'].includes(e.key)) {
       e.preventDefault();e.stopPropagation()
-      if(e.key==='Escape'||e.key==='Tab') return close(true)
-      const buttons=[...menu.querySelectorAll('button')]
+      if(e.key==='Escape') return close(true)
+      const buttons=[...menu.querySelectorAll('button,input')]
       const i=buttons.indexOf(document.activeElement)
+      if(e.key==='Tab') {
+        const next=buttons[i+(e.shiftKey?-1:1)]
+        return next?next.focus():close(true)
+      }
       buttons[e.key==='Home'?0:e.key==='End'?buttons.length-1:
         (i+buttons.length+(e.key==='ArrowDown'?1:-1))%buttons.length].focus()
     }
@@ -107,6 +191,15 @@ export function management({context,dialog,modal,api,refresh,notify,escape,actio
   menu.addEventListener('click',e=>{
     e.stopPropagation()
     const button=e.target.closest('button')
+    if(e.target.closest('.listen')) {
+      if(button?.matches('.listen-reset')) {
+        const slider=menu.querySelector('input')
+        slider.value='100'
+        changeVolume(slider,true)
+        slider.focus()
+      }
+      return
+    }
     const sid=Number(menu.dataset.server)
     close()
     if(!button || !context().state.servers.some(s=>s.id===sid))return

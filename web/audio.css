@@ -1,0 +1,35 @@
+#dialog:has(#micPanel) {width:min(498px,94vw);padding:20px 24px}
+#micPanel .mic-device {position:relative}
+.mic-device svg {position:absolute;left:12px;top:50%;transform:translateY(-50%);pointer-events:none;color:var(--accent)}
+#micPanel #micDevice {margin:0;width:100%;padding-left:38px}
+#micPanel .mic-monitor {margin:12px 0 3px}
+#micPanel #micHint {margin-bottom:13px}
+#micPanel #micLevel {color:var(--soft)}
+#micPanel #micTest,#micPanel #cuePreview {background:var(--active)}
+#micPanel #micTest {min-width:105px}
+#micPanel #micTest[aria-pressed=true] {background:color-mix(in srgb,var(--danger) 11%,transparent)}
+#micPanel .mic-modes {grid-template-columns:repeat(2,minmax(0,1fr));border-radius:calc(var(--radius) + 4px)}
+#micPanel .mic-modes button {gap:7px;min-height:34px}
+#micPanel .mic-modes [aria-pressed=true] {background:var(--panel);box-shadow:0 1px 5px #0001}
+#micPanel #pttOptions {margin-top:10px}
+#micPanel .mic-toggle {gap:6px;min-height:32px}
+#micPanel .mic-toggle input {flex:none}
+#micPanel .mic-calibration {margin:14px 0 10px;font-weight:600}
+#micPanel .mic-toggle small {font-weight:400}
+.mic-levels,.mic-filters {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:22px}
+#voiceGate[hidden]+.mic-range {grid-column:1/-1}
+#micPanel .mic-range {margin:0;row-gap:3px;column-gap:4px}
+#micPanel .mic-range label,#micPanel output {font-size:13px}
+#micPanel .mic-levels {margin:10px 0 4px}
+#micPanel .mic-filters {margin:10px 0 12px;padding:12px 0}
+#micPanel .mic-filters .mic-toggle {font-size:13px}
+#micPanel footer {border-top:1px solid var(--line);padding-top:12px}
+#micPanel footer .primary {min-height:38px;width:auto;padding:0 18px}
+#micPanel #micReset {margin-left:-10px}
+@media (max-width:510px) {
+  #dialog:has(#micPanel) {padding:16px}
+  .mic-levels,.mic-filters {grid-template-columns:minmax(0,1fr);gap:8px}
+  #micPanel .mic-monitor {gap:8px}
+  #micPanel #micTest {padding:0 8px;min-width:0}
+  #micPanel .mic-readout div {align-items:end}
+}

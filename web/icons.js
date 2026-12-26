@@ -46,6 +46,9 @@ const paths = {
   magic:'m4 20-1-1L15 7l2 2L5 21Zm7-9 2 2M5 2v6M2 5h6m11 7v7m-3.5-3.5h7M19 2v4m-2-2h4',
   link:'m9 15 6-6m-5-2 2.7-2.7a5 5 0 0 1 7 7L17 14m-3 3-2.7 2.7a5 5 0 0 1-7-7L7 10',
   bars:'M4 20v-3m5 3v-8m5 8V8m5 12V4',
+  camera:'M3 6h11a1 1 0 0 1 1 1v10q0 1-1 1H3q-1 0-1-1V7q0-1 1-1ZM15 10l6-3v10l-6-3',
+  screen:'M9 21h6m-3 0v-4M4 3h16q2 0 2 2v10q0 2-2 2H4q-2 0-2-2V5q0-2 2-2Zm8 11V7m-3.5 3.5L12 7l3.5 3.5',
+  mention:'M16 8v6a2 2 0 0 0 4 0v-2a8 8 0 1 0-3.2 6.4M16 12a4 4 0 1 1-8 0 4 4 0 1 1 8 0',
 }
 export function icon(name, size = 20) {
   return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${paths[name]}"/></svg>`

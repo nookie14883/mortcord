@@ -739,7 +739,7 @@ impl Engine {
                 let session = args.first().map(|value| id(value)).transpose()?;
                 Ok(self.state(me, session, time))
             }
-            ("voice_leave", [] | [_]) | ("voice_status", [_, _]) => {
+            ("voice_leave", [] | [_]) | ("voice_status", [_, _] | [_, _, _]) => {
                 self.voice.execute(me, op, args)
             }
             ("magic_seek", [key]) => self.seek_magic(me, key),
@@ -748,11 +748,16 @@ impl Engine {
             }
             ("magic_join", [key]) => self.join_magic(me, key, time),
             ("magic_admit" | "magic_grant" | "magic_seek" | "magic_join", _) => Err(INVALID.into()),
-            ("voice_join", [channel, "v4", key]) => {
+            ("voice_join", [channel, "v4" | "v5", key]) => {
                 let channel = id(channel)?;
                 let (i, _) = self.allowed(me, channel, ChannelAccess::JoinVoice)?;
-                self.voice
-                    .join_v4(me, channel, self.servers[i].muted(me).voice, key)
+                self.voice.join_modern(
+                    me,
+                    channel,
+                    self.servers[i].muted(me).voice,
+                    key,
+                    args[1] == "v5",
+                )
             }
             ("voice_join", [channel] | [channel, "v2"] | [channel, "v3", _]) => {
                 let (i, _) = self.allowed(me, id(channel)?, ChannelAccess::JoinVoice)?;

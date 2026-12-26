@@ -89,7 +89,7 @@ function simulate(hz) {
     const response = await send(url,options)
     if (response.ok && op==='voice_join') {
       const data = await response.clone().json()
-      stats.joins.push({channel,session:String(data.session),v4:session==='v4' && /^04[0-9a-f]{128}$/.test(seq)})
+      stats.joins.push({channel,session:String(data.session),v4:['v4','v5'].includes(session) && /^04[0-9a-f]{128}$/.test(seq)})
     }
     if (response.ok && op==='voice_media') {
       const data = await response.clone().json()
@@ -197,6 +197,16 @@ async function main() {
       const span = s.posts[7].time-s.posts[0].time
       assert.ok(span>250 && span<3500,'Частота запросов резервного канала')
     }
+    stage = 'Личная громкость резервного голоса'
+    await owner.locator('#channels .listener').filter({hasText:'Борис'}).click({button:'right'})
+    const volume=owner.locator('#listenVolume')
+    await volume.fill('0')
+    await owner.waitForFunction(()=>measure().rms===0)
+    await volume.fill('150')
+    await owner.waitForFunction(()=>measure().rms>.1)
+    await owner.locator('#actions .listen-reset').click()
+    await owner.keyboard.press('Escape')
+    await sound()
     stage = 'Один потерянный запрос'
     await peer.evaluate(()=>{relayTest.dropNext=true})
     await peer.waitForFunction(()=>relayTest.failures===1)

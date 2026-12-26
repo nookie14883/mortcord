@@ -1,25 +1,89 @@
 // The same module runs in the UI and the audio rendering thread. The latter
 // owns the envelope and delay line so background timer throttling cannot gate speech.
 if (typeof registerProcessor === 'function') {
+  const db = power => 10 * Math.log10(Math.max(1e-10, power));
   registerProcessor('mortcord-mic', class extends AudioWorkletProcessor {
     constructor() {
       super();
       this.delay = new Float32Array(Math.round(sampleRate * 0.04));
+      this.smoothed = new Float32Array(this.delay.length);
       this.attack = 1 - Math.exp(-1 / (sampleRate * 0.003));
       this.release = 1 - Math.exp(-1 / (sampleRate * 0.009));
       this.count = 0;
       this.port.onmessage = ({data}) => {
         if (data.reset) {
           this.delay.fill(0);
+          this.smoothed.fill(0);
           this.position = this.hold = this.volume = this.power = 0;
           this.count = this.energy = this.speakingUntil = 0;
           this.written = 0;
+          this.last = this.high = this.candidate = this.burst = this.duration = 0;
+          this.peak = -100;
+          this.floor = -58;
+          this.gainDb = this.measured = 0;
+          this.voiced = false;
         }
         // The native hotkey reports regularly. Expire it on the audio thread
         // as well, even if the hidden window has stopped running JS timers.
         this.expires = data.native ? currentTime + 0.65 : Infinity;
         this.params = data;
       };
+    }
+
+    // Sample the recent input at ~8 kHz. A repeated waveform over pitch
+    // periods of 2–13 ms helps keep vowels out of the noise floor estimate.
+    periodic() {
+      const {delay, position} = this, step = Math.max(1, Math.round(sampleRate / 8000));
+      const size = delay.length, end = position + size;
+      const begin = end - Math.round(sampleRate * .016);
+      for (let lag = Math.round(sampleRate * .002); lag <= sampleRate * .013; lag += step) {
+        let energy = 0, cross = 0;
+        for (let i = begin; i < end; i += step) {
+          const a = delay[i % size], b = delay[(i - lag) % size];
+          energy += a * a + b * b;
+          cross += a * b;
+        }
+        if (2 * cross > .58 * energy) return true;
+      }
+      return false;
+    }
+
+    // Look ahead inside the existing pre-roll. Only soften a sharp treble
+    // attack if it has also decayed within 16 ms. Leave sustained sounds alone.
+    suppressClick(n, high, bright) {
+      if (!this.burst && bright && high > Math.max(1e-6, this.high * 12)) {
+        this.burst = high;
+        this.duration = 0;
+      }
+      this.high += (high - this.high) * (1 - Math.exp(-n / (sampleRate * .035)));
+      if (!this.burst) return;
+      this.burst = Math.max(this.burst, high);
+      if (this.duration >= sampleRate * .016) {
+        if (high < this.burst * .12) this.soften();
+        this.burst = 0;
+      }
+      this.duration += n;
+    }
+
+    // A centred moving average preserves low vocal harmonics under the
+    // click. Crossfade into it for 1 ms and gradually restore the treble.
+    soften() {
+      const {delay, position, duration, smoothed} = this, size = delay.length;
+      const fade = Math.round(sampleRate * .001), radius = Math.round(sampleRate * .0006);
+      const length = duration + fade - radius, start = position + size - duration - fade;
+      if (start < radius || length > size) return;
+      let sum = 0;
+      for (let j = start - radius; j < start + radius; j++) sum += delay[j % size];
+      for (let i = 0; i < length; i++) {
+        sum += delay[(start + i + radius) % size];
+        smoothed[i] = sum / (2 * radius + 1);
+        sum -= delay[(start + i - radius) % size];
+      }
+      for (let i = 0; i < length; i++) {
+        const k = (start + i) % size;
+        const weight = Math.min(1, i / fade, (length - i) / (fade * 8));
+        delay[k] += (smoothed[i] - delay[k]) * weight;
+      }
     }
 
     process(inputs, outputs) {
@@ -33,23 +97,64 @@ if (typeof registerProcessor === 'function') {
         return true;
       }
       const n = input.length;
-      let sum = 0;
-      for (let i = 0; i < n; i++) sum += input[i] * input[i];
-      const power = sum / n * p.gain * p.gain;
+      let sum = 0, diff = 0, last = this.last;
+      for (let i = 0; i < n; i++) {
+        const x = input[i];
+        sum += x * x;
+        diff += (x - last) * (x - last);
+        last = x;
+      }
+      this.last = last;
+      const power = sum / n, high = diff / n * (sampleRate / 48000) ** 2;
+      const bright = high > .09 * power;
+      if (p.noise) this.suppressClick(n, high, bright);
       const smoothing = Math.exp(-n / (sampleRate * (power > this.power ? 0.006 : 0.025)));
       this.power = power + (this.power - power) * smoothing;
-      const level = Math.min(0, 10 * Math.log10(Math.max(1e-10, this.power)));
-      if (level >= p.threshold - (this.hold ? 3 : 0)) this.hold = sampleRate * 0.24;
+      const raw = db(power), signal = db(this.power);
+      let gain = p.gain, threshold = p.threshold - p.gainDb;
+      if (p.calibrate) {
+        this.measured += n;
+        if (this.measured >= sampleRate * .016) {
+          this.measured = 0;
+          this.voiced = raw > -65 && this.periodic();
+          if (!this.voiced && !this.burst) {
+            const floor = Math.max(-70, Math.min(-32, raw));
+            this.floor += (floor - this.floor) * (floor > this.floor ? .25 : .1);
+          }
+        }
+        // Measure the gate before gain. Amplifying a quiet speaker must
+        // not recursively amplify background noise or keep the gate open.
+        threshold = Math.max(-59, this.floor + 9);
+        if (this.voiced && signal >= threshold) {
+          const target = Math.max(-12, Math.min(6, -21 - signal));
+          const seconds = target < this.gainDb ? .045 : .35;
+          this.gainDb += (target - this.gainDb) * (1 - Math.exp(-n / (sampleRate * seconds)));
+        }
+        gain = 10 ** (this.gainDb / 20);
+      }
+      const level = Math.min(0, signal + (p.calibrate ? this.gainDb : p.gainDb));
+      // Require ~26 ms of sustained energy before opening on a new sound.
+      // Use short-window power here so an impulse's meter tail never counts
+      // as speech. The 40 ms delay retains the start of the first syllable.
+      this.peak = Math.max(raw, this.peak - 420 * n / sampleRate);
+      const limit = threshold - (this.hold ? 3 : 0);
+      if (raw >= Math.max(limit - 2, this.peak - 9) && !bright) this.candidate = Math.min(sampleRate * .034, this.candidate + n);
+      else this.candidate = Math.max(0, this.candidate - 2 * n);
+      const confirmed = !p.noise || this.candidate >= sampleRate * .026;
+      if (signal >= limit && confirmed) this.hold = sampleRate * 0.24;
       else this.hold = Math.max(0, this.hold - n);
       const gate = !p.automatic || this.hold > 0;
       const open = !p.testing && gate;
-      const target = gate ? p.gain : 0;
+      const target = gate ? gain : 0;
       const rate = target > this.volume ? this.attack : this.release;
+      // Push-to-talk needs no gate pre-roll. Delay only for the short click
+      // detector, keeping the longer analysis history for calibration.
+      const offset = p.automatic ? 0 : p.noise ? Math.floor(this.delay.length / 2) : -1;
       let energy = 0;
       for (let i = 0; i < n; i++) {
         let value = input[i];
-        if (p.automatic) {
-          value = this.delay[this.position];
+        if (offset >= 0 || p.calibrate) {
+          if (offset >= 0) value = this.delay[(this.position + offset) % this.delay.length];
           this.delay[this.position] = input[i];
           this.position = (this.position + 1) % this.delay.length;
         }
@@ -87,21 +192,22 @@ const TEST_SECONDS = 3;
 
 const defaults = {
   mode:'voice', threshold:-45, gain:100, noise:true, echo:true, agc:false,
-  deviceId:'', key:'F8', global:false,
+  deviceId:'', key:'F8', global:false, calibrate:false,
 };
 const hardware = ['deviceId','noise','echo','agc'];
-const changed = (a,b) => hardware.some(key => a[key] !== b[key]);
+const agc = s => !s.calibrate && s.agc;
+const changed = (a,b) => hardware.some(key => key === 'agc' ? agc(a) !== agc(b) : a[key] !== b[key]);
 const stopTracks = stream => stream?.getTracks().forEach(track => {
   if (track.readyState !== 'ended') track.stop();
 });
 
 function normalize(current, patch) {
   const next = {...current};
-  if (['voice','ptt','open'].includes(patch?.mode)) next.mode = patch.mode;
+  if (['voice','ptt'].includes(patch?.mode)) next.mode = patch.mode;
   for (const [k,min,max] of [['threshold',-70,-15], ['gain',0,200]]) {
     if (Number.isFinite(patch?.[k])) next[k] = Math.min(max, Math.max(min, Math.round(patch[k])));
   }
-  for (const k of ['noise','echo','agc','global']) {
+  for (const k of ['noise','echo','agc','global','calibrate']) {
     if (typeof patch?.[k] === 'boolean') next[k] = patch[k];
   }
   if (typeof patch?.deviceId === 'string' && patch.deviceId.length <= 512) next.deviceId = patch.deviceId;
@@ -136,7 +242,8 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}) {
     const track = c.raw.getAudioTracks()[0];
     const testing = !!c.phase;
     if (testing) c.output.stream.getAudioTracks()[0].enabled = false;
-    track.enabled = !c.switching && !c.resumeTimer && settings.gain > 0
+    const gain = settings.calibrate ? 1 : settings.gain / 100;
+    track.enabled = !c.switching && !c.resumeTimer && gain > 0
       && (testing ? c.phase === 'recording' : allowed && (settings.mode !== 'ptt' || held));
     const enabled = track.enabled && !track.muted;
     if (reset) {
@@ -152,12 +259,13 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}) {
     c.node.port.postMessage({
       enabled, reset, epoch:c.epoch, testing, clip, automatic:settings.mode === 'voice',
       native:held && settings.global && !document.hasFocus(),
-      gain:settings.gain / 100, threshold:settings.threshold,
+      gain, gainDb:20 * Math.log10(gain || 1), threshold:settings.threshold,
+      noise:settings.noise, calibrate:settings.calibrate,
     }, clip ? [clip.buffer] : []);
   }
 
   function press(down) {
-    const next = down === true && allowed && settings.mode === 'ptt' && settings.gain > 0
+    const next = down === true && allowed && settings.mode === 'ptt' && (settings.calibrate || settings.gain > 0)
       && !active?.switching && !active?.phase;
     if (held !== next) {
       held = next;
@@ -210,7 +318,7 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}) {
     try {
       raw = await navigator.mediaDevices.getUserMedia({video:false, audio:{
         channelCount:1, echoCancellation:prefs.echo, noiseSuppression:prefs.noise,
-        autoGainControl:prefs.agc,
+        autoGainControl:agc(prefs),
         ...(prefs.deviceId ? {deviceId:{exact:prefs.deviceId}} : {}),
       }});
       if (!current()) return stopTracks(raw);
@@ -236,7 +344,7 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}) {
       stopTracks(raw);
       if (!current()) return;
       if (c.prefs) {
-        const previous = Object.fromEntries(hardware.map(key => [key, c.prefs[key]]));
+        const previous = Object.fromEntries([...hardware,'calibrate'].map(key => [key, c.prefs[key]]));
         settings = normalize(settings,previous);
         persist();
         c.switching = false;
@@ -254,10 +362,11 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}) {
     const previous = settings;
     settings = normalize(settings,patch);
     persist();
-    const reset = ['mode','key','global'].some(k => previous[k] !== settings[k]);
-    if (reset || !settings.gain) held = false;
+    const reset = ['mode','key','global','calibrate'].some(k => previous[k] !== settings[k]);
+    if (reset || (!settings.calibrate && !settings.gain)) held = false;
     if (active?.raw && changed(previous,settings)) return replaceInput(active);
-    sync(reset || !settings.gain || !previous.gain);
+    if (active?.raw && !active.switching) active.prefs = settings;
+    sync(reset || (!settings.calibrate && (!settings.gain || !previous.gain)));
   }
 
   async function start(testing = false) {
@@ -371,7 +480,7 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}) {
     if (!enable) return cancelTest();
     if (active?.phase) return;
     testWarning = '';
-    if (!settings.gain) throw new Error('Для проверки увеличьте усиление выше 0 %.');
+    if (!settings.calibrate && !settings.gain) throw new Error('Для проверки увеличьте усиление выше 0 %.');
     if (active?.switching || (busy() && !active?.raw)) {
       throw new Error('Дождитесь подключения микрофона.');
     }

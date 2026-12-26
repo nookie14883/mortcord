@@ -3,12 +3,13 @@ import {createVoice} from './voice.js'
 import {identity,prepareAvatar} from './profile.js'
 import {keyring,parseInvite} from './sealed.js'
 import {invitationsUI} from './invitations.js'
-import {management} from './manage.js'
+import {management,serverPreview} from './manage.js'
 import {checkState,readPayload,normalizeRoles} from './protocol.js'
 import {audioControls} from './audio.js'
 import {releaseCenter} from './updates.js'
 import {fileControls,thumbnail} from './files.js'
 import {createTimeline,messageLinks} from './timeline.js'
+import {mentionControls,readReceipts} from './mentions.js'
 import {access,roleControls,roleName} from './roles.js'
 
 const $ = s => document.querySelector(s)
@@ -21,9 +22,10 @@ const storage = 'mortcord.1.'
 let profile,client,ring
 const voice = createVoice(api, renderCall, notify, ()=>ring?
   {iceServers:[{urls:'stun:stun.l.google.com:19302'}],iceTransportPolicy:'all'}:{iceServers:[]},storage,exchangeVoice)
+voice.video.name=id=>users?.get(id)?.name??'Участник'
 const dialog = $('#dialog')
 const network=()=>Boolean(ring)
-const audio=audioControls(voice,dialog,modal,notify,network)
+const audio=audioControls(voice,dialog,modal,notify)
 const feed = $('#feed')
 const draft = $('#composer textarea')
 const search = $('#search input')
@@ -35,6 +37,9 @@ const drafts = new Map()
 const previous = new Map()
 let state, server, channel, rights, users, timer, busy, offline
 const context=()=>({state,server,channel,rights,users,voice,client,ring})
+const updatePreview=serverPreview({context,avatar,escape,paintAvatars})
+const mentionInput=mentionControls({draft,context,avatar,paintAvatars,escape,notify})
+const mentions=readReceipts({feed,dialog,context,renderNav,storage})
 const links=invitationsUI({context,dialog,modal,api,refresh,notify,escape})
 const manage=management({context,dialog,modal,api,refresh,notify,escape,action,
   select(id){ serverId=id;render() }})
@@ -145,10 +150,11 @@ function put(id,html) {
   if(old===html) return false
   previous.set(id,html)
   const root=$(id)
-  const listTop=id==='#people'?root.querySelector('.people-list')?.scrollTop:0
+  const list=id==='#people'?'.people-list':id==='#servers'?'.server-list':null
+  const listTop=list?root.querySelector(list)?.scrollTop:0
   const active=root.contains(document.activeElement)?document.activeElement.dataset:null
   root.innerHTML=html
-  if(listTop && html) root.querySelector('.people-list').scrollTop=listTop
+  if(listTop && html) root.querySelector(list).scrollTop=listTop
   paintAvatars(root)
   if(active?.action) {
     const same=[...root.querySelectorAll('button')].find(b=>b.dataset.action===active.action && b.dataset.id===active.id)
@@ -194,6 +200,7 @@ function drawer(name='') {
   const focus=nav?'.channel.selected':people?'#people [data-action=dismiss]':
     wasNav?'#top [data-action=menu]':'#top [data-action=people]'
   $(focus)?.focus({preventScroll:true})
+  mentions.check()
 }
 
 function voiceStatus(p,blocked=false) {
@@ -211,7 +218,7 @@ function renderGroup(kind,section) {
   const id=section?.id||kind
   const folded=section && collapsed.has(section.id)
   return `<section class="group"><div class="group-head" data-section="${section?.id||0}" data-kind="${kind}">
-    ${section?`<button class="fold" data-action="fold" data-id="${section.id}" aria-expanded="${!folded}">${icon('down',14)}<span class="cut">${escape(title)}</span></button>`:`<h3>${title}</h3>`}
+    ${section?`<button class="fold" data-action="fold" data-id="${section.id}" aria-expanded="${!folded}">${icon('down',14)}<span class="cut">${escape(title)}</span>${folded?mentions.badge(mentions.group(group)):''}</button>`:`<h3>${title}</h3>`}
     ${(section?section.canManage:rights.allowed('channels'))?btn('channel','plus','Создать канал',id):''}</div>
     ${folded?'':group.map(c=>{
       const text=c.kind==='text'
@@ -222,12 +229,13 @@ function renderGroup(kind,section) {
       const inCall=state.voice.members.filter(p=>p.channel===c.id)
       const saved=text && !selected && drafts.get(c.id)?.trim()
       const hint=locked?'Недоступно для вашей роли':listenOnly?'Только прослушивание':c.name+(saved?' · Черновик':'')
-      return `<button class="row channel ${selected?'selected':''}" data-id="${c.id}" data-action="${text?'open':'voice'}" aria-current="${selected}" title="${escape(hint)}"
+      const count=mentions.channel(c.id)
+      return `<button class="row channel ${selected?'selected':''}${count.unread?' has-unread':''}" data-id="${c.id}" data-action="${text?'open':'voice'}" aria-current="${selected}" title="${escape(hint)}"
         ${locked?'aria-disabled="true"':''} ${listenOnly?'data-listen-only="true"':''}>
         ${icon(listenOnly?'muted':symbol)}<span class="cut">${escape(c.name)}</span>
         ${saved?`<span class="draft" role="img" aria-label="Черновик">${icon('pencil',15)}</span>`:''}${c.private||locked?icon('lock',15):''}
         ${server.magic===c.id?`<span class="magic-flag" title="Открыт для Магии">${icon('magic',15)}</span>`:''}
-        ${inCall.length?`<small>${inCall.length}</small>`:''}</button>
+        ${inCall.length?`<small>${inCall.length}</small>`:mentions.badge(count)}</button>
         ${inCall.map(p=>{
           const indicator=voiceStatus(p)
           return `<button class="listener" data-action="member" data-id="${p.id}" data-voice-status="${indicator.status}">${avatar(p.id)}
@@ -252,6 +260,12 @@ function renderCall() {
     ?.channels.find(c=>c.id===voice.channelId)
   const active = voice.connecting || room
   const q=voice.quality
+  const share=(kind,title,stop)=>{
+    const on=voice.video.active===kind
+    const waiting=voice.video.pending===kind
+    const label=waiting?'Отменить подключение':on?stop:title
+    return `<button class="icon share" data-action="${kind}" aria-pressed="${on}" aria-busy="${waiting}" title="${label}" aria-label="${label}">${icon(kind)}</button>`
+  }
   if(lastStatus!==voice.status && server && channel) {
     lastStatus=voice.status
     renderChannels()
@@ -265,7 +279,8 @@ function renderCall() {
     ${room?`<div class="transmission" id="transmission"></div><div class="controls">
     ${voice.serverMuted?`<button class="icon off" disabled title="Микрофон отключён на сервере" aria-label="Микрофон отключён на сервере">${icon('muted')}</button>`:
       btn('mute',voice.muted||voice.deafened?'muted':'mic',voice.muted||voice.deafened?'Включить микрофон':'Отключить микрофон','',voice.muted||voice.deafened?'off':'')}
-    ${btn('deafen','headphones',voice.deafened?'Включить звук':'Отключить звук','',voice.deafened?'off':'')}</div>`:''}`:'')
+    ${btn('deafen','headphones',voice.deafened?'Включить звук':'Отключить звук','',voice.deafened?'off':'')}
+    ${state.voice.video?share('screen','Показать экран','Остановить показ')+share('camera','Включить камеру','Выключить камеру'):''}</div>`:''}`:'')
   audio.sync()
 }
 const resources=()=>`<div class="resources">
@@ -296,8 +311,8 @@ function renderPeople() {
 function renderNav() {
   const brand = '<span class="brand"><img src="/mark.svg" alt="">mortcord</span>'
   put('#servers',`<button class="home-button" data-action="homeMenu" aria-label="Меню Mortcord" title="Открыть меню Mortcord"><img class="mark" src="/mark.svg" alt=""></button><span class="divider"></span>
-    <div class="server-list">${state.servers.map(s=>`<button class="server-tile ${s.id===server.id?'current':''}" data-action="server" data-id="${s.id}" title="${escape(s.name)}" aria-label="${escape(s.name)}">
-      ${serverImage(s.avatar)||initial(s.name)}</button>`).join('')}</div>
+    <div class="server-list">${state.servers.map(s=>`<button class="server-tile ${s.id===server.id?'current':''}" data-action="server" data-id="${s.id}" aria-label="${escape(s.name)}">
+      ${serverImage(s.avatar)||initial(s.name)}${mentions.badge(mentions.server(s.id))}</button>`).join('')}</div>
     ${state.canCreateServer===false?'':btn('create','plus','Создать сервер')}${btn('join','compass','Войти на сервер')}${btn('theme','palette','Оформление')}`)
   put('#server',`<div class="brand-row">${brand}${btn('theme','palette','Выбрать дизайн')}</div>
     <button class="cover" data-action="settings" title="${escape(server.name)} · Настройки сервера">
@@ -317,10 +332,12 @@ function renderMessages(jump=false) {
   $('#composer').hidden=readonly
   $('#readonly').hidden=!readonly
   $('#readonly').textContent=rights.member.textMuted?'Отправка сообщений отключена на сервере':'Ваша роль может только читать чат'
-  if(readonly || jump) showEmoji(false)
+  if(readonly || jump) {showEmoji(false);mentionInput.close()}
   draft.placeholder='Написать в #'+channel.name
   if(jump) syncDraft()
-  timeline.render({channel,users,me:state.me,rights,server,query:search.value.trim(),jump})
+  timeline.render({channel,users,me:state.me,rights,server,query:search.value.trim(),jump,
+    unreadFrom:mentions.channel(channel.id).first})
+  mentions.check()
 }
 function syncDraft() {
   const left=draft.maxLength-draft.value.length
@@ -414,6 +431,7 @@ function render() {
     localStorage.setItem(storage+'channel',channelId)
   }
   document.title='#'+channel.name+' · '+server.name+' · Mortcord'
+  mentions.observe(state,profile.id)
   renderNav()
   renderMessages(old!==channelId)
   roles.sync()
@@ -428,6 +446,7 @@ async function refresh() {
     if(state.me) voice.update(state.me,state.voice)
     else if(voice.session || voice.connecting) voice.leave(true)
     if(changed) render()
+    if(changed) updatePreview()
     links.grant()
     links.pending()
     updates.offer()
@@ -488,7 +507,7 @@ async function findConversation(button) {
     await refresh()
     if(server?.id!==result.id || !server.channels.some(c=>c.id===result.channel && c.kind==='voice' && c.canUse))
       throw new Error('Вступление завершено. Проверьте доступ к голосовому каналу.')
-    await voice.join(result.channel,state.voice.relay===true,state.voice.magic===true)
+    await voice.join(result.channel,state.voice.relay===true,state.voice.magic===true,state.voice.video===true)
     await refresh()
   } catch(error) {
     if(dialog.open) dialog.close()
@@ -677,6 +696,11 @@ async function action(button) {
       await navigator.clipboard.writeText(profile.id.toUpperCase())
       button.innerHTML=icon('check',17)
       break
+    case 'mention':
+      if(!rights?.write) return notify('В этом чате вы не можете писать.')
+      drawer()
+      mentionInput.person(n)
+      break
     case 'member': roles.member(n); break
     case 'invite': links.show(); break
     case 'newInvite':
@@ -717,7 +741,7 @@ async function action(button) {
       break
     case 'voice':
       if(!rights.allowed('voice') || server.channels.find(c=>c.id===n)?.canUse===false) return notify('Канал недоступен для вашей роли')
-      await voice.join(n,state.voice.relay===true,state.voice.magic===true)
+      await voice.join(n,state.voice.relay===true,state.voice.magic===true,state.voice.video===true)
       await refresh()
       break
     case 'retryVoice':
@@ -725,6 +749,11 @@ async function action(button) {
       await refresh()
       break
     case 'mute': voice.toggleMute(); break
+    case 'camera':
+    case 'screen':
+      if(voice.video.pending===a) voice.video.stop()
+      else await voice.video.toggle(a)
+      break
     case 'deafen': voice.toggleDeafen(); break
     case 'leave': await voice.leave(); await refresh(); break
   }
@@ -814,8 +843,11 @@ document.addEventListener('submit',async e=>{
     else if(form.id==='composer' && draft.value.trim() && rights?.write) {
       const current=channelId
       const value=draft.value
-      const text=ring?await ring.seal(serverId,current,state.me,value.trim()):value.trim()
+      const body=mentionInput.encode(value)
+      const text=ring?await ring.seal(serverId,current,state.me,body):body
       await api('send',current,text)
+      mentionInput.forget(current)
+      mentionInput.close()
       if(current===channelId && draft.value===value) {draft.value='';syncDraft()}
       else if(drafts.get(current)===value) drafts.delete(current)
       if(!$('#search').hidden) toggleSearch()

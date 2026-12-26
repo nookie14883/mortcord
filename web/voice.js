@@ -1,6 +1,7 @@
 import {createMic, SPEECH_POWER} from './mic.js';
 import {createSounds} from './sounds.js';
 import {voiceKeys, createRelay} from './relay.js';
+import {createVideo, videoCodecs} from './video.js';
 
 const MAX_SDP = 16 * 1024;
 const MAX_ROOM = 8;
@@ -66,17 +67,20 @@ function screenCandidates(sdp, options) {
   return kept.join('\r\n');
 }
 
-function validSdp(sdp) {
+function validSdp(sdp, video) {
   if (typeof sdp !== 'string' || sdp.length > MAX_SDP || !sdp.startsWith('v=0\r\no=') || !sdp.endsWith('\r\n')) return false;
   const lines = sdp.slice(0,-2).split('\r\n');
   if (lines.length > 192 || lines.some(line => !/^[a-z]=[ -~]{0,1022}$/.test(line) || /["\\]/.test(line))) return false;
   const media = lines.filter(line => line.startsWith('m='));
   const candidates = lines.filter(line => line.startsWith('a=candidate:'));
-  return media.length === 1 && /^m=audio \d+ UDP\/TLS\/RTP\/SAVPF /.test(media[0])
-    && candidates.length > 0 && candidates.length <= 32
-    && lines.some(line => /^a=ice-ufrag:[a-zA-Z0-9+/]{4,256}$/.test(line))
-    && lines.some(line => /^a=ice-pwd:[a-zA-Z0-9+/]{22,256}$/.test(line))
-    && lines.some(line => /^a=fingerprint:sha-256 ([0-9a-f]{2}:){31}[0-9a-f]{2}$/i.test(line));
+  if (!/^m=audio \d+ UDP\/TLS\/RTP\/SAVPF /.test(media[0])
+    || (media.length !== 1 && !(video && media.length === 2 && /^m=video \d+ UDP\/TLS\/RTP\/SAVPF /.test(media[1])))
+    || !candidates.length || candidates.length > 32) return false;
+  const second = media.length === 2 ? lines.indexOf(media[1]) : lines.length;
+  return [lines.slice(0, second), lines.slice(second)].every(section => !section.length || (
+    section.filter(line => /^a=ice-ufrag:[a-zA-Z0-9+/]{4,256}$/.test(line)).length === 1
+    && section.filter(line => /^a=ice-pwd:[a-zA-Z0-9+/]{22,256}$/.test(line)).length === 1
+    && section.filter(line => /^a=fingerprint:sha-256 ([0-9a-f]{2}:){31}[0-9a-f]{2}$/i.test(line)).length === 1));
 }
 
 // Advertise receiver preferences on the wire only. Do not edit the browser's
@@ -96,11 +100,42 @@ function preferOpus(sdp) {
 // Optional config object or async provider, evaluated once per explicit join.
 export function createVoice(api, onChange, onError, config = {}, storagePrefix = 'mortcord.', exchange) {
   const peers = new Map();
+  const volumes = new Map();
+  const volumeKey = id => storagePrefix + 'listen.' + id;
+  function volume(id) {
+    if (!volumes.has(id)) {
+      let level = 100;
+      try { level = Number(localStorage.getItem(volumeKey(id)) ?? 100); } catch {}
+      volumes.set(id, Number.isInteger(level) && level >= 0 && level <= 200 ? level : 100);
+    }
+    return volumes.get(id);
+  }
+  function setVolume(id, level, save = false) {
+    if (!validId(id) || !Number.isFinite(level)) return;
+    level = Math.max(0, Math.min(200, Math.round(level)));
+    volumes.set(id, level);
+    const peer = peers.get(id);
+    if (peer) adjustGain(peer, true);
+    if (save) {
+      try {
+        if (level === 100) localStorage.removeItem(volumeKey(id));
+        else localStorage.setItem(volumeKey(id), String(level));
+      } catch { onError('Не удалось сохранить громкость собеседника.'); }
+    }
+  }
+  function adjustGain(peer, smooth = false) {
+    if (!peer.output) return;
+    const gain = peer.output.gain, now = peer.output.context.currentTime;
+    const value = voice.deafened || peer.serverMuted ? 0 : volume(peer.id) / 100;
+    gain.cancelScheduledValues(now);
+    if (smooth && value > 0) gain.setTargetAtTime(value, now, .008);
+    else gain.setValueAtTime(value, now);
+  }
   const speakers = new Set();
   const samples = new Float32Array(2048);
   const speechEnergy = samples.length * SPEECH_POWER;
   let stream, session, timeout, options, selfId, meterTimer, generation = 0;
-  let relay, report;
+  let relay, report, codecs;
   let lastPeerCue = -Infinity;
   const sounds = createSounds(storagePrefix);
   const capture = createMic(storagePrefix, () => voice.connecting || voice.channelId !== null, message => {
@@ -109,6 +144,8 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
   }, localSpeech);
   const voice = {
     sounds,
+    video: createVideo(peers, () => ({selfId, enabled:!!codecs && !!report, muted:voice.serverMuted}),
+      () => { publishStatus(); onChange(); }, onError),
     mic: capture.mic,
     channelId: null, connecting: false, muted: false, deafened: false, serverMuted: false,
     get session() { return session ?? null; },
@@ -131,7 +168,7 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
     },
     speaking: id => speakers.has(Number(id)),
     onSpeakingChange: null,
-    join, leave, update, retryFailed,
+    join, leave, update, retryFailed, volume, setVolume,
     toggleMute() {
       if (voice.serverMuted) return;
       voice.muted = !(voice.muted || voice.deafened);
@@ -149,9 +186,9 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
 
   function syncPeer(peer) {
     const silent = voice.deafened || peer.serverMuted;
-    if (peer.audio) peer.audio.muted = silent;
     if (peer.track) peer.track.enabled = !peer.serverMuted;
     peer.route?.mute(silent);
+    adjustGain(peer);
   }
 
   function syncAudio() {
@@ -163,10 +200,13 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
     onChange();
   }
 
-  // Only explicit local mute/deafen are public. Silence, the PTT key, test
-  // playback and server moderation never change the reported switch.
+  // Only explicit controls are reported. Neither local silence nor PTT sends an update.
+  function statusKey(status = voice.status, video = voice.video.active) {
+    return codecs ? status + ':' + (video || 'off') : status;
+  }
+
   async function publishStatus() {
-    const current = report, status = voice.status;
+    const current = report, status = statusKey();
     if (!current || current.busy) return;
     if (current.target !== status) {
       current.target = status;
@@ -176,14 +216,14 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
     current.busy = true;
     current.attempts++;
     try {
-      await api('voice_status', session, status);
+      await api('voice_status', session, voice.status, ...(codecs ? [voice.video.active || 'off'] : []));
       current.sent = status;
     } catch {
       // Reconcile on the next regular snapshot, without a separate retry timer.
       current.sent = null;
     }
     current.busy = false;
-    if (current === report && status !== voice.status) publishStatus();
+    if (current === report && status !== statusKey()) publishStatus();
   }
 
   function highlight(id, active) {
@@ -303,11 +343,14 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
   }
 
   function dispose(peer) {
+    voice.video.drop(peer);
     const { pc, audio, timer } = peer;
     clearTimeout(timer);
     peer.finishIce?.();
     peer.source?.disconnect();
     peer.meter?.disconnect();
+    peer.output?.disconnect();
+    peer.output = null;
     peer.meter = peer.source = peer.track = null;
     peer.receiver = peer.quality = null;
     if (pc) {
@@ -333,6 +376,8 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
   function reset(notify = false) {
     generation++;
     clearTimeout(timeout);
+    codecs = null;
+    voice.video.clear();
     for (const id of peers.keys()) closePeer(id);
     relay?.close();
     relay = null;
@@ -359,7 +404,7 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
     return endSession(previous);
   }
 
-  async function join(channelId, supported = false, magicEnabled = false) {
+  async function join(channelId, supported = false, magicEnabled = false, videoEnabled = false) {
     if (!validId(channelId)) return onError('Неверный голосовой канал.');
     if (voice.connecting) return;
     if (voice.channelId === channelId) {
@@ -390,7 +435,9 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
       if (attempt !== generation || !processed) return;
       stream = processed;
       watchdog();
-      const joined = await api('voice_join', channelId, ...(keys ? [magicEnabled === true ? 'v4' : 'v3', keys.publicKey] : ['v2']));
+      codecs = keys && videoEnabled === true ? videoCodecs() : null;
+      const version = codecs ? 'v5' : magicEnabled === true ? 'v4' : 'v3';
+      const joined = await api('voice_join', channelId, ...(keys ? [version, keys.publicKey] : ['v2']));
       if (!validId(joined?.session)) throw new Error('Сервер не подтвердил голосовую сессию.');
       if (attempt !== generation) return endSession(joined.session);
       session = joined.session;
@@ -439,7 +486,7 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
     const {type} = pc.localDescription;
     const sdp = preferOpus(screenCandidates(pc.localDescription.sdp, options));
     const payload = JSON.stringify({from:session, to:peer.session, description:{type, sdp}});
-    if (!validSdp(sdp) || payload.length > MAX_SDP) return connectionError(peer);
+    if (!validSdp(sdp, peer.v5) || payload.length > MAX_SDP) return connectionError(peer);
     await api('voice_signal', voice.channelId, id, payload);
   }
 
@@ -468,7 +515,12 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
   function watchAudio(peer, source) {
     peer.source?.disconnect();
     peer.meter?.disconnect();
+    peer.output?.disconnect();
     peer.source = source;
+    // Both transports share one local playback path. The speech meter sees the original level.
+    peer.output = capture.context.createGain();
+    adjustGain(peer);
+    source.connect(peer.output).connect(capture.context.destination);
     peer.meter = capture.context.createAnalyser();
     peer.meter.fftSize = samples.length;
     source.connect(peer.meter);
@@ -510,7 +562,6 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
       if (!current()) return route?.close();
       peer.route = route;
       syncPeer(peer);
-      route.node.connect(capture.context.destination);
       watchAudio(peer, route.node);
       connected(peer);
       onChange();
@@ -519,19 +570,22 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
     }
   }
 
-  function connect(member) {
+  function connect(member, video = !!codecs && member.v5 === true) {
     const peer = {id:member.id, session:member.session, serverMuted:member.muted !== false,
-      key:relay && member.key, v4:member.v4 === true};
+      key:relay && member.key, v4:member.v4 === true, v5:video, videoKind:member.video};
     peers.set(peer.id, peer);
     if (peer.key && member.relay) return fallback(peer, true);
-    try { peer.pc = new RTCPeerConnection(options); }
+    try { peer.pc = new RTCPeerConnection(video ? {...options, bundlePolicy:'max-bundle'} : options); }
     catch { return connectionError(peer, 'Не удалось запустить WebRTC.'); }
     const pc = peer.pc;
     const audio = peer.audio = new Audio();
+    // Keep Chromium pulling the remote track, without duplicating the Web Audio output.
+    audio.muted = true;
     peer.timer = setTimeout(() => connectionError(peer), peer.key ? 8500 : 25000);
-    audio.muted = voice.deafened || peer.serverMuted;
-    pc.ontrack = ({track, receiver}) => {
-      if (track.kind !== 'audio' || peer.failed || peers.get(peer.id) !== peer) return;
+    pc.ontrack = ({track, receiver, transceiver}) => {
+      if (peer.failed || peers.get(peer.id) !== peer) return;
+      if (track.kind === 'video' && peer.v5) return voice.video.receive(peer, transceiver);
+      if (track.kind !== 'audio') return;
       track.enabled = !peer.serverMuted;
       audio.srcObject = new MediaStream([track]);
       audio.play().catch(() => connectionError(peer, 'Не удалось воспроизвести звук.'));
@@ -547,11 +601,23 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
       }
       if (pc.connectionState === 'failed') connectionError(peer);
       else syncMeters();
+      voice.video.sync();
     };
     pc.addTrack(stream.getAudioTracks()[0], stream);
     // The earlier session always offers. This avoids simultaneous negotiation.
-    if (session < peer.session) describe(peer).catch(() =>
-      connectionError(peer, 'Не удалось отправить запрос на звонок.'));
+    if (session < peer.session) {
+      if (video) {
+        try {
+          // Reserve an empty slot. Joining a call never opens a video source.
+          const slot = pc.addTransceiver('video', {direction:'sendrecv'});
+          slot.setCodecPreferences(codecs);
+        } catch {
+          dispose(peer);
+          return connect(member, false);
+        }
+      }
+      describe(peer).catch(() => connectionError(peer, 'Не удалось отправить запрос на звонок.'));
+    }
   }
 
   async function receive(signal) {
@@ -563,15 +629,22 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
     if (message?.from !== peer.session || message?.to !== session) return;
     const {type, sdp} = message.description ?? {};
     const answering = session > peer.session;
-    if (type !== (answering ? 'offer' : 'answer') || !validSdp(sdp)) return;
+    if (type !== (answering ? 'offer' : 'answer') || !validSdp(sdp, peer.v5)) return;
     if (signal.payload !== JSON.stringify({from:peer.session, to:session, description:{type,sdp}})) return;
     if (peer.pc.signalingState !== (answering ? 'stable' : 'have-local-offer')) return;
     peer.accepted = true;
     try {
       const filtered = screenCandidates(sdp, options);
-      if (!validSdp(filtered)) return connectionError(peer);
+      if (!validSdp(filtered, peer.v5)) return connectionError(peer);
       await peer.pc.setRemoteDescription({type, sdp:filtered});
-      if (answering && peers.get(peer.id) === peer) await describe(peer);
+      if (answering && peers.get(peer.id) === peer) {
+        // Reuse the offered transceiver. Adding another produces a second m=video.
+        if (peer.v5) {
+          const slot = peer.pc.getTransceivers().find(t => t.receiver.track.kind === 'video');
+          if (slot) slot.direction = 'sendrecv';
+        }
+        await describe(peer);
+      }
     } catch {
       connectionError(peer, 'Не удалось согласовать параметры звонка.');
     }
@@ -596,7 +669,7 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
     watchdog();
     if (state.status === true) {
       report ??= {};
-      if (!report.busy && !report.sent) report.sent = self.status ?? 'on';
+      if (!report.busy && !report.sent) report.sent = statusKey(self.status ?? 'on', self.video ?? 'off');
       publishStatus();
     } else report = null;
     if (!selfId || voice.serverMuted !== (self.muted !== false)) {
@@ -612,6 +685,7 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
         closePeer(id, true);
         continue;
       }
+      peer.videoKind = member.video;
       if (peer.serverMuted !== (member.muted !== false)) {
         // Enforce moderation here even when a sender ignores their own mute.
         peer.serverMuted = member.muted !== false;
@@ -630,6 +704,7 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
       onError(iceError);
       return;
     }
+    voice.video.sync();
     for (const signal of signals) receive(signal);
   }
 

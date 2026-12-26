@@ -1,5 +1,6 @@
 import {icon} from './icons.js'
 import {attachment,fileCard} from './files.js'
+import {directory,mentionText} from './mentions.js'
 
 const clock=new Intl.DateTimeFormat('ru-RU',{hour:'2-digit',minute:'2-digit'})
 const calendar=new Intl.DateTimeFormat('ru-RU',{day:'numeric',month:'long',year:'numeric'})
@@ -14,7 +15,7 @@ export function createTimeline({feed,latest,results,escape,avatar,btn,paintAvata
   const list=feed.querySelector('#messages')
   const template=document.createElement('template')
   let rows=new Map(), lastId=0, filter='', empty=''
-  const atBottom=()=>feed.scrollHeight-feed.scrollTop-feed.clientHeight<64
+  const atBottom=()=>feed.scrollHeight-feed.scrollTop-feed.clientHeight<8
 
   function updateJump() {
     latest.hidden=!!filter || atBottom()
@@ -28,11 +29,11 @@ export function createTimeline({feed,latest,results,escape,avatar,btn,paintAvata
     updateJump()
   })
 
-  function text(m,pattern) {
+  function text(m,pattern,entries,me,role) {
+    const format=value=>pattern?value.split(pattern).map((part,i)=>i%2?'<mark>'+escape(part)+'</mark>':escape(part)).join(''):escape(value)
     return messageLinks(m.text,network(),endpoint()).map((part,i)=>{
       if(i%2) return `<button type="button" class="chat-invite" data-action="openInvite" data-id="${m.id}" data-part="${i}">${icon('invite',17)}Войти на сервер${icon('right',16)}</button>`
-      if(!pattern) return escape(part)
-      return part.split(pattern).map((value,index)=>index%2?'<mark>'+escape(value)+'</mark>':escape(value)).join('')
+      return part.includes('<@')?mentionText(part,entries,me,role,format):format(part)
     }).join('')
   }
 
@@ -45,18 +46,22 @@ export function createTimeline({feed,latest,results,escape,avatar,btn,paintAvata
     latest.classList.remove('unread')
   }
 
-  function render({channel,users,me,rights,server,query,jump}) {
+  function render({channel,users,me,rights,server,query,jump,unreadFrom}) {
     const near=jump || atBottom()
     const changedQuery=filter!==query
     filter=query
     const pattern=filter?new RegExp('('+filter.replace(/[.*+?^{}()|[\]\\$]/g,'\\$&')+')','iu'):null
     const today=new Date().toDateString()
     const next=new Map()
+    let entries
     let previous, day, changed=false, incoming=false
     for(const m of channel.messages) {
       const old=rows.get(m.id)
       const meta=old?.text===m.text?old.meta:attachment(m.text)
-      if(pattern && !pattern.test(meta?.name??m.text)) continue
+      const tagged=!meta && m.text.includes('<@')
+      if(tagged) entries??=directory(server,users)
+      const display=tagged?mentionText(m.text,entries):m.text
+      if(pattern && !pattern.test(meta?.name??display)) continue
       const user=users.get(m.author)
       const date=new Date(m.time*1000)
       const label=date.toDateString()===today?'Сегодня':calendar.format(date)
@@ -68,6 +73,7 @@ export function createTimeline({feed,latest,results,escape,avatar,btn,paintAvata
       const reactions=m.reactions||[]
       // Reuse unchanged nodes even when the API returns new objects or trims history.
       const fields=[m.author,m.time,m.text,user.name,!!user.avatar,me,rights.write,filter,divider,grouped]
+      if(tagged) fields.push(display,rights.member.role)
       for(const r of reactions) fields.push(r.emoji,r.count,r.mine)
       if(old && old.fields.length===fields.length && fields.every((v,i)=>v===old.fields[i])) {
         next.set(m.id,old)
@@ -81,7 +87,7 @@ export function createTimeline({feed,latest,results,escape,avatar,btn,paintAvata
         ${divider?`<div class="day">${divider}</div>`:''}
         ${head}<div class="copy">
           ${grouped?'':`<div class="meta"><button data-action="member" data-id="${m.author}">${escape(user.name)}</button><time>${time}</time></div>`}
-          ${meta?fileCard(m,meta,escape):`<div class="text">${text(m,pattern)}</div>`}
+          ${meta?fileCard(m,meta,escape):`<div class="text">${text(m,pattern,entries,m.author===me?null:me,rights.member.role)}</div>`}
           ${chips?`<div class="reactions">${chips}${add}</div>`:''}
           ${chips?'':add}
         </div></article>`
@@ -120,7 +126,13 @@ export function createTimeline({feed,latest,results,escape,avatar,btn,paintAvata
     lastId=channel.messages.at(-1)?.id??0
     const count=filter?'Найдено '+rows.size:''
     if(results.textContent!==count) results.textContent=count
-    if(changedQuery && filter) feed.scrollTop=0
+    // При входе показываем начало непрочитанного, даже если самые ранние
+    // сообщения уже выпали из доступной истории.
+    const first=jump && !filter && unreadFrom && [...rows].find(([id])=>id>=unreadFrom)
+    if(first) {
+      feed.scrollTop+=first[1].node.getBoundingClientRect().top-feed.getBoundingClientRect().top-12
+      latest.classList.add('unread')
+    } else if(changedQuery && filter) feed.scrollTop=0
     else if(jump || (changed && near && !filter)) feed.scrollTop=feed.scrollHeight
     if(incoming && !near) latest.classList.add('unread')
     if(jump) feed.classList.add('arrive')

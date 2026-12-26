@@ -79,7 +79,7 @@ fn ice_value(value: &str, min: usize) -> bool {
 
 // Accept the canonical JSON frame emitted by voice.js only. The SDP is ASCII
 // with escaped CRLF separators. Quotes or other escapes cannot add JSON fields.
-fn valid_signal(payload: &str, from: u64, to: u64) -> bool {
+fn valid_signal(payload: &str, from: u64, to: u64, allow_video: bool) -> bool {
     let kind = if from < to { "offer" } else { "answer" };
     let prefix = format!(r#"{{"from":{from},"to":{to},"description":{{"type":"{kind}","sdp":""#);
     let Some(sdp) = payload
@@ -92,6 +92,7 @@ fn valid_signal(payload: &str, from: u64, to: u64) -> bool {
         return false;
     }
     let mut audio = false;
+    let mut video = false;
     let mut candidates = 0;
     let mut ufrag = false;
     let mut pwd = false;
@@ -116,10 +117,23 @@ fn valid_signal(payload: &str, from: u64, to: u64) -> bool {
                 return false;
             }
         } else if line.starts_with("m=") {
-            if audio || !line.starts_with("m=audio ") || !line.contains(" UDP/TLS/RTP/SAVPF ") {
+            if !line.contains(" UDP/TLS/RTP/SAVPF ") {
                 return false;
             }
-            audio = true;
+            if !audio && line.starts_with("m=audio ") {
+                audio = true;
+            } else if allow_video && audio && !video && line.starts_with("m=video ") {
+                // Chromium supplies ICE credentials and a fingerprint for each media section.
+                if !(ufrag && pwd && fingerprint) {
+                    return false;
+                }
+                video = true;
+                ufrag = false;
+                pwd = false;
+                fingerprint = false;
+            } else {
+                return false;
+            }
         } else if line.starts_with("a=candidate:") {
             candidates += 1;
             if candidates > 32 || !valid_candidate(line) {
@@ -169,6 +183,8 @@ struct Peer {
     session: u64,
     relay: Option<Relay>,
     v4: bool,
+    v5: bool,
+    video: Option<&'static str>,
     last_seen: Instant,
     inbox: Vec<Signal>,
     // At most one offer and one answer per pair, even after draining the inbox.
@@ -255,6 +271,7 @@ impl Voice {
         }
         peer.muted = muted;
         if muted {
+            peer.video = None;
             // Отзываем старые сигналы в обе стороны. После снятия мута такая
             // пара сможет заново обменяться SDP с теми же номерами сессий.
             let channel = peer.channel;
@@ -326,6 +343,8 @@ impl Voice {
                 session,
                 relay: None,
                 v4: false,
+                v5: false,
+                video: None,
                 last_seen: Instant::now(),
                 inbox: Vec::new(),
                 received: BTreeSet::new(),
@@ -347,19 +366,27 @@ impl Voice {
                 }
                 Ok("{}".into())
             }
-            ("voice_status", [session, status]) => {
+            ("voice_status", [session, status] | [session, status, _]) => {
                 let session = id(session)?;
                 let peer = self
                     .peers
                     .get_mut(&user)
                     .filter(|p| p.session == session)
                     .ok_or(INVALID)?;
+                let video = match args.get(2).copied() {
+                    None => peer.video,
+                    Some("off") if peer.v5 => None,
+                    Some("screen") if peer.v5 && !peer.muted => Some("screen"),
+                    Some("camera") if peer.v5 && !peer.muted => Some("camera"),
+                    _ => return Err(INVALID.into()),
+                };
                 peer.status = match *status {
                     "on" => "on",
                     "mic" => "mic",
                     "deaf" => "deaf",
                     _ => return Err(INVALID.into()),
                 };
+                peer.video = video;
                 Ok("{}".into())
             }
             ("voice_fallback", [channel, session, to, target]) => {
@@ -386,7 +413,7 @@ impl Voice {
                     .ok_or("Участник вышел из канала")?;
                 if peer.received.contains(&user)
                     || (session > peer.session && !got_offer)
-                    || !valid_signal(payload, session, peer.session)
+                    || !valid_signal(payload, session, peer.session, sender.v5 && peer.v5)
                 {
                     return Err(INVALID.into());
                 }
@@ -403,15 +430,18 @@ impl Voice {
         }
     }
 
-    pub(crate) fn join_v4(
+    pub(crate) fn join_modern(
         &mut self,
         user: u64,
         channel: u64,
         muted: bool,
         key: &str,
+        video: bool,
     ) -> Result<String, String> {
         let reply = self.join_v3(user, &channel.to_string(), muted, key)?;
-        self.peers.get_mut(&user).unwrap().v4 = true;
+        let peer = self.peers.get_mut(&user).unwrap();
+        peer.v4 = true;
+        peer.v5 = video;
         Ok(reply)
     }
 
@@ -451,6 +481,16 @@ impl Voice {
                 if p.v4 {
                     extra.push_str(r#","v4":true"#);
                 }
+                if p.v5 {
+                    extra.push_str(r#","v5":true"#);
+                    if let Some(video) = p.video
+                        && viewer.is_some_and(|v| {
+                            v.v5 && v.channel == p.channel && session == Some(v.session)
+                        })
+                    {
+                        extra.push_str(&format!(r#","video":"{video}""#));
+                    }
+                }
                 let status = match p.status {
                     "mic" => r#","status":"mic""#,
                     "deaf" => r#","status":"deaf""#,
@@ -482,7 +522,7 @@ impl Voice {
         }
         let requested = session.map_or_else(|| "null".into(), |id| id.to_string());
         format!(
-            r#"{{"members":[{members}],"signals":[{}],"requested":{requested},"relay":true,"status":true,"magic":true}}"#,
+            r#"{{"members":[{members}],"signals":[{}],"requested":{requested},"relay":true,"status":true,"magic":true,"video":true}}"#,
             signals.join(",")
         )
     }
@@ -506,6 +546,89 @@ pub(crate) fn test_offer(from: u64, to: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_is_limited_to_one_track_on_modern_calls() {
+        let audio = test_offer(1, 2);
+        let extra = audio
+            .split_once("m=audio ")
+            .unwrap()
+            .1
+            .split_once(r"\r\n")
+            .unwrap()
+            .1;
+        let audio_video = format!(
+            "{}m=video 9 UDP/TLS/RTP/SAVPF 96 97\\r\\n{}",
+            &audio[..audio.len() - 3],
+            extra
+        );
+        assert!(valid_signal(&audio_video, 1, 2, true));
+        assert!(!valid_signal(&audio_video, 1, 2, false));
+        assert!(!valid_signal(
+            &audio_video.replace("m=video", "m=application"),
+            1,
+            2,
+            true
+        ));
+        assert!(!valid_signal(
+            &audio_video.replace("m=video", "m=audio"),
+            1,
+            2,
+            true
+        ));
+        assert!(!valid_signal(
+            &audio_video.replace("m=video ", r"m=video 9 UDP/TLS/RTP/SAVPF 96\r\nm=video "),
+            1,
+            2,
+            true
+        ));
+        assert!(valid_signal(&audio, 1, 2, true));
+        for enabled in [false, true] {
+            let mut voice = Voice::default();
+            let key = format!("04{}", "a".repeat(128));
+            voice.join_modern(10, 5, false, &key, true).unwrap();
+            voice.join_modern(20, 5, false, &key, enabled).unwrap();
+            let send = voice.execute(10, "voice_signal", &["5", "20", &audio_video]);
+            assert_eq!(send.is_ok(), enabled);
+            assert_eq!(voice.state(20, &[5], Some(2)).contains("m=video"), enabled);
+        }
+    }
+
+    #[test]
+    fn only_a_current_video_session_can_show_its_source_to_room_peers() {
+        let mut v = Voice::default();
+        let key = format!("04{}", "a".repeat(128));
+        for (user, room, enabled) in [(10, 5, true), (20, 5, true), (30, 6, true), (40, 5, false)] {
+            v.join_modern(user, room, false, &key, enabled).unwrap();
+        }
+        let screen = r#""video":"screen""#;
+        for (user, id) in [(10, "2"), (40, "4")] {
+            assert!(
+                v.execute(user, "voice_status", &[id, "on", "screen"])
+                    .is_err()
+            );
+        }
+        v.execute(10, "voice_status", &["1", "mic", "screen"])
+            .unwrap();
+        assert!(v.state(20, &[5], Some(2)).contains(screen));
+        assert!(!v.state(20, &[5], None).contains(screen));
+        assert!(!v.state(30, &[5, 6], Some(3)).contains(screen));
+        assert!(!v.state(40, &[5], Some(4)).contains(screen));
+        assert!(
+            v.execute(10, "voice_status", &["1", "on", "other"])
+                .is_err()
+        );
+        v.execute(10, "voice_status", &["1", "on", "off"]).unwrap();
+        assert!(!v.state(20, &[5], Some(2)).contains(screen));
+        v.execute(10, "voice_status", &["1", "on", "camera"])
+            .unwrap();
+        v.set_muted(10, true);
+        assert!(
+            v.execute(10, "voice_status", &["1", "on", "camera"])
+                .is_err()
+        );
+        assert!(!v.state(20, &[5], Some(2)).contains(r#""video":"camera""#));
+    }
 
     fn pair() -> Voice {
         let mut v = Voice::default();
@@ -589,7 +712,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             v.state(30, &[6], None),
-            r#"{"members":[],"signals":[],"requested":null,"relay":true,"status":true,"magic":true}"#
+            r#"{"members":[],"signals":[],"requested":null,"relay":true,"status":true,"magic":true,"video":true}"#
         );
         assert!(!v.state(10, &[5], Some(1)).contains("offer"));
         assert!(!v.state(30, &[5], Some(2)).contains("offer"));

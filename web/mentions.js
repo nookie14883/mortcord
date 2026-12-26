@@ -1,0 +1,263 @@
+import {icon} from './icons.js'
+
+// Идентификаторы находятся только в тексте сообщения, до его шифрования.
+const token=/<@([1-9]\d{0,15}|&(?:owner|admin|moderator|member|guest|none|r[1-9]\d{0,15}))>/g
+const lower=s=>s.toLocaleLowerCase('ru')
+const boundary=/[\s([{"'«.,:;!?—]/
+const personal=(id,me,role)=>me!=null && (id===String(me)||id==='&'+role)
+
+export function directory(server,users) {
+  const people=server.members.map(m=>({
+    id:String(m.id),name:users.get(m.id).name,
+    hint:(server.roles.find(r=>r.id===m.role)?.name||'Участник')+' · №'+m.id
+  }))
+  const roles=server.roles.map(r=>({
+    id:'&'+r.id,name:r.name,hint:'Роль · '+server.members.filter(m=>m.role===r.id).length
+  }))
+  const choices=[...people,...roles]
+  const counts=new Map()
+  for(const entry of choices) {
+    entry.folded=lower(entry.name)
+    counts.set(entry.folded,(counts.get(entry.folded)||0)+1)
+  }
+  for(const entry of choices) {
+    const duplicate=counts.get(entry.folded)>1
+    entry.label='@'+entry.name+(duplicate?'#'+(entry.id.startsWith('&')?'роль':entry.id):'')
+  }
+  return new Map(choices.map(entry=>[entry.id,entry]))
+}
+
+// Обрабатываем только обычный текст, отдельно от HTML, файлов и приглашений.
+export function mentionText(text,entries,me,role,format) {
+  return text.split(token).map((part,i)=>{
+    if(i%2===0) return format?format(part):part
+    const entry=entries.get(part)
+    const group=part.startsWith('&')
+    const name=entry?.name||(group?'Удалённая роль':'Участник №'+part)
+    if(!format) return '@'+name
+    const mine=personal(part,me,role)
+    const attrs=group?`data-role="${part.slice(1)}"`:`data-person="${part}" title="Участник №${part}"`
+    return `<span class="mention${mine?' mine':''}" ${attrs}>${format('@'+name)}</span>`
+  }).join('')
+}
+
+export function mentionControls({draft,context,avatar,paintAvatars,escape,notify}) {
+  const list=document.createElement('div')
+  list.id='mentionList'
+  list.hidden=true
+  list.setAttribute('role','listbox')
+  list.setAttribute('aria-label','Участники и роли')
+  document.querySelector('#board').append(list)
+  draft.setAttribute('aria-autocomplete','list')
+  draft.setAttribute('aria-controls',list.id)
+  let options=[],index=0,from=0
+  // Закрепляем выбор в черновике, даже если участника переименовали до отправки.
+  const selected=new Map()
+  function close() {
+    list.hidden=true
+    list.replaceChildren()
+    options=[]
+    draft.removeAttribute('aria-activedescendant')
+  }
+  function highlight(next) {
+    if(!options.length) return
+    list.children[index].setAttribute('aria-selected','false')
+    index=(next+options.length)%options.length
+    const row=list.children[index]
+    row.setAttribute('aria-selected','true')
+    row.scrollIntoView({block:'nearest'})
+    draft.setAttribute('aria-activedescendant',row.id)
+  }
+  function suggest() {
+    const {server,users,state,rights}=context()
+    const pos=draft.selectionStart
+    const start=draft.value.lastIndexOf('@',pos-1)
+    if(!server || !rights?.write || pos!==draft.selectionEnd || start<0 || start>=pos ||
+      start && !boundary.test(draft.value[start-1])) return close()
+    const query=lower(draft.value.slice(start+1,pos))
+    if(query.length>96 || query.includes('\n')) return close()
+    const rank=e=>Number(!e.folded.startsWith(query))*2+Number(e.id===String(state.me))
+    options=[...directory(server,users).values()].filter(e=>e.folded.includes(query))
+      .sort((a,b)=>rank(a)-rank(b))
+    if(!options.length) return close()
+    from=start
+    index=0
+    list.innerHTML=options.map((entry,i)=>{
+      const group=entry.id.startsWith('&')
+      const face=group?`<span class="mention-role">${icon('shield',17)}</span>`:avatar(Number(entry.id))
+      return `<div id="mention-${i}" role="option" aria-selected="false" data-index="${i}">
+        ${face}<span class="cut">${escape(entry.name)}</span><small class="cut">${escape(entry.hint)}</small></div>`
+    }).join('')
+    paintAvatars(list)
+    list.hidden=false
+    highlight(0)
+  }
+  function insert(entry,start) {
+    const {channel}=context()
+    const end=draft.selectionEnd
+    const space=start && !/\s/.test(draft.value[start-1]) && start===draft.selectionStart?' ':''
+    const text=space+entry.label+(draft.value[end]===' '?'':' ')
+    if(draft.value.length+text.length-(end-start)>draft.maxLength) return notify('Недостаточно места для упоминания.')
+    draft.setRangeText(text,start,end,'end')
+    if(!selected.has(channel.id)) selected.set(channel.id,new Map())
+    selected.get(channel.id).set(lower(entry.label),entry.id)
+    draft.focus()
+    draft.dispatchEvent(new Event('input'))
+    close()
+  }
+  function person(id) {
+    const {server,users}=context()
+    const entry=directory(server,users).get(String(id))
+    if(entry) insert(entry,draft.selectionStart)
+  }
+  function encode(value) {
+    if(!value.includes('@')) return value.trim()
+    const {server,users,channel}=context()
+    const entries=directory(server,users)
+    const labels=new Map([...entries.values()].map(e=>[lower(e.label),e.id]))
+    for(const [label,id] of selected.get(channel.id)||[]) if(entries.has(id)) labels.set(label,id)
+    const order=[...labels.keys()].sort((a,b)=>b.length-a.length)
+    const folded=lower(value)
+    let result='',last=0
+    for(let i=0;i<value.length;i++) {
+      if(value[i]!=='@'||i && !boundary.test(value[i-1])) continue
+      const label=order.find(name=>folded.startsWith(name,i) && !/[\p{L}\p{N}_#]/u.test(value[i+name.length]||''))
+      if(!label) continue
+      result+=value.slice(last,i)+'<@'+labels.get(label)+'>'
+      last=i+label.length
+      i=last-1
+    }
+    const message=(result+value.slice(last)).trim()
+    if(message.length>draft.maxLength) throw Error('Сократите сообщение с упоминаниями до 2000 символов.')
+    return message
+  }
+  draft.addEventListener('input',e=>{
+    if(!draft.value) selected.delete(context().channel?.id)
+    if(!e.isComposing) suggest()
+  })
+  draft.addEventListener('click',suggest)
+  draft.addEventListener('blur',close)
+  draft.addEventListener('keydown',e=>{
+    if(list.hidden || e.isComposing) return
+    if(e.key==='ArrowDown'||e.key==='ArrowUp') highlight(index+(e.key==='ArrowDown'?1:-1))
+    else if(e.key==='Escape') close()
+    else if((e.key==='Enter'||e.key==='Tab')&&!e.shiftKey) insert(options[index],from)
+    else {
+      if(['ArrowLeft','ArrowRight','Home','End','Tab','Enter'].includes(e.key)) close()
+      return
+    }
+    e.preventDefault()
+    e.stopPropagation()
+  })
+  list.addEventListener('mousedown',e=>e.preventDefault())
+  list.addEventListener('click',e=>{
+    const row=e.target.closest('[role=option]')
+    if(row) insert(options[Number(row.dataset.index)],from)
+  })
+  return {close,person,encode,forget:id=>selected.delete(id)}
+}
+
+const empty={unread:0,mentions:0}
+function total(rows) {
+  let unread=0,mentions=0
+  for(const row of rows) {
+    unread+=row.unread
+    mentions+=row.mentions
+  }
+  return {unread,mentions}
+}
+
+export function readReceipts({feed,dialog,context,renderNav,storage}) {
+  const channels=new Map(),servers=new Map()
+  let book={},slot,timer,watching,blurred=false
+  function save() {
+    try {localStorage.setItem(slot,JSON.stringify(book))} catch {}
+  }
+  // Храним только счётчики и последний обработанный ID. Выпавшие из короткой
+  // истории сообщения остаются непрочитанными, повторный опрос не удваивает их.
+  function observe(state,profileId) {
+    if(!slot) {
+      slot=storage+'unread.v1.'+profileId
+      try {
+        const data=JSON.parse(localStorage.getItem(slot))
+        if(data && typeof data==='object' && !Array.isArray(data)) book=data
+      } catch {}
+    }
+    channels.clear()
+    servers.clear()
+    let changed=false
+    for(const server of state.servers) {
+      const role=server.members.find(m=>m.id===state.me)?.role
+      const known=book[server.id]
+      const records={}
+      const previous=Number.isSafeInteger(known?.last)?known.last:null
+      let newest=previous??0
+      for(const c of server.channels) {
+        if(c.kind!=='text') continue
+        const end=c.messages.at(-1)?.id||0
+        let row=known?.[c.id]
+        if(!row || ![row.last,row.unread,row.mentions].every(n=>Number.isSafeInteger(n)&&n>=0)) {
+          // Первая загрузка сервера задаёт точку отсчёта для старой истории.
+          row={last:Math.min(end,previous??end),unread:0,mentions:0}
+          changed=true
+        }
+        if(end>row.last) {
+          for(const m of c.messages) {
+            if(m.id<=row.last || m.author===state.me) continue
+            if(!row.unread) row.first=m.id
+            row.unread++
+            if(!m.text.startsWith('mc-file-1:') &&
+              [...m.text.matchAll(token)].some(match=>personal(match[1],state.me,role))) row.mentions++
+          }
+          row.last=end
+          changed=true
+        }
+        newest=Math.max(newest,row.last)
+        records[c.id]=row
+        channels.set(c.id,row)
+      }
+      servers.set(server.id,total(Object.values(records)))
+      records.last=newest
+      book[server.id]=records
+    }
+    if(changed) save()
+  }
+  function reading() {
+    const {channel}=context()
+    return channels.get(channel?.id)?.unread && !blurred && document.hasFocus() && !document.hidden &&
+      !dialog.open && !feed.closest('main').inert && document.querySelector('#search').hidden &&
+      feed.clientHeight>0 && feed.scrollHeight-feed.scrollTop-feed.clientHeight<8
+  }
+  function check() {
+    if(!reading()) {
+      clearTimeout(timer)
+      timer=null
+      return
+    }
+    const id=context().channel.id
+    if(timer && watching===id) return
+    clearTimeout(timer)
+    watching=id
+    timer=setTimeout(()=>{
+      timer=null
+      const {channel,state}=context()
+      if(channel?.id!==id || !reading()) return
+      Object.assign(channels.get(id),empty,{first:0})
+      save()
+      observe(state)
+      renderNav()
+    },350)
+  }
+  feed.addEventListener('scroll',check,{passive:true})
+  window.addEventListener('focus',()=>{blurred=false;check()})
+  window.addEventListener('blur',()=>{blurred=true;check()})
+  window.addEventListener('visibilitychange',check)
+  dialog.addEventListener('close',check)
+  const channel=id=>channels.get(id)||empty
+  const server=id=>servers.get(id)||empty
+  function badge({unread,mentions}) {
+    if(mentions) return `<span class="mention-badge" role="img" aria-label="Упоминаний: ${mentions}">@${mentions>99?'99+':mentions}</span>`
+    return unread?`<span class="unread-badge" role="img" aria-label="Непрочитанных: ${unread}"></span>`:''
+  }
+  return {observe,check,channel,server,badge,group:group=>total(group.map(c=>channel(c.id)))}
+}
