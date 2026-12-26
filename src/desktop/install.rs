@@ -1,0 +1,263 @@
+//! Установка только после подтверждения в окне. Пути вычисляются из текущего EXE.
+use super::wide;
+use std::{
+    fs::{self, File},
+    io::{self, Read, Write},
+    os::windows::fs::{MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    process::Command,
+    ptr::null_mut,
+};
+use windows_sys::{Win32::Storage::FileSystem::*, core::w};
+
+const WRITE_ERROR: &str =
+    "Не удалось заменить Mortcord.exe. Проверьте права на папку или распакуйте ZIP вручную.";
+const INVALID: &str = "Не удалось проверить версию Mortcord.exe. Установка отменена.";
+const ROLLBACK: &str = "Не удалось восстановить EXE. Закройте приложение и верните прежний Mortcord.exe из файла .bak.";
+
+pub(super) fn destination() -> Option<PathBuf> {
+    if cfg!(debug_assertions) || crate::endpoint().is_none() {
+        return None;
+    }
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    if !exe.file_name()?.eq_ignore_ascii_case("Mortcord.exe")
+        || super::data_dir(&exe) != dir.join("data/beta")
+        || fs::symlink_metadata(&exe).ok()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    {
+        return None;
+    }
+    Some(exe)
+}
+
+pub(super) fn x64(bytes: &[u8]) -> bool {
+    if !bytes.starts_with(b"MZ") || bytes.len() < 64 {
+        return false;
+    }
+    let offset = u32::from_le_bytes(bytes[60..64].try_into().unwrap()) as usize;
+    bytes
+        .get(offset..)
+        .is_some_and(|pe| pe.starts_with(b"PE\0\0\x64\x86"))
+}
+
+// Проверяем ресурсы, добавленные build.rs, без загрузки EXE как библиотеки.
+fn matches_version(path: &Path, version: &str) -> bool {
+    let path = wide(path.as_os_str());
+    unsafe {
+        let size = GetFileVersionInfoSizeW(path.as_ptr(), null_mut());
+        if !(1..=128 * 1024).contains(&size) {
+            return false;
+        }
+        let mut data = vec![0u32; (size as usize).div_ceil(4)];
+        if GetFileVersionInfoW(path.as_ptr(), 0, size, data.as_mut_ptr().cast()) == 0 {
+            return false;
+        }
+        for (field, expected) in [
+            (w!("\\StringFileInfo\\040904B0\\ProductName"), "Mortcord"),
+            (w!("\\StringFileInfo\\040904B0\\FileVersion"), version),
+        ] {
+            let mut value = null_mut();
+            let mut length = 0;
+            let expected = wide(expected.as_ref());
+            if VerQueryValueW(data.as_ptr().cast(), field, &mut value, &mut length) == 0
+                || value.is_null()
+                || length as usize != expected.len()
+                || std::slice::from_raw_parts(value.cast::<u16>(), expected.len()) != expected
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+// Не используем REPLACE_EXISTING. Существующую копию или чужой файл не перезаписываем.
+fn move_new(from: &Path, to: &Path) -> bool {
+    let from = wide(from.as_os_str());
+    let to = wide(to.as_os_str());
+    unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) != 0 }
+}
+
+fn locked_copy(path: &Path, expected: &[u8]) -> io::Result<File> {
+    let file = File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut actual = Vec::new();
+    (&file)
+        .take(expected.len() as u64 + 1)
+        .read_to_end(&mut actual)?;
+    if actual != expected {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(file)
+}
+
+fn replace(
+    exe: &Path,
+    stage: &Path,
+    backup: &Path,
+    bytes: &[u8],
+    launch: impl FnOnce() -> io::Result<()>,
+) -> Result<(), &'static str> {
+    if !move_new(exe, backup) {
+        return Err(WRITE_ERROR);
+    }
+    if move_new(stage, exe) {
+        // Между повторной сверкой байтов и запуском запрещаем запись и смену файла.
+        if locked_copy(exe, bytes).and_then(|_lock| launch()).is_ok() {
+            return Ok(());
+        }
+        if !move_new(exe, stage) {
+            return Err(ROLLBACK);
+        }
+    }
+    if !move_new(backup, exe) {
+        return Err(ROLLBACK);
+    }
+    Err("Не удалось запустить обновление. Прежняя версия восстановлена.")
+}
+
+pub(super) fn apply(version: &str, bytes: &[u8]) -> Result<(), &'static str> {
+    let exe = destination().ok_or(WRITE_ERROR)?;
+    let installed = env!("CARGO_PKG_VERSION");
+    if !matches_version(&exe, installed) {
+        return Err(INVALID);
+    }
+    let pid = std::process::id();
+    let stage = exe.with_file_name(format!("Mortcord-{pid}.part"));
+    let backup = exe.with_file_name(format!("Mortcord-{installed}-{pid}.bak"));
+    let mut file = File::create_new(&stage).map_err(|_| WRITE_ERROR)?;
+    let written = file.write_all(bytes).and_then(|_| file.sync_all());
+    drop(file);
+    let result = if written.is_err() {
+        Err(WRITE_ERROR)
+    } else if !matches_version(&stage, version) {
+        Err(INVALID)
+    } else {
+        replace(&exe, &stage, &backup, bytes, || {
+            Command::new(&exe)
+                .arg("--after-update")
+                .arg(pid.to_string())
+                .spawn()?;
+            Ok(())
+        })
+    };
+    if result.is_err() && result != Err(ROLLBACK) {
+        let _ = fs::remove_file(stage);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn test_dir() -> PathBuf {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .canonicalize()
+            .unwrap();
+        let target = root.join("target").canonicalize().unwrap();
+        assert_eq!(target.parent(), Some(root.as_path()));
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = target.join(format!("test-update-{}-{nonce}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn collision_failure_tampering_and_success() {
+        let dir = test_dir();
+        let exe = dir.join("Mortcord.exe");
+        let stage = dir.join("new.part");
+        let backup = dir.join("saved.bak");
+        fs::write(&exe, b"old").unwrap();
+        fs::write(&stage, b"new").unwrap();
+        fs::write(&backup, b"existing").unwrap();
+        assert!(replace(&exe, &stage, &backup, b"new", || panic!()).is_err());
+        assert_eq!(fs::read(&backup).unwrap(), b"existing");
+        let backup = dir.join("second.bak");
+        assert!(replace(&exe, &stage, &backup, b"changed", || panic!()).is_err());
+        assert_eq!(fs::read(&exe).unwrap(), b"old");
+        assert!(
+            replace(&exe, &stage, &backup, b"new", || Err(
+                io::ErrorKind::PermissionDenied.into()
+            ))
+            .is_err()
+        );
+        assert_eq!(fs::read(&exe).unwrap(), b"old");
+        replace(&exe, &stage, &backup, b"new", || Ok(())).unwrap();
+        assert_eq!(fs::read(&exe).unwrap(), b"new");
+        assert_eq!(fs::read(&backup).unwrap(), b"old");
+    }
+
+    #[test]
+    fn replace_running_process_and_launch_verified_copy() {
+        // Запускаем копию самого теста в новом каталоге, без профиля и сетевых запросов.
+        let exe = std::env::current_exe().unwrap();
+        if exe.file_name().unwrap() != "Mortcord.exe" {
+            let dir = test_dir();
+            let child = dir.join("Mortcord.exe");
+            fs::copy(&exe, &child).unwrap();
+            let status = Command::new(&child)
+                .args([
+                    "--exact",
+                    "desktop::install::tests::replace_running_process_and_launch_verified_copy",
+                ])
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert!(dir.join("old.test").is_file());
+            assert!(child.is_file());
+            for file in [child, dir.join("old.test")] {
+                fs::remove_file(file).unwrap();
+            }
+            fs::remove_dir(dir).unwrap();
+            return;
+        }
+        let dir = exe.parent().unwrap().canonicalize().unwrap();
+        assert!(
+            dir.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("test-update-")
+        );
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .canonicalize()
+            .unwrap();
+        assert_eq!(dir.parent(), Some(root.join("target").as_path()));
+        let stage = dir.join("test.part");
+        let backup = dir.join("old.test");
+        let bytes = fs::read(&exe).unwrap();
+        File::create_new(&stage).unwrap().write_all(&bytes).unwrap();
+        assert!(matches_version(&stage, env!("CARGO_PKG_VERSION")));
+        replace(&exe, &stage, &backup, &bytes, || {
+            let result = Command::new(&exe)
+                .args([
+                    "--exact",
+                    "desktop::install::tests::windows_resources_match_the_running_build",
+                ])
+                .status()?;
+            assert!(result.success());
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn windows_resources_match_the_running_build() {
+        let exe = std::env::current_exe().unwrap();
+        assert!(x64(&fs::read(&exe).unwrap()));
+        assert!(!x64(b"MZ"));
+        assert!(matches_version(&exe, env!("CARGO_PKG_VERSION")));
+        assert!(!matches_version(&exe, "99.9.9"));
+    }
+}

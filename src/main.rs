@@ -103,6 +103,9 @@ fn main() -> io::Result<()> {
         .and_then(|s| s.to_str())
     {
         Some("--service") => return service::run(),
+        Some("--after-update") if endpoint().is_some() => {
+            return desktop::restart().inspect_err(|err| desktop::alert(&err.to_string()));
+        }
         Some("--init-owner") => return beta::init_owner(),
         Some("--test-beta") if cfg!(debug_assertions) => {
             let _app = beta::start(Path::new("."))?;

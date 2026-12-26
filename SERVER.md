@@ -37,10 +37,12 @@ chat.example.org {
 
 ## Выпуск
 
-Проверьте версию в Cargo.toml, Cargo.lock, TESTING.txt и сетевом тесте, выполните проверки из README. Подготовьте подписанную x64 DLL и LICENSE.txt из указанной версии SDK в `target/webview-sdk/`. Укажите тот же MORTCORD_BETA_ORIGIN при упаковке, что при сборке.
+Проверьте версию в Cargo.toml, Cargo.lock, TESTING.txt, ссылке на ZIP в README и сетевом тесте, выполните проверки из README. Подготовьте подписанную x64 DLL и LICENSE.txt из указанной версии SDK в `target/webview-sdk/`. Укажите тот же MORTCORD_BETA_ORIGIN при упаковке, что при сборке.
 
 ```powershell
 rtk powershell -NoProfile -Command '$env:MORTCORD_BETA_ORIGIN="https://chat.example.org"; & .\tools\pack.ps1'
 ```
 
-Сценарий проверяет комплект и SHA-256 файлов в ZIP и сохраняет контрольную сумму в `dist/`. Он ничего не скачивает и не публикует. Сначала опубликуйте проверенный релиз и ZIP, затем обновите службу. Она сообщает клиентам собственную версию через X-Mortcord-Version.
+Сценарий проверяет комплект и готовит в `dist/` три файла — `Mortcord-X.Y.Z-win-x64.zip`, `.zip.sha256` и такой же `.exe`, как в архиве. Он ничего не скачивает и не публикует. Для стабильного релиза `vX.Y.Z` загрузите все три файла, сверьте размеры и SHA-256 в GitHub Releases. Если следующей версии нужен другой комплект DLL, публикуйте только ZIP с контрольной суммой. Клиент предложит ручной переход. Службу обновляйте после проверки релиза. Её заголовок X-Mortcord-Version нужен в том числе старым клиентам.
+
+После публикации можно отдельно проверить загрузку по HTTPS через `rtk cargo test --locked --offline desktop::github::tests::published_executable -- --ignored`. Передайте версию без v, размер EXE в байтах и SHA-256 локальной сборки в `MORTCORD_TEST_VERSION`, `MORTCORD_TEST_SIZE` и `MORTCORD_TEST_SHA256`. Тест скачивает файл в память без запуска.

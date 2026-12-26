@@ -16,7 +16,7 @@ assert.equal(path.dirname(target), root)
 assert.equal(path.dirname(exe), path.join(target, 'debug'))
 const host = 'http://127.0.0.1:4141'
 const api = 'http://127.0.0.1:47831/mortcord/v1'
-const version = '0.5.0'
+const version = '0.6.0'
 const hash = text => createHash('sha256').update(text, 'ascii').digest('hex')
 const random = size => randomBytes(size).toString('hex')
 const assets = new Set(['index.html', 'app.js', 'profile.js', 'icons.js', 'voice.js', 'sealed.js','mic.js','audio.js','settings.css','updates.js',
@@ -60,6 +60,7 @@ async function client(browser, master) {
   })
   context.setDefaultTimeout(11000)
   const vault = new Map()
+  let releaseChecks=0
   await context.exposeFunction('testVault',request=>{
     if(request==='keys:load') return 'keys:data:'+Array.from(vault,([id,wrapped])=>id+':'+wrapped).join(',')
     if(request.startsWith('keys:add:')) {
@@ -81,6 +82,17 @@ async function client(browser, master) {
     const request = route.request()
     const url = new URL(request.url())
     try {
+      if(url.href==='https://api.github.com/repos/nookie14883/mortcord/releases/latest') {
+        assert.equal(request.method(),'GET')
+        for(const h of ['x-mortcord','authorization','cookie','referer']) assert.ok(!request.headers()[h])
+        releaseChecks++
+        const name='Mortcord-'+version+'-win-x64.zip'
+        return await route.fulfill({headers:{'Access-Control-Allow-Origin':'*'},json:{
+          tag_name:'v'+version,prerelease:false,draft:false,assets:[{name,state:'uploaded',size:1024,
+            browser_download_url:'https://github.com/nookie14883/mortcord/releases/download/v'+version+'/'+name,
+            digest:'sha256:'+hash('test release')}]
+        }})
+      }
       if (url.origin === host && request.method() === 'GET') {
         if (url.pathname === '/client.json') return await route.fulfill({ json:{ api, version } })
         const file = url.pathname === '/' ? 'index.html' : url.pathname.slice(1)
@@ -113,6 +125,8 @@ async function client(browser, master) {
   page.on('pageerror', () => errors.push('Ошибка страницы'))
   await page.goto(host)
   await page.locator('#nickname').waitFor()
+  assert.equal(releaseChecks,1)
+  assert.equal(await page.locator('#updateBar').isVisible(),false)
   return page
 }
 

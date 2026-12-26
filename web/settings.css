@@ -50,13 +50,20 @@
 #micReset {color:var(--soft);min-height:36px;padding:0 10px}
 #micPanel footer .primary {min-width:110px}
 #updateBar {position:fixed;top:10px;left:50%;transform:translateX(-50%);z-index:20;display:flex;align-items:stretch;max-width:96vw;color:var(--accent-ink);background:var(--accent);border-radius:14px;box-shadow:0 6px 26px #0003}
-#updateBar button {font:600 14px var(--body);padding:10px 15px;white-space:nowrap}
+#updateBar button {font:600 14px var(--body);padding:10px 15px;overflow-wrap:anywhere}
 #updateBar button:hover {color:inherit;background:#0001}
-#updateBar button:last-child {font-size:19px;padding:3px 12px}
-.release-actions button {flex:1}
-#integrity {margin-top:16px}
-#zipInput {margin-top:6px;font-size:13px}
-#releasePanel p {line-height:1.5}
+#updateBar button:last-child {font-size:19px;padding:3px 12px;flex-shrink:0}
+.release-actions {margin-top:14px;gap:8px;flex-wrap:wrap}
+.release-actions button {flex:1 1 125px;padding:0 10px}
+#releasePanel p {line-height:1.45;margin:8px 0 12px}
+#releasePanel p:empty {display:none}
+#releasePanel>.secondary {width:100%}
+#releaseProgress {display:block;width:100%;height:8px;accent-color:var(--accent)}
+#nativeStatus {font-variant-numeric:tabular-nums}
+#integrity {margin-top:16px;padding-top:12px;border-top:1px solid var(--line)}
+#integrity summary {cursor:pointer;color:var(--muted)}
+#releasePanel small {margin-top:16px}
+#zipInput {margin-top:6px;font-size:13px;max-width:100%}
 @media (max-width:520px) {
   #dialog:has(#micPanel) {padding:16px}
   .mic-modes button {font-size:13px}

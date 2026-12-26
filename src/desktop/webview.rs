@@ -367,24 +367,7 @@ fn release_url(command: &str) -> Option<String> {
         return Some(format!("{BASE}/latest"));
     }
     let version = command.strip_prefix("download:")?;
-    let parts = version
-        .split('.')
-        .map(|s| {
-            if s.len() > 6
-                || s.is_empty()
-                || !s.bytes().all(|c| c.is_ascii_digit())
-                || (s.starts_with('0') && s.len() > 1)
-            {
-                return None;
-            }
-            s.parse::<u32>().ok()
-        })
-        .collect::<Option<Vec<_>>>()?;
-    let installed = env!("CARGO_PKG_VERSION")
-        .split('.')
-        .map(|v| v.parse::<u32>().ok())
-        .collect::<Option<Vec<_>>>()?;
-    if parts.len() != 3 || parts <= installed {
+    if !super::update::newer(version) {
         return None;
     }
     Some(format!(
@@ -435,6 +418,11 @@ unsafe extern "system" fn profile_message(_: Raw, view: Raw, args: Raw) -> HRESU
         if let Some(key) = value.strip_prefix("ptt:") {
             super::ptt::configure(key);
             return S_OK;
+        }
+        if let Some(command) = value.strip_prefix("update:") {
+            let reply = super::update::handle(command);
+            let text = wide(std::ffi::OsStr::new(&reply));
+            return ((**view.cast::<*const View>()).post_string)(view, text.as_ptr());
         }
         if let Some(url) = release_url(&value) {
             // User-initiated only. No shell command, arguments or client-supplied URL.

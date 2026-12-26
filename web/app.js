@@ -20,7 +20,6 @@ const voice = createVoice(api, renderCall, notify, ()=>ring?
 const dialog = $('#dialog')
 const network=()=>Boolean(ring)
 const audio=audioControls(voice,dialog,modal,notify,network)
-const updates=releaseCenter(dialog,modal)
 const feed = $('#feed')
 const draft = $('#composer textarea')
 const search = $('#search input')
@@ -29,6 +28,13 @@ const previous = new Map()
 let state, server, channel, rights, users, timer, busy, offline
 let serverId = Number(localStorage.getItem(storage+'server'))
 let channelId = Number(localStorage.getItem(storage+'channel'))
+const updates=releaseCenter(dialog,modal,()=>{
+  if(voice.channelId || voice.connecting) return 'Перед перезапуском выйдите из голосового канала.'
+  if(draft.value.trim() || [...drafts].some(([id,text])=>id!==channelId && text.trim())) {
+    return 'В чате есть черновик. Отправьте или очистите его перед перезапуском.'
+  }
+  return ''
+})
 const roles=roleControls({dialog,modal,avatar,escape,api,refresh,notify,
   context:()=>({server,users,me:rights?.member,
     inVoice:id=>state.voice.members.some(p=>p.id===id && server.channels.some(c=>c.id===p.channel))})
@@ -715,7 +721,7 @@ $('#emoji').innerHTML=['🙂','😂','😍','🤔','👋','👀','👍','🔥','
 dialog.addEventListener('close',()=>{if(!dialog.open) dialog.replaceChildren()})
 async function launch() {
   client=await (await fetch('/client.json',{redirect:'error'})).json()
-  updates.start(client.version)
+  updates.start(client.version,{auto:client.api!=='/api' && Boolean(window.chrome?.webview)})
   if(client.api!=='/api' && !window.chrome?.webview) throw new Error('Сетевой профиль доступен в приложении Mortcord.')
   profile=await identity(storage)
   if(client.api!=='/api') {

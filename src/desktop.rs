@@ -1,6 +1,9 @@
 //! Win32 shell. Window handles and WebView2 objects live on the UI apartment only.
+mod github;
+mod install;
 mod options;
 mod ptt;
+mod update;
 mod webview;
 
 use std::cell::Cell;
@@ -21,6 +24,7 @@ use windows_sys::{
 
 const CLASS: PCWSTR = w!("Mortcord.Desktop.Window");
 const WEBVIEW_ERROR: u32 = WM_APP + 2;
+const CONFIRM_UPDATE: u32 = WM_APP + 3;
 thread_local! {
     static WINDOW: Cell<HWND> = const { Cell::new(null_mut()) };
 }
@@ -152,6 +156,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             WM_TIMER if wp == ptt::TIMER => ptt::poll(),
             WM_MOVE => webview::moved(),
             WM_SETFOCUS => webview::focus(),
+            CONFIRM_UPDATE => update::confirm(),
             WEBVIEW_ERROR => {
                 alert(&format!(
                     "Не удалось открыть интерфейс WebView2 (0x{:08X}).",
@@ -204,6 +209,32 @@ fn event_loop(data: &Path) -> io::Result<()> {
         UnregisterClassW(CLASS, instance);
     }
     Ok(())
+}
+
+pub fn restart() -> io::Result<()> {
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+    let pid = std::env::args_os()
+        .nth(2)
+        .and_then(|s| s.to_str()?.parse::<u32>().ok())
+        .filter(|&p| p != 0 && p != std::process::id())
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    // Предыдущая копия может уже завершиться. Ждём только выхода из процесса,
+    // чтобы порт 4141 и каталог WebView2 успели освободиться.
+    unsafe {
+        let process = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if !process.is_null() {
+            let status = WaitForSingleObject(process, 15_000);
+            CloseHandle(process);
+            if status != WAIT_OBJECT_0 {
+                return Err(io::Error::other(
+                    "Закройте предыдущую версию и запустите Mortcord заново.",
+                ));
+            }
+        }
+    }
+    run()
 }
 
 pub fn run() -> io::Result<()> {
