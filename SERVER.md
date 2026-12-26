@@ -33,4 +33,10 @@ chat.example.org {
 
 ## Выпуск
 
-Проверьте версию в Cargo.toml, Cargo.lock, TESTING.txt и сетевом тесте, выполните проверки из README. Подготовьте подписанную x64 DLL и LICENSE.txt из указанной версии SDK в `target/webview-sdk/`. Сценарий `rtk powershell -NoProfile -File tools/pack.ps1` собирает архив из заранее собранного EXE и проверенных компонентов, записывает SHA-256 в `dist/`. Он ничего не скачивает и не публикует.
+Проверьте версию в Cargo.toml, Cargo.lock, TESTING.txt и сетевом тесте, выполните проверки из README. Подготовьте подписанную x64 DLL и LICENSE.txt из указанной версии SDK в `target/webview-sdk/`. Укажите тот же MORTCORD_BETA_ORIGIN при упаковке, что при сборке.
+
+```powershell
+rtk powershell -NoProfile -Command '$env:MORTCORD_BETA_ORIGIN="https://chat.example.org"; & .\tools\pack.ps1'
+```
+
+Сценарий проверяет комплект и SHA-256 файлов в ZIP и сохраняет контрольную сумму в `dist/`. Он ничего не скачивает и не публикует. Сначала опубликуйте проверенный релиз и ZIP, затем обновите службу. Она сообщает клиентам собственную версию через X-Mortcord-Version.

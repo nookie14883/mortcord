@@ -18,6 +18,10 @@ fn asset(path: &str) -> Option<(&'static str, &'static str)> {
         "/app.js" => ("text/javascript", include_str!("../web/app.js")),
         "/icons.js" => ("text/javascript", include_str!("../web/icons.js")),
         "/voice.js" => ("text/javascript", include_str!("../web/voice.js")),
+        "/mic.js" => ("text/javascript", include_str!("../web/mic.js")),
+        "/audio.js" => ("text/javascript", include_str!("../web/audio.js")),
+        "/updates.js" => ("text/javascript", include_str!("../web/updates.js")),
+        "/settings.css" => ("text/css", include_str!("../web/settings.css")),
         "/mark.svg" => ("image/svg+xml", include_str!("../web/mark.svg")),
         "/horizon.svg" => ("image/svg+xml", include_str!("../web/horizon.svg")),
         _ => return None,
@@ -31,7 +35,7 @@ struct Request {
 }
 
 // Small loopback-only protocol. No pipelining, multipart or chunked requests.
-fn parse(mut input: impl BufRead) -> Option<Request> {
+fn parse_at(mut input: impl BufRead, port: u16) -> Option<Request> {
     let mut head = String::new();
     let mut bounded = (&mut input).take(MAX_HEAD);
     loop {
@@ -60,7 +64,7 @@ fn parse(mut input: impl BufRead) -> Option<Request> {
         }
     }
     let host = *headers.get("host")?;
-    if !matches!(host, "127.0.0.1:4141" | "localhost:4141")
+    if (host != format!("127.0.0.1:{port}") && host != format!("localhost:{port}"))
         || headers.contains_key("transfer-encoding")
     {
         return None;
@@ -99,7 +103,7 @@ fn reply(mut output: TcpStream, status: &str, mime: &str, data: &str) -> io::Res
         "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\nContent-Type: {mime}; charset=utf-8\r\n\
         Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\
         Cross-Origin-Resource-Policy: same-origin\r\nPermissions-Policy: camera=(), microphone=(self)\r\n\
-        Content-Security-Policy: default-src 'self'; connect-src 'self' {remote}; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; object-src 'none'; form-action 'self'\r\n\r\n",
+        Content-Security-Policy: default-src 'self'; connect-src 'self' {remote} https://api.github.com/repos/nookie14883/mortcord/releases/latest; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; object-src 'none'; form-action 'self'\r\n\r\n",
         data.len()
     )?;
     output.write_all(data.as_bytes())
@@ -109,7 +113,7 @@ pub fn serve(socket: TcpStream, app: &Mutex<Engine>, remote: Option<&str>) -> io
     let timeout = Some(Duration::from_secs(5));
     socket.set_read_timeout(timeout)?;
     socket.set_write_timeout(timeout)?;
-    let Some(request) = parse(BufReader::new(&socket)) else {
+    let Some(request) = parse_at(BufReader::new(&socket), socket.local_addr()?.port()) else {
         return reply(
             socket,
             "400 Bad Request",
@@ -162,6 +166,15 @@ pub fn serve(socket: TcpStream, app: &Mutex<Engine>, remote: Option<&str>) -> io
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn parse(input: impl BufRead) -> Option<Request> {
+        parse_at(input, 4141)
+    }
+    #[test]
+    fn separate_test_origin() {
+        let test = post().replace("4141", "4142");
+        assert!(parse_at(test.as_bytes(), 4142).is_some());
+        assert!(parse(test.as_bytes()).is_none());
+    }
     fn post() -> String {
         format!(
             "POST /api HTTP/1.1\r\nHost: localhost:4141\r\nOrigin: http://localhost:4141\r\nX-Mortcord: {}\r\nContent-Length: 5\r\n\r\nstate",

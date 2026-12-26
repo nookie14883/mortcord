@@ -30,6 +30,16 @@ if ((Get-PackageDigest "$root\target\webview-sdk\WebView2Loader.dll") -ne '4cd3f
 $exe = Join-Path $root $files['Mortcord.exe']
 $version = [Diagnostics.FileVersionInfo]::GetVersionInfo($exe).FileVersion
 if ($version -notmatch '^\d+\.\d+\.\d+$') {throw 'Expected a release EXE'}
+$manifest = [IO.File]::ReadAllText("$root\Cargo.toml")
+if (!$manifest.Contains(('version = "{0}"' -f $version)) -or
+    ![IO.File]::ReadAllText("$root\TESTING.txt").StartsWith("Mortcord $version ")) {
+    throw 'Version mismatch. Check Cargo.toml, TESTING.txt and the release build.'
+}
+$binary = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($exe))
+if (!$env:MORTCORD_BETA_ORIGIN -or $env:MORTCORD_BETA_ORIGIN -notmatch '^https://[a-zA-Z0-9.-]+(:\d+)?$' -or
+    !$binary.Contains($env:MORTCORD_BETA_ORIGIN) -or $binary -match 'VCRUNTIME140\.dll') {
+    throw 'Expected a portable beta build with the same MORTCORD_BETA_ORIGIN as the build command.'
+}
 $dir = [IO.Directory]::CreateDirectory((Join-Path $root 'dist'))
 if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Invalid dist directory' }
 $name = "Mortcord-$version-win-x64.zip"

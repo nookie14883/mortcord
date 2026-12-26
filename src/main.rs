@@ -52,8 +52,8 @@ fn quote(text: &str) -> String {
     out
 }
 
-fn start_server(data: &Path, desktop: bool) -> io::Result<Arc<Mutex<Engine>>> {
-    let listener = TcpListener::bind("127.0.0.1:4141")?;
+fn start_server(data: &Path, desktop: bool, port: u16) -> io::Result<Arc<Mutex<Engine>>> {
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))?;
     std::fs::create_dir_all(data)?;
     let path = if desktop {
         privacy::protected_journal(data)?
@@ -76,6 +76,13 @@ fn start_server(data: &Path, desktop: bool) -> io::Result<Arc<Mutex<Engine>>> {
 }
 
 fn main() -> io::Result<()> {
+    #[cfg(debug_assertions)]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--test-ui")) {
+        let _engine = start_server(Path::new("data"), false, 4142)?;
+        loop {
+            thread::park();
+        }
+    }
     #[cfg(windows)]
     match std::env::args_os()
         .nth(1)
@@ -99,7 +106,7 @@ fn main() -> io::Result<()> {
     if std::env::args_os().skip(1).any(|arg| arg != "--server") {
         return Err(io::Error::other("Использование: mortcord [--server]"));
     }
-    let _engine = start_server(Path::new("data"), false)?;
+    let _engine = start_server(Path::new("data"), false, 4141)?;
     println!("Mortcord   http://127.0.0.1:4141   (Ctrl+C для остановки)");
     loop {
         thread::park();

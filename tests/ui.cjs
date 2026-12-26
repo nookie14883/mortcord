@@ -2,7 +2,7 @@
 const { chromium } = require('playwright-core')
 const assert = require('node:assert/strict')
 const path = require('node:path')
-const host = 'http://127.0.0.1:4141'
+const host = 'http://127.0.0.1:4142'
 const preview = process.argv.includes('--preview')
 
 const click = (p, action, id) => p.locator('[data-action="' + action + '"]'
@@ -19,8 +19,15 @@ async function submit(p) {
   await p.click('#edit .primary')
   await p.locator('#dialog').waitFor({state:'hidden'})
 }
+async function checkUpdates(p,scope) {
+  await p.click(scope+' [data-action=updates]')
+  await p.locator('#releasePanel').waitFor()
+  await p.keyboard.press('Escape')
+  await p.locator('#dialog').waitFor({state:'hidden'})
+}
 async function start(p, name, suffix = '/') {
   await p.goto(host + suffix)
+  await checkUpdates(p,'#start-tools')
   await enter(p.locator('#welcome input[name=name]'), name)
   await p.locator('#home').waitFor()
   assert.equal(await p.locator('#app').isVisible(), false)
@@ -34,7 +41,7 @@ async function main() {
   const browser = await chromium.launch({
     executablePath:process.env.MORTCORD_CHROMIUM || undefined,
     chromiumSandbox:true,
-    args:['--disable-background-networking','--disable-component-update','--no-default-browser-check','--disable-sync','--metrics-recording-only']
+    args:['--use-fake-device-for-media-stream','--disable-background-networking','--disable-component-update','--no-default-browser-check','--disable-sync','--metrics-recording-only']
   })
   const errors = []
   let rejected = 0
@@ -74,6 +81,8 @@ async function main() {
     await page.keyboard.press('ArrowDown')
     assert.equal(await channel(page,'Лобби').evaluate(el=>el===document.activeElement),true)
 
+    await click(page,'profile')
+    await checkUpdates(page,'#dialog')
     await click(page,'profile')
     await page.fill('#edit input[name=name]','   ')
     await page.click('#edit .primary')

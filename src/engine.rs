@@ -400,6 +400,7 @@ impl Engine {
             .open(path)?;
         file.try_lock()?;
         let mut engine = Self::empty();
+        engine.voice = Voice::for_launch(SystemTime::now());
         if beta.is_some() {
             let size = file.metadata()?.len();
             engine.journal.remaining = Some(
@@ -686,6 +687,10 @@ impl Engine {
             ("rename", [value]) => {
                 let name = name(value, 32)?;
                 let user = self.users.get_mut(&me).ok_or(DENIED)?;
+                // Первое подтверждение старого автоимени сохраняем даже без смены ника.
+                if user.name == name && !user.needs_name {
+                    return Ok("{}".into());
+                }
                 self.journal.append(&e)?;
                 user.name = name.into();
                 user.needs_name = false;
@@ -763,6 +768,9 @@ impl Engine {
                     .ok_or(DENIED)?;
                 if !value.is_empty() && !valid_avatar(value) {
                     return Err("Некорректное изображение сервера".into());
+                }
+                if server.avatar.as_deref().unwrap_or_default() == *value {
+                    return Ok("{}".into());
                 }
                 self.journal.append(&e)?;
                 server.avatar = (!value.is_empty()).then(|| (*value).to_owned());
@@ -931,6 +939,9 @@ impl Engine {
                     "guest" => Role::Guest,
                     _ => return Err(INVALID.into()),
                 };
+                if *member == role {
+                    return Ok("{}".into());
+                }
                 self.journal.append(&e)?;
                 *member = role;
                 self.check_voice(target);
@@ -1607,6 +1618,27 @@ mod tests {
     }
 
     #[test]
+    fn repeating_saved_values_does_not_consume_journal_space_or_bypass_permissions() {
+        let path = temp_journal("beta-noop");
+        {
+            let mut e = Engine::open_beta(&path, A).unwrap();
+            e.execute(A, "start", &["Лина"]).unwrap();
+            e.execute(A, "create_server", &["Команда"]).unwrap();
+            e.execute(A, "invite", &["2", CODE]).unwrap();
+            e.execute(B, "start", &["Тим", CODE]).unwrap();
+            e.execute(A, "avatar", &["2", "/9j/2Q=="]).unwrap();
+            let remaining = e.journal.remaining;
+            e.execute(A, "rename", &[" Лина "]).unwrap();
+            e.execute(A, "avatar", &["2", "/9j/2Q=="]).unwrap();
+            e.execute(A, "role", &["2", "8", "member"]).unwrap();
+            assert!(e.execute(B, "avatar", &["2", "/9j/2Q=="]).is_err());
+            assert!(e.execute(B, "role", &["2", "8", "member"]).is_err());
+            assert_eq!(e.journal.remaining, remaining);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn legacy_journal_discards_examples_but_preserves_real_data_and_ids() {
         let path = temp_journal("log");
         let fixture = format!(
@@ -1629,7 +1661,8 @@ mod tests {
             assert!(!two.contains("needsName") && two.contains("Лев"));
             assert!(two.contains(r#""emoji":"💜","count":1,"mine":true"#));
             assert!(e.execute(B, "send", &["8", "нарушение"]).is_err());
-            e.execute(A, "rename", &["Лина"]).unwrap();
+            let old_name = e.users[&7].name.clone();
+            e.execute(A, "rename", &[&old_name]).unwrap();
             e.execute(A, "send", &["8", "Следующее"]).unwrap();
             assert_eq!(e.servers[1].channels[0].messages[0].id, 7);
             assert!(

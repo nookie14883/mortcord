@@ -1,3 +1,5 @@
+import {createMic} from './mic.js';
+
 // Prepare on the click, before a microphone prompt can consume user activation.
 // One soft, filtered noise burst sent only to the local speakers.
 function prepareJoinSound() {
@@ -108,10 +110,15 @@ function validSdp(sdp) {
 }
 
 // Optional config object or async provider, evaluated once per explicit join.
-export function createVoice(api, onChange, onError, config = {}) {
+export function createVoice(api, onChange, onError, config = {}, storagePrefix = 'mortcord.') {
   const peers = new Map();
   let stream, session, timeout, joinSound, options, generation = 0;
+  const capture = createMic(storagePrefix, () => voice.connecting || voice.channelId !== null, message => {
+    leave();
+    onError(message);
+  });
   const voice = {
+    mic: capture.mic,
     channelId: null, connecting: false, muted: false, deafened: false,
     get session() { return session ?? null; },
     join, leave, update,
@@ -128,9 +135,7 @@ export function createVoice(api, onChange, onError, config = {}) {
 
   function syncAudio() {
     if (voice.deafened) joinSound?.close();
-    for (const track of stream?.getAudioTracks() ?? []) {
-      track.enabled = !voice.muted && !voice.deafened;
-    }
+    capture.allow(!!session && !voice.muted && !voice.deafened);
     for (const { audio } of peers.values()) audio.muted = voice.deafened;
     onChange();
   }
@@ -157,7 +162,7 @@ export function createVoice(api, onChange, onError, config = {}) {
     clearTimeout(timeout);
     joinSound?.close();
     joinSound = null;
-    stream?.getTracks().forEach(track => track.stop());
+    capture.stop();
     stream = session = options = null;
     for (const id of peers.keys()) closePeer(id);
     voice.channelId = null;
@@ -196,19 +201,9 @@ export function createVoice(api, onChange, onError, config = {}) {
       }
       if (attempt !== generation) return;
       options = ice;
-      const mic = await navigator.mediaDevices.getUserMedia({audio: true, video: false});
-      if (attempt !== generation) {
-        mic.getTracks().forEach(track => track.stop());
-        return;
-      }
-      stream = mic;
-      const track = mic.getAudioTracks()[0];
-      track.enabled = false;
-      track.onended = () => {
-        if (attempt !== generation) return;
-        leave();
-        onError('Микрофон отключён.');
-      };
+      const processed = await capture.start();
+      if (attempt !== generation || !processed) return;
+      stream = processed;
       watchdog();
       const joined = await api('voice_join', channelId);
       if (!validId(joined?.session)) throw new Error('Сервер не подтвердил голосовую сессию.');

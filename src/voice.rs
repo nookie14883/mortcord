@@ -2,7 +2,7 @@
 use crate::quote;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_SDP: usize = 16 * 1024;
@@ -133,13 +133,15 @@ fn valid_signal(payload: &str, from: u64, to: u64) -> bool {
             }
             pwd = true;
         } else if let Some(value) = line.strip_prefix("a=fingerprint:sha-256 ") {
-            if fingerprint {
+            if fingerprint
+                || value.len() != 95
+                || !value
+                    .split(':')
+                    .all(|part| part.len() == 2 && part.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
                 return false;
             }
-            fingerprint = value.len() == 95
-                && value
-                    .split(':')
-                    .all(|part| part.len() == 2 && part.bytes().all(|b| b.is_ascii_hexdigit()));
+            fingerprint = true;
         } else if line.starts_with("a=remote-candidates:") || line.starts_with("a=crypto:") {
             return false;
         }
@@ -170,6 +172,20 @@ struct Signal {
 }
 
 impl Voice {
+    // После перезапуска запоздалый leave от старой вкладки не должен совпасть
+    // с первым вызовом. Микросекунды задают начало диапазона, старший бит
+    // безопасных целых JavaScript остаётся в запасе для счётчика звонков.
+    pub fn for_launch(started: SystemTime) -> Self {
+        let micros = started
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_micros();
+        Self {
+            next_session: (micros % (1 << 52)) as u64,
+            ..Self::default()
+        }
+    }
+
     pub fn expire(&mut self) {
         self.joins.retain(|_, (start, _)| start.elapsed() < WINDOW);
         let expired: Vec<_> = self
@@ -366,6 +382,24 @@ mod tests {
     }
 
     #[test]
+    fn stale_session_from_before_a_restart_cannot_cancel_a_new_call() {
+        let launched = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let mut old = Voice::for_launch(launched);
+        let mut new = Voice::for_launch(launched + Duration::from_secs(1));
+        old.execute(10, "voice_join", &["5"]).unwrap();
+        let previous = old.peers[&10].session.to_string();
+        new.execute(10, "voice_join", &["5"]).unwrap();
+        new.execute(20, "voice_join", &["5"]).unwrap();
+        new.execute(10, "voice_leave", &[&previous]).unwrap();
+        assert_eq!(new.active(10), Some(5));
+        let (from, to) = (new.peers[&10].session, new.peers[&20].session);
+        assert!(from < to && to < (1 << 53));
+        new.execute(10, "voice_signal", &["5", "20", &test_offer(from, to)])
+            .unwrap();
+        assert!(new.state(20, &[5], Some(to)).contains("offer"));
+    }
+
+    #[test]
     fn stale_tab_cannot_end_a_new_call_or_renew_it() {
         let mut v = pair();
         v.execute(10, "voice_join", &["6"]).unwrap();
@@ -435,6 +469,10 @@ mod tests {
             offer.replace("v=0", r#"v=0","extra":"1"#),
             offer.replace("a=ice-pwd", "a=ignored"),
             offer.replace("a=candidate", "a=ignored"),
+            offer.replace(
+                "a=fingerprint:",
+                r"a=fingerprint:sha-256 00\r\na=fingerprint:",
+            ),
         ] {
             assert!(v.execute(10, "voice_signal", &["5", "20", &bad]).is_err());
         }

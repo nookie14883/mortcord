@@ -367,6 +367,56 @@ unsafe fn profile(
         result
     }
 }
+fn release_url(command: &str) -> Option<String> {
+    const BASE: &str = "https://github.com/nookie14883/mortcord/releases";
+    if command == "releases" {
+        return Some(format!("{BASE}/latest"));
+    }
+    let version = command.strip_prefix("download:")?;
+    let parts = version
+        .split('.')
+        .map(|s| {
+            if s.len() > 6
+                || s.is_empty()
+                || !s.bytes().all(|c| c.is_ascii_digit())
+                || (s.starts_with('0') && s.len() > 1)
+            {
+                return None;
+            }
+            s.parse::<u32>().ok()
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let installed = env!("CARGO_PKG_VERSION")
+        .split('.')
+        .map(|v| v.parse::<u32>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    if parts.len() != 3 || parts <= installed {
+        return None;
+    }
+    Some(format!(
+        "{BASE}/download/v{version}/Mortcord-{version}-win-x64.zip"
+    ))
+}
+
+#[test]
+fn download_is_limited_to_newer_official_packages() {
+    assert!(
+        release_url("download:9.12.3")
+            .unwrap()
+            .ends_with("/download/v9.12.3/Mortcord-9.12.3-win-x64.zip")
+    );
+    for bad in [
+        "download:0.1.0",
+        "download:0.99.0/../x",
+        "download://example.com",
+        "download:9.9",
+        "download:1.02.3",
+        "download:1000000.1.0",
+    ] {
+        assert!(release_url(bad).is_none());
+    }
+}
+
 // A native-only bridge lets the current Windows user reopen a profile without
 // persisting the key in localStorage. The HTTP server has no identity endpoint.
 unsafe extern "system" fn profile_message(_: Raw, view: Raw, args: Raw) -> HRESULT {
@@ -385,12 +435,17 @@ unsafe extern "system" fn profile_message(_: Raw, view: Raw, args: Raw) -> HRESU
         }
         let value = String::from_utf16_lossy(std::slice::from_raw_parts(message, len));
         CoTaskMemFree(message.cast());
-        if value == "releases" {
+        if let Some(key) = value.strip_prefix("ptt:") {
+            super::ptt::configure(index, key);
+            return S_OK;
+        }
+        if let Some(url) = release_url(&value) {
             // User-initiated only. No shell command, arguments or client-supplied URL.
+            let url = wide(std::ffi::OsStr::new(&url));
             windows_sys::Win32::UI::Shell::ShellExecuteW(
                 null_mut(),
                 w!("open"),
-                w!("https://github.com/nookie14883/mortcord/releases/latest"),
+                url.as_ptr(),
                 std::ptr::null(),
                 std::ptr::null(),
                 1,
@@ -471,6 +526,16 @@ pub(super) fn moved(index: usize) {
 pub(super) fn focus(index: usize) {
     with_controller(index, |ptr, api| unsafe {
         (api.move_focus)(ptr, 0);
+    });
+}
+pub(super) fn ptt(index: usize, down: bool) {
+    with_controller(index, |ptr, api| unsafe {
+        let mut view = null_mut();
+        if (api.view)(ptr, &mut view) >= 0 && !view.is_null() {
+            let methods = &**view.cast::<*const View>();
+            (methods.post_string)(view, if down { w!("ptt:down") } else { w!("ptt:up") });
+            (methods.base.Release)(view);
+        }
     });
 }
 pub(super) fn close(index: usize) {

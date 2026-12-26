@@ -15,7 +15,7 @@ if (process.platform==='win32') signals.push('SIGBREAK')
 async function test(script, args=[]) {
   const temp=fs.mkdtempSync(path.join(target,'ui-'))
   const env={...process.env,TMP:temp,TEMP:temp,TMPDIR:temp}
-  const server=spawn(exe,['--server'],{cwd:temp,env,windowsHide:true,stdio:['ignore','ignore','inherit']})
+  const server=spawn(exe,['--test-ui'],{cwd:temp,env,windowsHide:true,stdio:['ignore','ignore','inherit']})
   const serverExit=once(server,'exit').then(()=>null)
   let child, childExit, interrupted=false
   function stop() {
@@ -29,13 +29,13 @@ async function test(script, args=[]) {
   }
   for (const signal of signals) process.on(signal,interrupt)
   try {
-    // Rust creates this journal only after binding port 4141. Never probe another instance.
+    // Rust creates this journal only after binding port 4142. Never probe another instance.
     const journal=path.join(temp,'data','mortcord.log')
     const deadline=Date.now()+15000
     while (!fs.existsSync(journal)) {
       if (Date.now()>=deadline) throw new Error('Test server startup timed out')
       if (!await Promise.race([serverExit,delay(50,true)])) {
-        throw new Error('Test server did not start. Is port 4141 available?')
+        throw new Error('Test server did not start. Is port 4142 available?')
       }
     }
     if (interrupted || server.exitCode!==null || server.signalCode!==null) throw new Error('Test server stopped')

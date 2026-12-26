@@ -2,9 +2,10 @@
 const { chromium } = require('playwright-core')
 const assert = require('node:assert/strict')
 const { setTimeout: delay } = require('node:timers/promises')
-const host = 'http://127.0.0.1:4141'
+const host = 'http://127.0.0.1:4142'
 
-// Сохраняем ссылки на реальные объекты браузера, не подменяя передачу аудио.
+// WebRTC, кодеки и обработка микрофона настоящие. У первого профиля
+// тестовый микрофон Chromium, у второго — сигнал с известной амплитудой.
 function observeAudio() {
   window.cues = []
   const start = AudioBufferSourceNode.prototype.start
@@ -15,7 +16,11 @@ function observeAudio() {
     return start.apply(this,args)
   }
   window.RTCPeerConnection = class extends window.RTCPeerConnection {
-    constructor(...args) { super(...args); window.call = this }
+    constructor(options) {
+      if (options?.iceServers?.length) throw new Error('Внешний ICE запрещён в локальном тесте')
+      super(options)
+      window.call = this
+    }
   }
   window.Audio = class extends window.Audio {
     constructor(...args) { super(...args); window.speaker = this }
@@ -27,10 +32,154 @@ function observeAudio() {
       window.denyNext = false
       throw new DOMException('Нет доступа', 'NotAllowedError')
     }
+    window.constraints = constraints.audio
+    if (location.search === '?profile=2') {
+      const source = new AudioContext()
+      const tone = source.createOscillator()
+      tone.frequency.value = 550
+      const gain = source.createGain()
+      gain.gain.value = 0.15
+      const output = source.createMediaStreamDestination()
+      tone.connect(gain).connect(output)
+      tone.start()
+      await source.resume()
+      window.amplitude = gain.gain
+      const track = output.stream.getAudioTracks()[0]
+      const stop = track.stop.bind(track)
+      track.stop = () => { stop(); source.close() }
+      window.mic = track
+      return output.stream
+    }
     const stream = await request(constraints)
     window.mic = stream.getAudioTracks()[0]
     return stream
   }
+}
+
+// Два соседних окна на приёмнике должны соответствовать ожидаемому уровню.
+// Время отсчитывается по декодированным сэмплам, чтобы обрыв связи не
+// выглядел как корректное выключение передачи.
+async function received(page, matches, label) {
+  const stats = () => page.evaluate(async () => {
+    const report = [...(await window.call.getStats()).values()]
+    const incoming = report.find(s => s.type === 'inbound-rtp' && s.kind === 'audio')
+    return [incoming.totalAudioEnergy,incoming.totalSamplesDuration]
+  })
+  let [energy,time] = await stats()
+  let count = 0, rms
+  for (let i = 0; i < 30; i++) {
+    await delay(180)
+    const [next,duration] = await stats()
+    if (duration-time < 0.08) continue
+    rms = Math.sqrt((next-energy)/(duration-time))
+    count = matches(rms) ? count+1 : 0
+    if (count === 2) return rms
+    energy = next
+    time = duration
+  }
+  throw new Error(label + ', RMS на приёмнике ' + rms)
+}
+
+const silent = (p,label) => received(p, rms=>rms < .003, label)
+const audible = (p,label) => received(p, rms=>rms > .05, label)
+const click = (p, action, id) => p.locator('[data-action="' + action + '"]'
+  + (id ? '[data-id="' + id + '"]' : '') + ':visible').first().click()
+
+async function audioPanel(page) {
+  await click(page,'audio')
+  await page.locator('dialog #micPanel').waitFor()
+}
+
+async function checkMicSetup(page) {
+  await audioPanel(page)
+  assert.equal(await page.evaluate(()=>!!window.mic),false)
+  await page.click('#micTest')
+  await page.locator('#micTest[aria-pressed=true]').waitFor()
+  await page.waitForFunction(()=>document.querySelector('#micMeter').value > -40)
+  assert.equal(await page.evaluate(()=>window.call instanceof RTCPeerConnection || !!window.cues.length),false)
+  assert.equal(await page.locator('#call [data-action=leave]').count(),0)
+  await page.click('#micTest')
+  await page.waitForFunction(()=>window.mic.readyState === 'ended')
+  await page.click('[data-mode=voice]')
+  await page.fill('#micThreshold','-30')
+  await page.fill('#micGain','50')
+  await page.uncheck('#micEcho')
+  await page.uncheck('#micNoise')
+  await page.check('#micAgc')
+  await page.click('[data-mode=ptt]')
+  assert.equal(await page.innerText('#micKey'),'F8')
+  await page.click('#micKey')
+  await page.keyboard.press('F9')
+  await page.keyboard.press('Escape')
+  await page.reload()
+  await page.locator('.topic').waitFor()
+  await audioPanel(page)
+  assert.equal(await page.evaluate(()=>!!window.mic),false)
+  assert.equal(await page.getAttribute('[data-mode=ptt]','aria-pressed'),'true')
+  assert.equal(await page.inputValue('#micThreshold'),'-30')
+  assert.equal(await page.inputValue('#micGain'),'50')
+  assert.equal(await page.isChecked('#micEcho'),false)
+  assert.equal(await page.isChecked('#micNoise'),false)
+  assert.equal(await page.isChecked('#micAgc'),true)
+  assert.equal(await page.innerText('#micKey'),'F9')
+  await page.click('#micKey')
+  await page.keyboard.press('F8')
+  assert.equal(await page.innerText('#micKey'),'F8')
+  await page.click('[data-mode=voice]')
+  await page.fill('#micGain','100')
+  await page.click('#micTest')
+  await page.waitForFunction(()=>window.mic?.readyState === 'live')
+  await page.keyboard.press('Escape')
+  await page.waitForFunction(()=>window.mic.readyState === 'ended')
+}
+
+async function checkTransmission(sender,receiver) {
+  assert.deepEqual(await sender.evaluate(()=>{
+    const c = window.constraints
+    return [c.echoCancellation,c.noiseSuppression,c.autoGainControl]
+  }),[false,false,true])
+  const normal = await audible(receiver,'Голос не слышен')
+  await sender.evaluate(()=>{ window.amplitude.value = .02 })
+  await silent(receiver,'Голос ниже порога пропущен')
+  await sender.evaluate(()=>{ window.amplitude.value = .15 })
+  await audible(receiver,'Голос выше порога не открыл передачу')
+  await audioPanel(sender)
+  assert.equal(await sender.locator('#micTest').isVisible(),false)
+  await sender.fill('#micGain','50')
+  await received(receiver,rms=>rms > normal*.35 && rms < normal*.65,'Усиление 50%')
+  await sender.fill('#micGain','0')
+  await silent(receiver,'Усиление 0%')
+  await sender.fill('#micGain','100')
+  await audible(receiver,'Восстановление усиления')
+  await sender.fill('#micThreshold','-15')
+  await silent(receiver,'Повышенный порог не закрыл передачу')
+  await sender.click('[data-mode=open]')
+  await audible(receiver,'Открытый микрофон')
+  await sender.evaluate(()=>{ window.oldMic = window.mic })
+  await sender.check('#micNoise')
+  await sender.waitForFunction(()=>window.oldMic.readyState === 'ended' && window.mic.readyState === 'live')
+  await audible(receiver,'Смена обработки микрофона во время звонка')
+  await sender.click('[data-mode=ptt]')
+  await sender.keyboard.down('F8')
+  await silent(receiver,'Рация включилась в настройках')
+  await sender.keyboard.up('F8')
+  await sender.keyboard.press('Escape')
+  await sender.bringToFront()
+  await silent(receiver,'Рация открыта без кнопки')
+  await sender.keyboard.down('F8')
+  await audible(receiver,'F8 не открыла рацию')
+  await sender.keyboard.up('F8')
+  await silent(receiver,'Передача осталась после отпускания F8')
+  await sender.keyboard.down('F8')
+  await audible(receiver,'Повторное нажатие F8')
+  await sender.evaluate(()=>window.dispatchEvent(new Event('blur')))
+  await silent(receiver,'Передача осталась после потери фокуса')
+  await sender.keyboard.up('F8')
+  await audioPanel(sender)
+  await sender.click('[data-mode=voice]')
+  await sender.fill('#micThreshold','-30')
+  await sender.keyboard.press('Escape')
+  await audible(receiver,'Возврат к активации голосом')
 }
 
 async function checkCue(page, count) {
@@ -94,7 +243,11 @@ async function main() {
     const context = await browser.newContext({viewport:{width:1440,height:890}})
     const errors = []
     context.setDefaultTimeout(12500)
-    await context.route('**/*', route => new URL(route.request().url()).origin === host ? route.continue() : route.abort())
+    await context.route('**/*', route => {
+      if (new URL(route.request().url()).origin === host) return route.continue()
+      errors.push('Попытка внешнего запроса')
+      return route.abort()
+    })
     await context.addInitScript(observeAudio)
     async function submit(input, value) {
       await input.fill(value)
@@ -109,8 +262,6 @@ async function main() {
       assert.equal(await page.evaluate(() => !!window.mic), false)
       return page
     }
-    const click = (p, action, id) => p.locator('[data-action="' + action + '"]'
-      + (id ? '[data-id="' + id + '"]' : '') + ':visible').first().click()
     const room = (p,name) => p.locator('[data-action=voice]').filter({hasText:name})
     const enter = (p,value) => submit(p.locator('input[name=name]:visible'),value)
     const owner = await open('Алиса')
@@ -130,6 +281,7 @@ async function main() {
     await click(peer, 'join')
     await enter(peer, code)
     await room(peer, 'Переговорная').waitFor()
+    await checkMicSetup(peer)
 
     await owner.evaluate(() => { window.denyNext = true })
     await room(owner, 'Лобби').click()
@@ -148,16 +300,21 @@ async function main() {
     await otherTab.close()
     await checkCue(peer,1)
 
+    await checkTransmission(peer,owner)
     await click(peer, 'mute')
     assert.equal(await peer.evaluate(() => window.mic.enabled), false)
+    await silent(owner,'Микрофон не выключился')
     await click(peer, 'mute')
     assert.equal(await peer.evaluate(() => window.mic.enabled), true)
+    await audible(owner,'Микрофон не включился')
     await click(owner, 'deafen')
     assert.deepEqual(await owner.evaluate(() => [window.speaker.muted, window.mic.enabled]), [true, false])
     await click(owner, 'deafen')
     assert.deepEqual(await owner.evaluate(() => [window.speaker.muted, window.mic.enabled]), [false, true])
 
     await click(peer, 'deafen')
+    assert.equal(await peer.evaluate(() => window.speaker.muted),true)
+    await silent(owner,'Отключение звука не выключило микрофон')
     await room(peer, 'Переговорная').click()
     await owner.waitForFunction(() => window.call.connectionState === 'closed')
     await peer.locator('[data-action=voice][aria-current=true]').filter({hasText:'Переговорная'}).waitFor()
@@ -175,7 +332,7 @@ async function main() {
     await click(owner, 'leave')
     assert.equal(await owner.evaluate(() => window.mic.readyState), 'ended')
     assert.deepEqual(errors, [])
-    console.log('OK: WebRTC, сигнал входа, отказ, вторая вкладка, микрофон, звук, смена комнаты, отзыв роли и выход')
+    console.log('OK: WebRTC, проверка микрофона, порог, усиление, F8, потеря фокуса, звук, комнаты и отзыв роли')
   } finally { await browser.close() }
 }
-main().catch(e => { console.error(e.message); process.exitCode = 1 })
+main().catch(e => { console.error(e.stack); process.exitCode = 1 })

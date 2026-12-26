@@ -1,0 +1,60 @@
+#profile {display:flex;align-items:center;gap:3px}
+#fallbackUpdates {margin:16px auto}
+#profile .row {min-width:0;padding-inline:5px}
+#profile .bio {min-width:0}
+#profile [data-action=audio] {color:var(--accent);background:var(--active)}
+#profile [data-action=audio]:hover {background:var(--accent);color:var(--accent-ink)}
+#call .transmission {display:flex;align-items:center;gap:7px;margin:3px 0 8px;font-size:12px;color:var(--muted)}
+#call .transmission::before {content:"";width:6px;height:6px;border-radius:50%;background:currentColor}
+#call .speaking,.valid {color:var(--positive)}
+#call .speaking::before {box-shadow:0 0 0 4px color-mix(in srgb,var(--positive) 16%,transparent)}
+#dialog:has(#micPanel) {width:min(466px,94vw);max-height:94dvh;padding:22px 24px}
+#dialog:has(#micPanel) header {margin-bottom:14px}
+#micPanel,#releasePanel {font-size:14px}
+#micPanel select {height:42px;padding:8px 11px;text-overflow:ellipsis}
+#micPanel small,#releasePanel small {color:var(--muted);font-size:12px;line-height:1.45;display:block}
+.mic-monitor,.mic-key,.mic-toggle,#micPanel footer,.release-actions,.mic-readout div {display:flex;align-items:center;justify-content:space-between;gap:12px}
+.mic-monitor {margin:14px 0 20px}
+.mic-readout {flex:1;min-width:0}
+.mic-readout div {gap:4px;font-size:12px;color:var(--soft);margin-bottom:6px}
+#micLevel,#micPanel output {white-space:nowrap;font-variant-numeric:tabular-nums}
+#micMeter {height:9px;width:100%;display:block;appearance:none;background:var(--line);border-radius:8px;overflow:hidden}
+#micMeter::-webkit-meter-bar {background:var(--line);border:0;height:9px}
+#micMeter::-webkit-meter-optimum-value {background:var(--positive);border-radius:8px}
+#micPanel .secondary {height:36px;font-size:13px;padding:0 12px;color:var(--accent)}
+#micPanel .secondary[aria-pressed=true] {color:var(--danger)}
+.mic-modes {display:grid;grid-template-columns:1.25fr 1fr 1fr;background:var(--rail);padding:4px;border-radius:13px;gap:4px}
+.mic-modes button {font-size:14px;min-height:36px;font-weight:600;color:var(--muted);gap:5px}
+.mic-modes [aria-pressed=true] {background:var(--active);color:var(--accent)}
+.mic-range {display:grid;grid-template-columns:1fr auto;margin:16px 0 2px;align-items:center;row-gap:5px}
+#micPanel output {color:var(--accent);font-weight:600}
+#micPanel input[type=range] {display:block;grid-column:1/-1;width:100%;padding:0;height:19px;border:0;background:transparent;accent-color:var(--accent);cursor:pointer;margin:0}
+#pttOptions {margin-top:12px}
+#pttOptions small {margin-top:4px}
+#micKey {min-width:78px}
+.mic-filters {border-top:1px solid var(--line);border-bottom:1px solid var(--line);margin:14px 0;padding:7px 0}
+#micPanel .mic-toggle {display:flex;min-height:36px;font-weight:500;cursor:pointer}
+.mic-toggle input {appearance:none;margin:0;width:36px;height:21px;border-radius:14px;padding:3px;background:var(--muted);cursor:pointer}
+.mic-toggle input::before {content:"";display:block;width:15px;height:15px;border-radius:50%;background:var(--panel);transition:transform .12s}
+.mic-toggle input:checked {background:var(--accent)}
+.mic-toggle input:checked::before {transform:translateX(15px);background:var(--accent-ink)}
+#micError,.invalid {color:var(--danger)}
+#micError:not(:empty) {padding:0 0 12px}
+#micReset {color:var(--soft);min-height:36px;padding:0 10px}
+#micPanel footer .primary {min-width:110px}
+#updateBar {position:fixed;top:10px;left:50%;transform:translateX(-50%);z-index:20;display:flex;align-items:stretch;max-width:96vw;color:var(--accent-ink);background:var(--accent);border-radius:14px;box-shadow:0 6px 26px #0003}
+#updateBar button {font:600 14px var(--body);padding:10px 15px;white-space:nowrap}
+#updateBar button:hover {color:inherit;background:#0001}
+#updateBar button:last-child {font-size:19px;padding:3px 12px}
+.release-actions button {flex:1}
+#integrity {margin-top:16px}
+#zipInput {margin-top:6px;font-size:13px}
+#releasePanel p {line-height:1.5}
+@media (max-width:520px) {
+  #dialog:has(#micPanel) {padding:16px}
+  .mic-modes button {font-size:13px}
+  .mic-modes svg {display:none}
+  #start-tools {gap:2px}
+  #start-tools .row {max-width:96px;padding:4px}
+  #start-tools .row .avatar {display:none}
+}

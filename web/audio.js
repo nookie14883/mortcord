@@ -1,0 +1,230 @@
+import {icon} from './icons.js'
+
+const backgroundKey = /^(F(?:[1-9]|1[0-2])|Mouse[45])$/
+const supportedKey = /^(F(?:[1-9]|1[0-2])|Mouse[45]|Key[A-Z]|Digit[0-9]|Space|Backquote|CapsLock)$/
+function keyLabel(code) {
+  return ({Space:'Пробел',Backquote:'Ё',Mouse4:'Мышь 4',Mouse5:'Мышь 5'})[code] ||
+    code.replace(/^Key|^Digit/,'')
+}
+const toggle=(id,text)=>`<label class="mic-toggle"><span>${text}</span><input id="mic${id}" type="checkbox" role="switch"></label>`
+const range=(id,label,min,max)=>`<div class="mic-range"><label for="mic${id}">${label}</label>
+    <output for="mic${id}" id="read${id}"></output>
+    <input id="mic${id}" type="range" min="${min}" max="${max}" step="1"></div>`
+
+export function audioControls(voice,dialog,modal,notify) {
+  const mic=voice.mic
+  const native=window.chrome?.webview
+  let capturing=false, localDown=false, nativeDown=false, registered='', timeout, display
+  let revision=0
+  const byId=id=>document.getElementById(id)
+  const panel=()=>byId('micPanel')
+  const active=()=>voice.channelId && mic.settings.mode==='ptt' && !voice.muted && !voice.deafened && !dialog.open
+  function register(next) {
+    if(next===registered) return
+    registered=next
+    native?.postMessage('ptt:'+next)
+  }
+  function release() {
+    clearTimeout(timeout)
+    localDown=nativeDown=false
+    mic.press(false)
+    register('')
+  }
+  function sync() {
+    const {key,global}=mic.settings
+    if(!active()) release()
+    else register(global && backgroundKey.test(key) && !document.hasFocus()?key:'')
+    if(!voice.channelId) {
+      clearInterval(display)
+      display=null
+    } else if(!display) display=setInterval(status,100)
+    status()
+  }
+  function status() {
+    const row=byId('transmission')
+    if(!row) return
+    const s=mic.settings
+    const muted=voice.muted||voice.deafened
+    const label=muted?'Микрофон выключен':mic.transmitting?'Передача голоса':
+      s.mode==='ptt'?'Удерживайте '+keyLabel(s.key):s.mode==='voice'?'Активация голосом':'Микрофон включён'
+    if(row.textContent!==label) row.textContent=label
+    row.classList.toggle('speaking',!muted && mic.transmitting)
+  }
+  // In background only Windows reports the state of the selected non-text key.
+  // Expire a stale press if the host stops reporting while the window is hidden.
+  native?.addEventListener('message',e=>{
+    if(e.data==='ptt:up') {
+      nativeDown=false
+      if(!localDown) mic.press(false)
+    } else if(e.data==='ptt:down' && registered && active() && !document.hasFocus()) {
+      nativeDown=true
+      mic.press(true)
+      clearTimeout(timeout)
+      timeout=setTimeout(()=>{nativeDown=false;if(!localDown) mic.press(false)},650)
+    }
+  })
+  window.addEventListener('blur',()=>{release();setTimeout(sync,0)})
+  window.addEventListener('focus',()=>{release();sync()})
+  window.addEventListener('pagehide',release)
+  document.addEventListener('visibilitychange',()=>{release();sync();draw()})
+  function handleButton(e,code,down) {
+    if(!code) return
+    if(!down && localDown && code===mic.settings.key) {
+      localDown=false
+      if(!nativeDown) mic.press(false)
+      return
+    }
+    if(!down) return
+    if(capturing && panel()) {
+      e.preventDefault()
+      e.stopImmediatePropagation()
+      if(e.repeat) return
+      if(code==='Escape') {capturing=false;draw();return}
+      if(!supportedKey.test(code)) return error('Выберите букву, цифру, F1–F12, пробел или боковую кнопку мыши.')
+      capturing=false
+      apply({key:code,global:backgroundKey.test(code) && mic.settings.global})
+      return
+    }
+    if(!active() || code!==mic.settings.key || e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return
+    if(!backgroundKey.test(code) && e.target.closest?.('input,textarea,select,[contenteditable=true]')) return
+    e.preventDefault()
+    if(!e.repeat && !localDown) {localDown=true;mic.press(true)}
+  }
+  for(const down of [true,false]) {
+    window.addEventListener(down?'keydown':'keyup',e=>handleButton(e,e.code,down),true)
+    window.addEventListener(down?'mousedown':'mouseup',e=>{
+      if(e.button===3 || e.button===4) handleButton(e,'Mouse'+(e.button+1),down)
+    },true)
+  }
+  function error(message) {
+    const text=byId('micError')
+    if(text) text.textContent=message
+    else if(message) notify(message)
+  }
+  async function devices() {
+    const select=byId('micDevice')
+    if(!select) return
+    try {
+      const inputs=await mic.devices()
+      if(!select.isConnected) return
+      select.replaceChildren(new Option('Системный микрофон',''))
+      let number=0
+      for(const device of inputs) {
+        if(!device.deviceId || device.deviceId==='default') continue
+        number++
+        select.add(new Option(device.label||('Микрофон '+number),device.deviceId))
+      }
+      const selected=mic.settings.deviceId
+      if(selected && !Array.from(select.options).some(o=>o.value===selected)) select.add(new Option('Выбранный микрофон недоступен',selected))
+      select.value=selected
+    } catch (e) {error(e.message)}
+  }
+  function draw() {
+    const el=panel()
+    if(!el) return
+    const s=mic.settings
+    for(const button of el.querySelectorAll('[data-mode]')) button.setAttribute('aria-pressed',String(s.mode===button.dataset.mode))
+    byId('voiceGate').hidden=s.mode!=='voice'
+    byId('pttOptions').hidden=s.mode!=='ptt'
+    byId('micKey').textContent=capturing?'Нажмите клавишу…':keyLabel(s.key)
+    byId('micGlobal').closest('label').hidden=!native || !backgroundKey.test(s.key)
+    byId('pttHint').textContent=s.global && native?'Удерживайте клавишу в игре или в Mortcord.':
+      native?'В окне Mortcord. Для работы в фоне выберите F1–F12 или боковую кнопку мыши.':
+      'Удерживайте кнопку, пока открыто окно Mortcord.'
+    for(const id of ['Noise','Agc','Echo','Global']) byId('mic'+id).checked=s[id.toLowerCase()]
+    for(const id of ['Threshold','Gain']) {
+      const val=s[id.toLowerCase()]
+      byId('mic'+id).value=val
+      byId('read'+id).textContent=val+(id==='Gain'?' %':' дБ')
+    }
+    byId('micDevice').value=s.deviceId
+    const test=byId('micTest')
+    test.hidden=Boolean(voice.channelId || voice.connecting)
+    test.setAttribute('aria-pressed',String(mic.testing))
+    test.textContent=mic.testing?'Остановить':'Проверить'
+  }
+  async function apply(patch) {
+    error('')
+    const change=++revision
+    try {await mic.configure(patch)}
+    catch(e) {if(change===revision) error(e.message)}
+    if(change===revision) {draw();sync()}
+  }
+  function meter(el) {
+    if(!el.isConnected || !dialog.open) return
+    const level=Number.isFinite(mic.level)?Math.max(-100,Math.min(mic.level,0)):-100
+    byId('micMeter').value=level
+    const label=mic.testing?'Тест · звук остаётся на ПК':!voice.channelId?'Микрофон не активен':
+      voice.deafened||voice.muted?'Микрофон выключен':mic.transmitting?'Передача голоса':
+      mic.settings.mode==='ptt'?'Рация на паузе':'Ожидание голоса'
+    if(byId('micStatus').textContent!==label) byId('micStatus').textContent=label
+    byId('micLevel').textContent=level<=-99?'−∞ дБ':Math.round(level)+' дБ'
+    requestAnimationFrame(()=>meter(el))
+  }
+  function show() {
+    capturing=false
+    modal('Микрофон и звук',`<section id="micPanel">
+      <label for="micDevice">Устройство ввода</label>
+      <select id="micDevice"><option value="">Системный микрофон</option></select>
+      <div class="mic-monitor"><div class="mic-readout">
+          <div><span id="micStatus"></span><span id="micLevel"></span></div>
+          <meter id="micMeter" aria-label="Уровень микрофона" min="-100" max="0" value="-100"></meter>
+        </div><button id="micTest" class="secondary" type="button">Проверить</button>
+      </div>
+      <div class="mic-modes" role="group" aria-label="Активация микрофона">
+        <button data-mode="voice">${icon('audio',17)}По голосу</button>
+        <button data-mode="ptt">Рация</button>
+        <button data-mode="open">Всегда</button>
+      </div>
+      <section id="voiceGate">${range('Threshold','Порог активации',-70,-15)}
+        <small>Чем левее ползунок, тем тише можно говорить.</small>
+      </section>
+      <section id="pttOptions">
+        <div class="mic-key"><strong>Кнопка рации</strong><button id="micKey" type="button" class="secondary"></button></div>
+        ${toggle('Global','Рация в фоне')}
+        <small id="pttHint"></small>
+      </section>
+      ${range('Gain','Усиление',0,200)}
+      <div class="mic-filters">${toggle('Noise','Подавление шума')}${toggle('Echo','Устранение эха')}${toggle('Agc','Автогромкость')}</div>
+      <div id="micError" role="alert"></div>
+      <footer><button id="micReset">Сбросить</button><button class="primary" data-action="close">Готово</button></footer>
+    </section>`)
+    const el=panel()
+    el.addEventListener('click',async e=>{
+      const button=e.target.closest('button')
+      if(!button) return
+      if(button.id==='micKey') {capturing=!capturing;draw();return}
+      capturing=false
+      if(button.dataset.mode) await apply({mode:button.dataset.mode})
+      if(button.id==='micReset') await apply({mode:'voice',gain:100,threshold:-45,key:'F8',noise:true,echo:true,agc:false,deviceId:'',global:false})
+      if(button.id==='micTest') {
+        error('')
+        button.disabled=true
+        try {
+          await mic.test(!mic.testing)
+          if(!el.isConnected || !dialog.open) { await mic.test(false);return }
+          await devices()
+        } catch(e) {if(el.isConnected && dialog.open) error(e.message)}
+        finally {button.disabled=false;draw()}
+      }
+    })
+    el.addEventListener('input',e=>{
+      const t=e.target
+      if(!t.matches('input,select')) return
+      const name=t.id.slice(3).toLowerCase()
+      const key=name==='device'?'deviceId':name
+      apply({[key]:t.type==='checkbox'?t.checked:t.type==='range'?Number(t.value):t.value})
+    })
+    draw()
+    devices()
+    meter(el)
+    navigator.mediaDevices?.addEventListener('devicechange',devices)
+  }
+  dialog.addEventListener('close',()=>{
+    capturing=false
+    navigator.mediaDevices?.removeEventListener('devicechange',devices)
+    if(mic.testing) mic.test(false).catch(e=>notify(e.message))
+    sync()
+  })
+  return {show,release,sync}
+}

@@ -7,10 +7,17 @@
   <link rel="icon" href="/mark.svg">
   <link rel="stylesheet" href="/style.css">
   <link rel="stylesheet" href="/setup.css">
+  <link rel="stylesheet" href="/settings.css">
   <script type="module" src="/app.js"></script>
 </head>
 <body>
-  <div id="loading" role="status">Открываем Mortcord…</div>
+  <aside id="updateBar" hidden aria-label="Обновление">
+    <button data-action="updates"></button>
+    <button data-action="dismissUpdate" aria-label="Напомнить при следующем запуске">×</button>
+  </aside>
+  <div id="loading" role="status"><section><p id="loadStatus">Открываем Mortcord…</p>
+    <button id="fallbackUpdates" data-action="updates" class="secondary" hidden>Обновления</button>
+  </section></div>
   <section id="start" hidden>
     <header class="start-header">
       <span class="brand"><img src="/mark.svg" alt="">mortcord</span>

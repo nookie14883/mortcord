@@ -1,5 +1,6 @@
 //! Win32 shell. Window handles and WebView2 objects live on the UI apartment only.
 mod options;
+mod ptt;
 mod webview;
 
 use std::cell::Cell;
@@ -156,6 +157,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         };
         match msg {
             WM_SIZE => webview::resize(index, wp as u32 != SIZE_MINIMIZED),
+            WM_TIMER if wp == ptt::TIMER => ptt::poll(index),
             WM_MOVE => webview::moved(index),
             WM_SETFOCUS => webview::focus(index),
             OPEN_PROFILE if wp < 2 => {
@@ -171,6 +173,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 DestroyWindow(hwnd);
             }
             WM_DESTROY => {
+                ptt::configure(index, "");
                 WINDOWS.with(|windows| windows[index].set(null_mut()));
                 webview::close(index);
                 if window(1 - index).is_null() {
@@ -225,7 +228,7 @@ pub fn run() -> io::Result<()> {
         return Ok(());
     }
     let data = data_dir(&std::env::current_exe()?);
-    let engine = crate::start_server(&data, true).map_err(|e| {
+    let engine = crate::start_server(&data, true, 4141).map_err(|e| {
         if e.kind() == io::ErrorKind::AddrInUse {
             io::Error::other(
                 "Порт 4141 занят. Закройте отдельный сервер Mortcord и повторите запуск.",

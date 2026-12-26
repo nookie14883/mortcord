@@ -2,6 +2,8 @@ import {icon} from './icons.js'
 import {createVoice} from './voice.js'
 import {identity,randomHex,prepareAvatar} from './profile.js'
 import {keyring} from './sealed.js'
+import {audioControls} from './audio.js'
+import {releaseCenter} from './updates.js'
 
 const $ = s => document.querySelector(s)
 const escape = s => String(s).replaceAll('&', '&amp;').replaceAll('<', '&lt;')
@@ -12,11 +14,12 @@ const defaultTheme = document.documentElement.dataset.theme
 const params = new URLSearchParams(location.search)
 const second = params.get('profile') === '2'
 const storage = second ? 'mortcord.2.' : 'mortcord.1.'
-let profile,client,ring,remoteVersion
-const releases='https://github.com/nookie14883/mortcord/releases/latest'
+let profile,client,ring
 const voice = createVoice(api, renderCall, notify, ()=>ring?
-  {iceServers:[{urls:'stun:stun.l.google.com:19302'}],iceTransportPolicy:'all'}:{iceServers:[]})
+  {iceServers:[{urls:'stun:stun.l.google.com:19302'}],iceTransportPolicy:'all'}:{iceServers:[]},storage)
 const dialog = $('#dialog')
+const audio=audioControls(voice,dialog,modal,notify)
+const updates=releaseCenter(dialog,modal)
 const feed = $('#feed')
 const draft = $('#composer textarea')
 const search = $('#search input')
@@ -50,9 +53,7 @@ function api(op,...args) {
     })
     if(ring) {
       const version=response.headers.get('X-Mortcord-Version')
-      if(!/^\d+\.\d+\.\d+$/.test(version)) throw new Error('Проверьте версию Mortcord')
-      if(version!==client.version && version!==remoteVersion) notify('Версия сервера изменилась. Проверьте обновления в профиле.')
-      remoteVersion=version
+      updates.observe(version)
     }
     const raw = await response.text()
     const data = JSON.parse(raw)
@@ -111,12 +112,13 @@ function renderChannels(kind) {
     }).join('')}</section>`
 }
 function renderCall() {
+  audio.sync()
   if(!state?.me) return
   const room = state.servers.flatMap(s=>s.channels).find(c=>c.id===voice.channelId)
   const active = voice.connecting || room
   put('#call',active?`<div class="call-name">${icon('volume',18)}<strong class="cut">${voice.connecting?'Подключение…':escape(room.name)}</strong>
     ${btn('leave','phone','Отключиться','','end')}</div>
-    ${room?`<div class="controls">
+    ${room?`<div class="transmission" id="transmission"></div><div class="controls">
     ${btn('mute',voice.muted||voice.deafened?'muted':'mic',voice.muted||voice.deafened?'Включить микрофон':'Отключить микрофон','',voice.muted||voice.deafened?'off':'')}
     ${btn('deafen','headphones',voice.deafened?'Включить звук':'Отключить звук','',voice.deafened?'off':'')}</div>`:''}`:'')
 }
@@ -147,7 +149,7 @@ function renderNav() {
       ${serverImage(server.avatar)}<span class="cut">${escape(server.name)}</span>${icon('down',18)}</button>`)
   put('#channels',renderChannels('text')+renderChannels('voice'))
   put('#profile',`<button class="row" data-action="profile" title="Настройки профиля">
-    ${avatar(state.me,true)}<span class="bio"><strong class="cut">${escape(users.get(state.me).name)}</strong><small>${offline?'Нет связи':'В сети'}</small></span>${icon('settings',19)}</button>`)
+    ${avatar(state.me,true)}<span class="bio"><strong class="cut">${escape(users.get(state.me).name)}</strong><small>${offline?'Нет связи':'В сети'}</small></span>${icon('settings',19)}</button>${btn('audio','audio','Микрофон и звук')}`)
   put('#top',`${btn('menu','menu','Каналы и серверы')}<strong class="topic">${icon(channel.private?'lock':'hash',24)}<span class="cut">${escape(channel.name)}</span></strong>
     <div class="tools">${voice.channelId?btn('leave','phone','Отключиться от голоса','','mobile-call'):''}
     <button class="find" data-action="search" aria-label="Поиск">${icon('search',17)}<span>Поиск</span><kbd>Ctrl K</kbd></button>
@@ -196,7 +198,7 @@ function startScreen(welcome) {
   $('#welcome').hidden=!welcome
   $('#home').hidden=welcome
   document.title='Mortcord'
-  put('#start-tools',btn('theme','palette','Оформление')+
+  put('#start-tools',btn('updates','download','Обновления')+btn('audio','audio','Микрофон и звук')+btn('theme','palette','Оформление')+
     (welcome?'':`<button class="row" data-action="profile" aria-label="Мой профиль">
       ${avatar(state.me)}<span class="cut">${escape(users.get(state.me).name)}</span>${icon('settings',18)}</button>`))
   if(welcome) {
@@ -261,7 +263,10 @@ async function refresh() {
     if(!(e instanceof TypeError && e.message.includes('fetch')) && e.name!=='TimeoutError') console.error(e)
     if(!offline) notify('Нет связи с Mortcord. Повторяем подключение…')
     offline=true
-    if(!state) $('#loading').textContent='Сервер недоступен. Переподключаемся…'
+    if(!state) {
+      $('#loadStatus').textContent='Сервер недоступен. Переподключаемся…'
+      $('#fallbackUpdates').hidden=false
+    }
     else if(server) renderNav()
   }
 }
@@ -273,6 +278,7 @@ async function poll() {
 const input = (label, placeholder='', value='', max=48) => `<label>${label}
   <input name="name" required autocomplete="off" maxlength="${max}" placeholder="${placeholder}" value="${escape(value)}" autofocus></label>`
 function modal(heading, content, form='', submit='Сохранить') {
+  audio.release()
   dialog.className=''
   dialog.innerHTML=`<header><h2>${escape(heading)}</h2>${btn('close','close','Закрыть')}</header>
     ${form?`<form id="edit" data-type="${form}">${content}
@@ -430,13 +436,12 @@ async function action(button) {
           <button type="button" class="icon" data-action="copyId" aria-label="Скопировать ID">${icon('copy',17)}</button></div>
         <a href="${second?'/':'/?profile=2'}" target="_blank" rel="noopener">Открыть ${second?'первый':'второй'} профиль</a>`,'profile')
       dialog.insertAdjacentHTML('beforeend',archiveList())
-      dialog.insertAdjacentHTML('beforeend',`<p class="version">Mortcord ${escape(client.version)} · ${ring?'Закрытый тест':'Локально'}${remoteVersion && remoteVersion!==client.version?' · Сервер '+escape(remoteVersion):''}</p>
-        <button class="row option" data-action="updates">${icon('right')}Обновления на GitHub</button>`)
+      dialog.insertAdjacentHTML('beforeend',`<p class="version">Mortcord ${escape(client.version)} · ${ring?'Закрытый тест':'Локально'}</p>
+        ${option('audio','audio','Микрофон и звук')}${option('updates','download','Обновления')}`)
       break
-    case 'updates':
-      if(window.chrome?.webview) window.chrome.webview.postMessage('releases')
-      else window.open(releases,'_blank','noopener,noreferrer')
-      break
+    case 'audio': audio.show(); break
+    case 'updates': updates.show(); break
+    case 'dismissUpdate': updates.dismiss(); break
     case 'copyId':
       await navigator.clipboard.writeText(profile.id.toUpperCase())
       button.innerHTML=icon('check',17)
@@ -586,7 +591,7 @@ document.addEventListener('submit',async e=>{
 document.addEventListener('click',e=>{
   const button=e.target.closest('button[data-action]')
   if(button?.dataset.action!=='emoji') $('#emoji').hidden=true
-  if(button && state) action(button).catch(err=>notify(err.message))
+  if(button && (state||['updates','dismissUpdate','close'].includes(button.dataset.action))) action(button).catch(err=>notify(err.message))
   if(e.target===dialog) {
     const r=dialog.getBoundingClientRect()
     if(e.clientX<r.left || e.clientX>r.right || e.clientY<r.top || e.clientY>r.bottom) dialog.close()
@@ -623,6 +628,7 @@ $('#emoji').innerHTML=['🙂','😂','😍','🤔','👋','👀','👍','🔥','
 dialog.addEventListener('close',()=>{if(!dialog.open) dialog.replaceChildren()})
 async function launch() {
   client=await (await fetch('/client.json',{redirect:'error'})).json()
+  updates.start(client.version)
   if(client.api!=='/api' && !window.chrome?.webview) throw new Error('Сетевой профиль доступен в приложении Mortcord.')
   profile=await identity(storage)
   if(client.api!=='/api') {
@@ -631,4 +637,7 @@ async function launch() {
   }
   poll()
 }
-launch().catch(error=>$('#loading').textContent=error.message)
+launch().catch(error=>{
+  $('#loadStatus').textContent=error.message
+  if(client) $('#fallbackUpdates').hidden=false
+})
