@@ -157,7 +157,14 @@ export function mentionControls({draft,context,avatar,paintAvatars,escape,notify
     const row=e.target.closest('[role=option]')
     if(row) insert(options[Number(row.dataset.index)],from)
   })
-  return {close,person,encode,forget:id=>selected.delete(id)}
+  // Keep the intended recipient even when two users have the same nickname.
+  function bindings(id,text) {
+    if(!selected.has(id)) return []
+    const body=lower(text)
+    return [...selected.get(id)].filter(([label])=>body.includes(label))
+  }
+  return {close,person,encode,bindings,forget:id=>selected.delete(id),
+    restore:(id,entries)=>selected.set(id,new Map(entries))}
 }
 
 const empty={unread:0,mentions:0}

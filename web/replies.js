@@ -35,7 +35,7 @@ export function reactionOptions(id) {
     `<button type="button" data-action="react" data-id="${id}" data-emoji="${e}">${e}</button>`).join('')+'</div>'
 }
 
-export function chatControls({context,draft,feed,escape,notify,api,refresh,syncDraft}) {
+export function chatControls({context,draft,feed,escape,notify,api,refresh,syncDraft,onReply}) {
   const selection=new Map()
   const composer=draft.form
   const limit=draft.maxLength
@@ -101,6 +101,7 @@ export function chatControls({context,draft,feed,escape,notify,api,refresh,syncD
     if(id) selection.set(channel.id,id)
     else selection.delete(channel.id)
     sync()
+    onReply()
     draft.focus()
   }
   function jump(id) {
@@ -162,5 +163,6 @@ export function chatControls({context,draft,feed,escape,notify,api,refresh,syncD
   picker.addEventListener('focusout',e=>{if(!picker.contains(e.relatedTarget)) closePicker()})
   feed.addEventListener('scroll',()=>{if(!picker.hidden)closePicker()},{passive:true})
   window.addEventListener('resize',closePicker)
-  return {select,jump,sync,send,waiting,selected:id=>selection.has(id),forget:id=>selection.delete(id)}
+  return {select,jump,sync,send,waiting,selected:id=>selection.has(id),forget:id=>selection.delete(id),
+    parent:id=>selection.get(id)||0,restore:(id,parent)=>selection.set(id,parent)}
 }

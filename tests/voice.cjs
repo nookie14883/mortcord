@@ -4,12 +4,45 @@ const assert = require('node:assert/strict')
 const { setTimeout: delay } = require('node:timers/promises')
 const host = 'http://127.0.0.1:4142'
 
+// Стандартные короткие сигналы Chromium иногда целиком подавляет шумодав.
+// Через штатный тестовый микрофон подаём непрерывный цикл с гармониками речи.
+function testMicrophone() {
+  const fs=require('node:fs'),path=require('node:path')
+  const temp=fs.realpathSync(process.env.TEMP)
+  const target=fs.realpathSync(path.join(__dirname,'../target'))
+  assert.equal(path.dirname(temp),target,'Запустите через tests/check.cjs --voice')
+  const rate=48000, count=2*rate
+  const pcm=Buffer.alloc(44+2*count)
+  pcm.write('RIFF',0)
+  pcm.writeUInt32LE(pcm.length-8,4)
+  pcm.write('WAVEfmt ',8)
+  pcm.writeUInt32LE(16,16)
+  pcm.writeUInt16LE(1,20)
+  pcm.writeUInt16LE(1,22)
+  pcm.writeUInt32LE(rate,24)
+  pcm.writeUInt32LE(rate*2,28)
+  pcm.writeUInt16LE(2,32)
+  pcm.writeUInt16LE(16,34)
+  pcm.write('data',36)
+  pcm.writeUInt32LE(count*2,40)
+  const sine=x=>Math.sin(2*Math.PI*x)
+  for(let i=0;i<count;i++) {
+    const t=i/rate,phase=t*(121+11*t)
+    const sample=(.15+.04*sine(3*t))*(sine(phase)+.42*sine(3*phase)+.25*sine(8*phase))
+    pcm.writeInt16LE(Math.round(32767*sample),44+2*i)
+  }
+  const file=path.join(temp,'microphone.wav')
+  fs.writeFileSync(file,pcm,{flag:'wx'})
+  return file
+}
+
 // WebRTC, кодеки и обработка микрофона настоящие. У первого профиля
 // тестовый микрофон Chromium, у второго — сигнал с известной амплитудой.
 function observeAudio(synthetic) {
   window.cues = []
   window.playbacks = []
   window.voiceStatuses = []
+  window.descriptions = 0
   const connect=AudioNode.prototype.connect
   AudioNode.prototype.connect=function(node,...args){
     if(this instanceof MediaStreamAudioSourceNode && node instanceof GainNode) {
@@ -29,6 +62,13 @@ function observeAudio(synthetic) {
   }
   const requestApi = window.fetch
   window.fetch = (url,options) => {
+    if (typeof options?.body==='string' && options.body.startsWith('voice_signal\0')) {
+      window.descriptions++
+      if (window.dropSignal) {
+        window.dropSignal=false
+        return Promise.reject(new TypeError('Имитация обрыва при согласовании'))
+      }
+    }
     if (typeof options?.body==='string' && options.body.startsWith('voice_status\0'))
       voiceStatuses.push(options.body.split('\0')[2])
     return requestApi(url,options)
@@ -43,6 +83,7 @@ function observeAudio(synthetic) {
     return start.apply(this,args)
   }
   window.RTCPeerConnection = class extends window.RTCPeerConnection {
+    get connectionState() { return this.interrupted ? 'disconnected' : super.connectionState }
     constructor(options) {
       if (options?.iceServers?.length) throw new Error('Внешний ICE запрещён в локальном тесте')
       super(options)
@@ -404,7 +445,7 @@ async function main() {
   const browser = await chromium.launch({
     executablePath: process.env.MORTCORD_CHROMIUM || undefined,
     chromiumSandbox: true,
-    args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream',
+    args: ['--use-fake-device-for-media-stream','--use-file-for-fake-audio-capture='+testMicrophone(), '--use-fake-ui-for-media-stream',
       '--disable-background-networking', '--disable-component-update', '--disable-sync', '--metrics-recording-only']
   })
   try {
@@ -462,8 +503,23 @@ async function main() {
     await room(owner, 'Лобби').click()
     await checkCues(owner,'join')
     const otherTab = await open(first)
+    await owner.evaluate(()=>{window.dropSignal=true})
     await room(peer, 'Лобби').click()
     await Promise.all([owner, peer].map(waitForAudio))
+    assert.equal(await owner.evaluate(()=>descriptions),2,'Одна повторная доставка предложения')
+    assert.equal(await peer.evaluate(()=>descriptions),1)
+    await owner.evaluate(()=>{
+      window.beforeDrop=window.call
+      call.interrupted=true
+      call.dispatchEvent(new Event('connectionstatechange'))
+    })
+    await owner.locator('#call .relay-status').filter({hasText:'Восстанавливаем'}).waitFor()
+    await owner.evaluate(()=>{
+      call.interrupted=false
+      call.dispatchEvent(new Event('connectionstatechange'))
+    })
+    await waitForAudio(owner)
+    assert.equal(await owner.evaluate(()=>call===beforeDrop && descriptions===2),true)
     for (const page of [owner,peer]) {
       assert.equal(await page.evaluate(() => window.call.getConfiguration().iceServers.length), 0)
       assert.ok(await page.evaluate(async () => {
@@ -572,6 +628,14 @@ async function main() {
     await audioPanel(owner)
     await owner.fill('#micCues','75')
     await owner.keyboard.press('Escape')
+    await owner.evaluate(()=>{window.originalMic=window.mic})
+    await owner.click('#servers [data-action=create]')
+    await enter(owner,'Архив')
+    await owner.locator('.cover').filter({hasText:'Архив'}).waitFor()
+    await owner.click('#call [data-action=returnCall]')
+    await owner.locator('.cover').filter({hasText:'Студия'}).waitFor()
+    assert.ok(await owner.locator('#channels [data-action=voice][aria-current=true]').evaluate(el=>el===document.activeElement))
+    assert.ok(await owner.evaluate(()=>originalMic===mic && !mic.enabled && mic.readyState==='live'))
     await click(owner, 'leave')
     assert.equal(await owner.evaluate(() => window.mic.readyState), 'ended')
     await checkCues(owner,'leave')

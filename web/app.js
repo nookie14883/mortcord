@@ -13,6 +13,8 @@ import {fileControls,thumbnail} from './files.js'
 import {createTimeline,messageLinks} from './timeline.js'
 import {chatControls,unpack,reactionOptions} from './replies.js'
 import {mentionControls,readReceipts} from './mentions.js'
+import {createDrafts} from './drafts.js'
+import {channelSwitcher} from './switcher.js'
 import {access,roleControls,roleName} from './roles.js'
 
 const $ = s => document.querySelector(s)
@@ -37,7 +39,7 @@ const timeline=createTimeline({feed,latest:$('#latest'),results:$('#results'),es
 const emojiButton=$('#composer [data-action=emoji]')
 const sendButton=$('#composer .send')
 const remaining=$('#remaining')
-const drafts = new Map()
+const lastChats = new Map()
 const previous = new Map()
 let state, server, channel, rights, users, timer, busy, offline
 const context=()=>({state,server,channel,rights,users,voice,client,ring,profile})
@@ -45,8 +47,10 @@ const cards=profileCards({context,dialog,modal,escape,avatar,api,notify,resource
 const updatePreview=serverPreview({context,avatar,escape,paintAvatars})
 const mentionInput=mentionControls({draft,context,avatar,paintAvatars,escape,notify})
 const peek=memberPreview({context,cards,avatar,paintAvatars,escape,api,refresh,notify,action})
-const chat=chatControls({context,draft,feed,escape,notify,api,refresh,syncDraft})
+const chat=chatControls({context,draft,feed,escape,notify,api,refresh,syncDraft,onReply:()=>drafts.edited()})
+const drafts=createDrafts({draft,context,chat,mentionInput,notify})
 const mentions=readReceipts({feed,dialog,context,renderNav,storage})
+const switcher=channelSwitcher({context,dialog,modal,escape,mentions,go:goToChat,hasDraft:drafts.has})
 const links=invitationsUI({context,dialog,modal,api,refresh,notify,escape})
 const manage=management({context,dialog,modal,api,refresh,notify,escape,action,mentions,
   select(id){ serverId=id;render() }})
@@ -57,10 +61,7 @@ const updates=releaseCenter(dialog,modal,()=>{
   if(voice.mic.testing) return 'Завершите проверку микрофона перед обновлением.'
   if(!$('#start').hidden && !$('#welcome').hidden && $('#nickname').value.trim()) return 'Сначала сохраните ник.'
   if(busy) return 'Дождитесь сохранения изменений.'
-  if(draft.value.trim() || [...drafts].some(([id,text])=>id!==channelId && text.trim())) {
-    return 'В чате есть черновик. Отправьте или очистите его перед перезапуском.'
-  }
-  return ''
+  return drafts.blockUpdate()
 },{session:()=>voice.session,leave:()=>voice.leave()})
 const roles=roleControls({dialog,modal,avatar,escape,api,refresh,notify,cards,
   context:()=>({server,users,me:rights?.member,
@@ -69,7 +70,8 @@ const roles=roleControls({dialog,modal,avatar,escape,api,refresh,notify,cards,
 const files=fileControls({api,modal,dialog,notify,network,current:()=>channel?.id,
   async send(id,value) {
     await chat.send(id,value)
-    if(!$('#search').hidden) toggleSearch()
+    drafts.sent(id)
+    if(id===channelId && !$('#search').hidden) toggleSearch()
     await refresh()
     if(id===channelId) feed.scrollTop=feed.scrollHeight
   }
@@ -119,6 +121,11 @@ function api(op,...args) {
       method:'POST', headers:{'X-Mortcord':profile.token},
       body:[op,...args].join('\0'), keepalive:op==='voice_leave', signal:AbortSignal.timeout(7000)
     })
+    if(!response.ok) {
+      let reason
+      try {reason=JSON.parse(await readPayload(response,128*1024))?.error} catch {}
+      throw Object.assign(new Error(typeof reason==='string'?reason.slice(0,256):'Запрос отклонён'),{status:response.status})
+    }
     if(ring) {
       const version=response.headers.get('X-Mortcord-Version')
       updates.observe(version)
@@ -127,7 +134,6 @@ function api(op,...args) {
     const raw=ring?await readPayload(response,large?3*1024*1024:128*1024):await response.text()
     let data
     try {data=JSON.parse(raw)} catch {throw new Error('Ответ Mortcord повреждён.')}
-    if (!response.ok) throw new Error(typeof data?.error==='string'?data.error.slice(0,256):'Запрос отклонён')
     if(!ring && large) for(const s of data.servers??[]) normalizeRoles(s)
     if(ring && op==='state') {
       if(data?.same===true && snapshot && Object.keys(data).length===1) return snapshot.data
@@ -233,7 +239,7 @@ function renderGroup(kind,section) {
       const selected=text ? c.id===channel.id : c.id===voice.channelId
       const symbol=!text?'volume':c.name==='анонсы'?'announcement':'hash'
       const inCall=state.voice.members.filter(p=>p.channel===c.id)
-      const saved=text && !selected && (drafts.get(c.id)?.trim() || chat.selected(c.id))
+      const saved=text && !selected && drafts.has(c.id)
       const hint=locked?'Недоступно для вашей роли':listenOnly?'Только прослушивание':c.name+(saved?' · Черновик':'')
       const count=mentions.channel(c.id)
       return `<div class="channel-line"><button class="row channel ${selected?'selected':''}${count.unread?' has-unread':''}" data-id="${c.id}" data-action="${text?'open':'voice'}" aria-current="${selected}" title="${escape(hint)}"
@@ -262,8 +268,8 @@ function renderCall() {
     window.chrome?.webview?.postMessage(activeCall?'call:active':'call:idle')
   }
   if(!state?.me) return audio.sync()
-  const room = voice.channelId && state.servers.find(s=>s.channels.some(c=>c.id===voice.channelId))
-    ?.channels.find(c=>c.id===voice.channelId)
+  const origin=voice.channelId && state.servers.find(s=>s.channels.some(c=>c.id===voice.channelId))
+  const room=origin?.channels?.find(c=>c.id===voice.channelId)
   const active = voice.connecting || room
   const q=voice.quality
   const share=(kind,title,stop)=>{
@@ -277,7 +283,11 @@ function renderCall() {
     renderChannels()
     renderPeople()
   }
-  put('#call',active?`<div class="call-name">${icon('volume',18)}<strong class="cut">${voice.connecting?'Подключение…':escape(room.name)}</strong>
+  const back=room && !voice.connecting && origin.id!==server?.id
+  const title=back?`Вернуться к звонку · ${escape(origin.name)}`:''
+  put('#call',active?`<div class="call-name">${icon('volume',18)}${back?
+    `<button data-action="returnCall" title="${title}" aria-label="${title}"><strong class="cut">${escape(room.name)}</strong>${icon('right',15)}</button>`:
+    `<strong class="cut">${voice.connecting?'Подключение…':escape(room.name)}</strong>`}
     ${q?`<span class="quality ${q.lossPercent>3||q.jitterMs>60?'weak':''}" title="Джиттер ${q.jitterMs} мс · Потери ${q.lossPercent}%">${icon('bars',16)}</span>`:''}
     ${btn('leave','phone','Отключиться','','end')}</div>
     ${voice.retry?'<button class="relay-status retry" data-action="retryVoice">Повторить подключение</button>':
@@ -366,7 +376,7 @@ function renderNav() {
     <div class="server-list">${state.servers.map(s=>`<button class="server-tile ${s.id===server.id?'current':''}" data-action="server" data-id="${s.id}" aria-label="${escape(s.name)}">
       ${serverImage(s.avatar)||initial(s.name)}${mentions.badge(mentions.server(s.id))}</button>`).join('')}</div>
     ${state.canCreateServer===false?'':btn('create','plus','Создать сервер')}${btn('join','compass','Войти на сервер')}${btn('theme','palette','Оформление')}`)
-  put('#server',`<div class="brand-row">${brand}${btn('theme','palette','Выбрать дизайн')}</div>
+  put('#server',`<div class="brand-row">${brand}${btn('switchChat','switchChat','Перейти к чату (Ctrl+J)')}</div>
     <button class="cover" data-server="${server.id}" data-version="${Number(server.banner)||0}" data-action="settings" title="${escape(server.name)} · Настройки сервера">
       ${serverImage(server.avatar)}<span class="cut">${escape(server.name)}</span>${icon('down',18)}</button>`)
   renderChannels()
@@ -431,6 +441,33 @@ function startScreen(welcome) {
     </div>${magicButton()}${archiveList()}${resources()}`)
   if(wasWelcome && !dialog.open) $('#home .start-actions button').focus({preventScroll:true})
 }
+function goToChat(sid,cid) {
+  const target=state.servers.find(s=>s.id===sid)?.channels.find(c=>c.id===cid && c.kind==='text')
+  if(!target) return
+  serverId=sid
+  channelId=cid
+  collapsed.delete(target.section)
+  drawer()
+  showEmoji(false)
+  search.value=''
+  $('#search').hidden=true
+  render()
+  if(!mobile()) (rights.write?draft:feed).focus({preventScroll:true})
+}
+function rememberChats() {
+  let changed=false
+  for(const [sid,cid] of lastChats) {
+    if(!state.servers.some(s=>s.id===sid && s.channels.some(c=>c.id===cid && c.kind==='text'))) {
+      lastChats.delete(sid)
+      changed=true
+    }
+  }
+  if(channel && lastChats.get(server.id)!==channel.id) {
+    lastChats.set(server.id,channel.id)
+    changed=true
+  }
+  if(changed) localStorage.setItem(storage+'rooms.'+profile.id,JSON.stringify([...lastChats]))
+}
 function render() {
   if(!state) return
   const oldUsers=users
@@ -438,11 +475,11 @@ function render() {
   if(oldUsers && [...users.values()].some(u=>u.avatar!==oldUsers.get(u.id)?.avatar)) paintAvatars(document)
   const onboarding=!state.me || state.needsName
   const start=onboarding || !state.servers.length
+  drafts.reconcile(state)
   $('#loading').hidden=true
   $('#app').hidden=start
   $('#start').hidden=!start
   if(server && !state.servers?.some(s=>s.id===server.id)) {
-    for(const c of server.channels) {drafts.delete(c.id);chat.forget(c.id)}
     if(dialog.open) dialog.close()
     timeline.clear()
     for(const id of ['#people','#channels','#call','#profile','#servers','#server','#top']) put(id,'')
@@ -452,7 +489,10 @@ function render() {
     drawer()
     $('#app').className=''
   }
-  if(start) return startScreen(onboarding)
+  if(start) {
+    if(!onboarding) rememberChats()
+    return startScreen(onboarding)
+  }
   const next=state.servers.find(s=>s.id===serverId)||state.servers[0]
   const current=access(next,state.me)
   const inviteChange=server?.id===next.id && dialog.open && $('.invites') &&
@@ -467,18 +507,19 @@ function render() {
   rights=current
   if(inviteChange && dialog.open && !$('.invites button:disabled')) links.show()
   const old=channel?.id
-  channel=server.channels.find(c=>c.id===channelId&&c.kind==='text')||server.channels.find(c=>c.kind==='text')
+  channel=server.channels.find(c=>c.id===channelId && c.kind==='text') ||
+    server.channels.find(c=>c.id===lastChats.get(server.id) && c.kind==='text') ||
+    server.channels.find(c=>c.kind==='text')
   rights.write=rights.write && channel.canUse!==false
-  if(old && !state.servers.some(s=>s.channels.some(c=>c.id===old))) draft.value=''
-  for(const id of drafts.keys()) if(!state.servers.some(s=>s.channels.some(c=>c.id===id))) drafts.delete(id)
   serverId=server.id
   channelId=channel.id
+  rememberChats()
   if(old!==channelId) {
     if(dialog.querySelector('.file-view')) dialog.close()
-    if(old && draft.value.trim()) drafts.set(old,draft.value)
-    else drafts.delete(old)
-    draft.value=drafts.get(channelId)||''
-    drafts.delete(channelId)
+    drafts.flush()
+    mentionInput.close()
+    draft.value=drafts.text(channelId)
+    collapsed.delete(channel.section)
     search.value=''
     $('#search').hidden=true
     showEmoji(false)
@@ -487,6 +528,7 @@ function render() {
   }
   document.title='#'+channel.name+' · '+server.name+' · Mortcord'
   mentions.observe(state,profile.id)
+  switcher.sync()
   renderNav()
   renderMessages(old!==channelId)
   roles.sync()
@@ -664,6 +706,7 @@ async function action(button) {
       break
     case 'dismiss': drawer(); break
     case 'search': toggleSearch(); break
+    case 'switchChat': drawer();switcher.show();break
     case 'findMember': findMember(true); break
     case 'endFind': findMember(false); break
     case 'readServer':
@@ -672,11 +715,19 @@ async function action(button) {
       serverId=n
       render()
       break
-    case 'open':
-      channelId=n
-      drawer()
+    case 'returnCall': {
+      const origin=state.servers.find(s=>s.channels.some(c=>c.id===voice.channelId))
+      if(!origin || !voice.session || voice.connecting) break
+      serverId=origin.id
+      collapsed.delete(origin.channels.find(c=>c.id===voice.channelId).section)
       render()
-      if(!mobile()) draft.focus()
+      const row=$('#channels [data-action=voice][aria-current=true]')
+      row?.scrollIntoView({block:'nearest'})
+      row?.focus({preventScroll:true})
+      break
+    }
+    case 'open':
+      goToChat(server.id,n)
       break
     case 'theme':
       modal('Оформление','<div class="themes">'+Object.entries(themes).map(([k,name])=>
@@ -782,6 +833,7 @@ async function action(button) {
       if(draft.value.length-(draft.selectionEnd-draft.selectionStart)+emoji.length>draft.maxLength)
         return notify('В сообщении может быть до 2000 символов')
       draft.setRangeText(emoji,draft.selectionStart,draft.selectionEnd,'end')
+      drafts.edited()
       syncDraft()
       draft.focus()
       break
@@ -908,14 +960,17 @@ document.addEventListener('submit',async e=>{
       const value=draft.value
       const body=mentionInput.encode(value)
       await chat.send(current,body)
-      mentionInput.forget(current)
-      mentionInput.close()
-      if(current===channelId && draft.value===value) {draft.value='';syncDraft()}
-      else if(drafts.get(current)===value) drafts.delete(current)
-      if(!$('#search').hidden) toggleSearch()
+      drafts.sent(current,value)
+      if(current===channelId) {
+        mentionInput.close()
+        syncDraft()
+        if(!$('#search').hidden) toggleSearch()
+      }
       await refresh()
-      feed.scrollTop=feed.scrollHeight
-      draft.focus()
+      if(current===channelId) {
+        feed.scrollTop=feed.scrollHeight
+        if(!dialog.open) draft.focus()
+      }
     }
   } catch(e) {
     if(form.closest('#welcome')) $('#nameError').textContent=e.message
@@ -933,6 +988,11 @@ document.addEventListener('click',e=>{
   }
 })
 document.addEventListener('keydown',e=>{
+  if((e.ctrlKey||e.metaKey) && !e.altKey && e.code==='KeyJ') {
+    e.preventDefault()
+    if(server && !dialog.open && !e.repeat) {drawer();switcher.show()}
+    return
+  }
   if(!server || dialog.open) return
   if((e.ctrlKey||e.metaKey)&&e.code==='KeyK') {e.preventDefault();drawer();toggleSearch()}
   if(e.key==='Escape') {
@@ -952,7 +1012,7 @@ document.addEventListener('keydown',e=>{
   }
 })
 search.addEventListener('input',()=>renderMessages(false))
-draft.addEventListener('input',syncDraft)
+draft.addEventListener('input',()=>{syncDraft();drafts.edited()})
 $('#latest').insertAdjacentHTML('beforeend',icon('down',17))
 $('#search span').innerHTML=icon('search',18)
 $('#search button').innerHTML=icon('close',18)
@@ -987,9 +1047,15 @@ async function launch() {
   updates.start(client.version,{auto:client.api!=='/api' && Boolean(window.chrome?.webview)})
   if(client.api!=='/api' && !window.chrome?.webview) throw new Error('Сетевой профиль доступен в приложении Mortcord.')
   profile=await identity(storage)
+  try {
+    const entries=JSON.parse(localStorage.getItem(storage+'rooms.'+profile.id))
+    if(Array.isArray(entries)) for(const pair of entries)
+      if(Array.isArray(pair) && pair.length===2 && pair.every(Number.isSafeInteger)) lastChats.set(...pair)
+  } catch {}
   if(client.api!=='/api') {
     ring=await keyring(profile.token,storage)
     profile.token=await sha256(profile.token)
+    await drafts.load(profile.id,await sha256(client.api))
     links.ready()
   }
   poll()

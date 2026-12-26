@@ -89,7 +89,7 @@ struct Popup {
 struct WebMessage {
     _base: IUnknown_Vtbl,
     uri: unsafe extern "system" fn(Raw, *mut PWSTR) -> HRESULT,
-    _json: usize,
+    json: unsafe extern "system" fn(Raw, *mut PWSTR) -> HRESULT,
     as_string: unsafe extern "system" fn(Raw, *mut PWSTR) -> HRESULT,
 }
 
@@ -401,6 +401,46 @@ fn opens_only_the_two_explicit_destinations() {
     }
 }
 
+// TryGetWebMessageAsString возвращает NUL-терминированную строку. Не даём
+// встроенному NUL превратить сохранение в запись обрезанного черновика.
+unsafe fn intact_draft(args: Raw, event: &WebMessage) -> bool {
+    let mut json = null_mut();
+    unsafe {
+        if (event.json)(args, &mut json) < 0 || json.is_null() {
+            return false;
+        }
+        let limit = super::drafts::MAX_COMMAND * 6 + 2;
+        let mut len = 0;
+        while len <= limit && *json.add(len) != 0 {
+            len += 1;
+        }
+        let valid = len <= limit && !encoded_nul(std::slice::from_raw_parts(json, len));
+        CoTaskMemFree(json.cast());
+        valid
+    }
+}
+
+fn encoded_nul(text: &[u16]) -> bool {
+    let mut chars = text.iter();
+    while chars.any(|&c| c == b'\\' as u16) {
+        // Учитываем экранированные обратные косые черты в самом тексте.
+        if chars.next().copied() == Some(b'u' as u16)
+            && chars.as_slice().starts_with(&[b'0' as u16; 4])
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[test]
+fn drafts_detect_truncation_but_allow_literal_json_escapes() {
+    let has_nul = |s: &str| encoded_nul(&s.encode_utf16().collect::<Vec<_>>());
+    assert!(has_nul(r#""drafts:save:{}\u0000more""#));
+    assert!(has_nul(r#""drafts:load\\\u0000""#));
+    assert!(!has_nul(r#""drafts:save:{\"k\":\"\\u0000\"}""#));
+}
+
 // A native-only bridge lets the current Windows user reopen a profile without
 // persisting the key in localStorage. The HTTP server has no identity endpoint.
 unsafe extern "system" fn profile_message(_: Raw, view: Raw, args: Raw) -> HRESULT {
@@ -417,12 +457,34 @@ unsafe extern "system" fn profile_message(_: Raw, view: Raw, args: Raw) -> HRESU
         if (event.as_string)(args, &mut message) < 0 || message.is_null() {
             return S_OK;
         }
+        let draft = "drafts:"
+            .encode_utf16()
+            .enumerate()
+            .all(|(i, unit)| *message.add(i) == unit);
+        let limit = if draft {
+            super::drafts::MAX_COMMAND
+        } else {
+            128
+        };
         let mut len = 0;
-        while len <= 128 && *message.add(len) != 0 {
+        while len <= limit && *message.add(len) != 0 {
             len += 1;
         }
-        let value = String::from_utf16_lossy(std::slice::from_raw_parts(message, len));
+        let value = String::from_utf16(std::slice::from_raw_parts(message, len));
         CoTaskMemFree(message.cast());
+        if draft {
+            let result = value.ok().and_then(|command| {
+                let origin = crate::endpoint()?;
+                if command.len() > super::drafts::MAX_COMMAND || !intact_draft(args, event) {
+                    return None;
+                }
+                let exe = std::env::current_exe().ok()?;
+                crate::privacy::desktop_reply(&super::data_dir(&exe), Some(origin), &command).ok()
+            });
+            let text = wide(result.as_deref().unwrap_or("drafts:error").as_ref());
+            return (api.post_string)(view, text.as_ptr());
+        }
+        let Ok(value) = value else { return S_OK };
         if len > 128 || !value.is_ascii() {
             return S_OK;
         }

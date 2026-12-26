@@ -4,7 +4,7 @@
 
 [![Скачать Mortcord для Windows x64](designs/windows.svg)](https://github.com/nookie14883/mortcord/releases/latest/download/Mortcord-Windows-x64.zip)
 
-[Что нового в 0.12.0](https://github.com/nookie14883/mortcord/releases/tag/v0.12.0) · [Помощь](docs/GUIDE.md) · [Новости](https://t.me/VKUP_AUTO) · [Все версии](https://github.com/nookie14883/mortcord/releases)
+[Что нового в 0.13.0](https://github.com/nookie14883/mortcord/releases/tag/v0.13.0) · [Помощь](docs/GUIDE.md) · [Новости](https://t.me/VKUP_AUTO) · [Все версии](https://github.com/nookie14883/mortcord/releases)
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="designs/white.png">
@@ -17,7 +17,7 @@
 2. Создайте сервер или вставьте приглашение. Нажмите на голосовой канал, чтобы начать разговор.
 3. Нажмите волну рядом с ником и проверьте микрофон. Автонастройка подберёт усиление и порог. Для рации удерживайте F8.
 
-В чате нажмите на имя или @упоминание, чтобы увидеть профиль. Двойной щелчок по сообщению открывает реакции. В настройках канала есть готовые варианты доступа.
+Нажмите **Ctrl+J**, чтобы найти чат на любом из своих серверов. Mortcord запоминает последний канал каждого сервера и сохраняет черновики в защищённом хранилище Windows. Если вы перешли на другой сервер во время разговора, нажмите название звонка, чтобы вернуться.
 
 ## Mortcord и Discord на одном ПК
 

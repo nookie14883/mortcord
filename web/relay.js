@@ -4,6 +4,9 @@ import {codecAvailable, encodeVoice, decodeVoice} from './codec.js';
 const curve = {name:'ECDH', namedCurve:'P-256'};
 const utf8 = new TextEncoder();
 const validId = n => Number.isSafeInteger(n) && n > 0;
+export const temporary = error => Number.isInteger(error?.status)
+  ? error.status >= 500 && error.status < 600
+  : error?.name === 'TypeError' || error?.name === 'TimeoutError';
 
 export async function voiceKeys() {
   try {
@@ -85,6 +88,7 @@ export function createRelay({session, channel, privateKey, context, stream, exch
   const track = stream.getAudioTracks()[0];
   let encoder, controller, sequence = 0, pending = 0, failures = 0, resume = 0;
   let nextTick = 0, closed = false, healthy = false;
+  let settled = 0, lastReply = 0, rejected;
   let repair, nextRepair = 0;
 
   function stop() {
@@ -92,8 +96,25 @@ export function createRelay({session, channel, privateKey, context, stream, exch
     encoder?.close();
     encoder = controller = null;
     repair = null;
+    rejected = null;
+    lastReply = 0;
     healthy = false;
     pending = failures = resume = nextTick = 0;
+  }
+
+  function interrupt(recoverable) {
+    // The encoder and HTTP channel are shared. Each route owns its decoder
+    // and is rebuilt only after the next matching room snapshot.
+    for (const route of [...routes.values()]) route.fail(recoverable);
+  }
+
+  function confirm() {
+    if (!rejected) return;
+    // A listener can leave between a snapshot and an outgoing batch. The
+    // server rejects the entire batch. Never repeat a rejected operation.
+    const changed = rejected.some(route => !routes.has(route.to));
+    rejected = null;
+    if (!changed) interrupt(false);
   }
 
   async function receive(frame, request) {
@@ -123,7 +144,7 @@ export function createRelay({session, channel, privateKey, context, stream, exch
     const now = performance.now();
     for (const route of routes.values()) if (route.queue.size) drain(route);
     // Не копим старую речь при плохом соединении или после сна компьютера.
-    if (!controller || now < resume || now < nextTick || pending >= 3) return;
+    if (!controller || rejected || now < resume || now < nextTick || pending >= 3) return;
     nextTick = now + 55;
     const seq = ++sequence, {signal} = controller, revision = epoch();
     const sending = () => data && track.enabled && !track.muted && epoch() === revision;
@@ -138,34 +159,53 @@ export function createRelay({session, channel, privateKey, context, stream, exch
         const value = await seal(route.key, retry ? withPrevious(previous.data, data) : data, channel, session, to, seq);
         return routes.get(to) === route ? to + ':' + value : '';
       }));
-      if (signal.aborted) return;
+      if (signal.aborted || rejected) return;
       const body = sending() && performance.now() - now < 200 ? packets.filter(Boolean).join(',') : '';
       const reply = await exchange(channel, session, seq, body, signal);
-      if (signal.aborted) return;
+      if (signal.aborted || rejected) return;
       if (!Array.isArray(reply?.frames) || reply.frames.length > 35) throw new Error();
-      failures = 0;
-      if (!healthy) {
-        healthy = true;
-        onStatus(true);
+      if (seq > settled) {
+        settled = seq;
+        failures = resume = 0;
+        if (!healthy) {
+          healthy = true;
+          onStatus(true);
+        }
       }
-      for (const frame of reply.frames) {
+      // On recovery, keep the latest frame per speaker. Do not play half
+      // a second of queued speech from before the interruption.
+      const gap = !lastReply || performance.now() - lastReply > 650;
+      lastReply = performance.now();
+      const frames = gap ? reply.frames.filter(f => !reply.frames.some(other =>
+        f?.from === other?.from && f?.seq < other?.seq)) : reply.frames;
+      for (const frame of frames) {
         if (signal.aborted) break;
         await receive(frame, seq);
       }
     } catch (error) {
-      if (signal.aborted) return;
-      failures++;
-      const transient = error?.name === 'TypeError' || error?.name === 'TimeoutError';
-      if (transient && failures === 1 && sequence === seq && sending() && now >= nextRepair
+      if (signal.aborted || rejected || seq <= settled) return;
+      settled = seq;
+      if (!temporary(error)) {
+        if (error?.status === 400) {
+          rejected = targets.map(([,route]) => route);
+          repair = null;
+        } else interrupt(false);
+        return;
+      }
+      if (++failures >= 5) return interrupt(true);
+      if (failures === 1 && sequence === seq && sending() && now >= nextRepair
         && performance.now() - now < 180 && targets.some(([, route]) => route.v4)) {
         repair = {seq, revision, time:now, data, targets:new Set(targets.map(([, route]) => route))};
         nextRepair = now + 500;
       }
-      if (!transient || failures > 1) {
-        resume = performance.now() + (error?.status === 429 ? 10000 : Math.min(1500, 100 * failures));
-      }
-      if (failures === 3 || error?.status === 429) {
+      if (failures > 1) resume = performance.now() + 180 * 2 ** (failures - 2);
+      if (failures === 3) {
         healthy = false;
+        for (const route of routes.values()) {
+          route.ignoreThrough = sequence;
+          clearQueue(route);
+          route.decoder.reset();
+        }
         onStatus(false);
       }
     } finally {
@@ -176,8 +216,8 @@ export function createRelay({session, channel, privateKey, context, stream, exch
   async function add(to, publicKey, silent, current, fail, v4 = false) {
     const key = await sharedKey(privateKey, publicKey);
     if (closed || !current()) return;
-    const decoder = decodeVoice(context, fail);
-    const route = {key, decoder, silent, ignoreThrough:sequence, last:0, fail, v4, queue:new Map()};
+    const decoder = decodeVoice(context, () => fail(true));
+    const route = {to, key, decoder, silent, ignoreThrough:sequence, last:0, fail, v4, queue:new Map()};
     routes.set(to, route);
     function remove() {
       if (routes.get(to) !== route) return;
@@ -192,7 +232,7 @@ export function createRelay({session, channel, privateKey, context, stream, exch
         encoder = encodeVoice(context, stream, bytes => {
           if (controller === run) tick(bytes);
         }, () => {
-          if (controller === run) for (const peer of [...routes.values()]) peer.fail();
+          if (controller === run) interrupt(true);
         }, epoch);
       }
       return {
@@ -212,7 +252,7 @@ export function createRelay({session, channel, privateKey, context, stream, exch
   }
 
   return {
-    add, get healthy() { return healthy; },
+    add, confirm, get healthy() { return healthy; },
     close() {
       closed = true;
       for (const route of routes.values()) {

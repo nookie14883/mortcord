@@ -6,7 +6,16 @@ const host = 'http://127.0.0.1:4142'
 let stage = 'Запуск'
 
 function simulate(hz) {
-  const stats = window.relayTest = {blocked:0, joins:[], fallback:[], posts:[], frames:[], failures:0, status:[]}
+  const stats = window.relayTest = {blocked:0, joins:[], fallback:[], posts:[], frames:[], failures:0,
+    status:[], captures:0, outages:0, encoderErrors:0}
+  const encode = AudioEncoder.prototype.encode
+  AudioEncoder.prototype.encode = function (data) {
+    if (stats.brokenEncoder) {
+      stats.encoderErrors++
+      throw new DOMException('Временная ошибка кодера','OperationError')
+    }
+    return encode.call(this,data)
+  }
   window.RTCPeerConnection = class extends window.RTCPeerConnection {
     constructor(options) {
       if (options?.iceServers?.length) throw Error('Внешний ICE запрещён')
@@ -19,6 +28,7 @@ function simulate(hz) {
     }
   }
   navigator.mediaDevices.getUserMedia = async () => {
+    stats.captures++
     const ctx = new AudioContext()
     const tone = ctx.createOscillator(), gain = ctx.createGain()
     const output = ctx.createMediaStreamDestination()
@@ -73,6 +83,7 @@ function simulate(hz) {
     if (op==='voice_fallback') {
       stats.fallback.push({channel,session,to:packets})
       if (!stats.hang && stats.fallback.length===1) throw new TypeError('Имитация потери запроса на резерв')
+      if (!stats.hang && stats.fallback.length===2) return Response.json({error:'Занят'},{status:503})
     }
     if (op==='voice_media') {
       const targets = packets==='' ? [] : packets.split(',').map(part=>{
@@ -80,6 +91,11 @@ function simulate(hz) {
         return frame(data) && extra===undefined ? target : 'invalid'
       })
       stats.posts.push({channel,session,seq:+seq,targets,time:performance.now(),size:packets.length})
+      if (stats.outage>0) {
+        stats.outage--
+        stats.outages++
+        return Response.json({error:'Нет сети'},{status:stats.deny?403:503})
+      }
       if (stats.dropNext) {
         stats.dropNext = false
         stats.failures++
@@ -184,7 +200,7 @@ async function main() {
     await Promise.all(pages.map(p=>p.waitForFunction(()=>relayTest.posts.length>=8)))
     const initial = await Promise.all(pages.map(stats))
     assert.ok(initial.some(s=>s.blocked))
-    assert.ok(initial.some(s=>s.fallback.length===2))
+    assert.ok(initial.some(s=>s.fallback.length===3))
     for (const [i,s] of initial.entries()) {
       const self = s.joins[0], remote = initial[1-i].joins[0]
       assert.equal(s.joins.length,1)
@@ -230,6 +246,30 @@ async function main() {
       .filter({hasText:name}).waitFor({state:'attached'})
     await call(peer,'mute')
     await Promise.all([sound(true,false),listenOnly(peer),status(owner,'Борис','mic')])
+    stage = 'Сбой реле при выключенном микрофоне'
+    const offset=await peer.evaluate(()=>{
+      window.beforeDrop=window.mic
+      relayTest.outage=5
+      return relayTest.posts.length
+    })
+    await peer.waitForFunction(()=>relayTest.outages===5)
+    await relayed()
+    await Promise.all([sound(true,false),listenOnly(peer)])
+    const restored=await stats(peer)
+    assert.equal(restored.joins.length,1)
+    assert.equal(restored.captures,1)
+    assert.equal(await peer.evaluate(()=>mic===beforeDrop && !mic.enabled),true)
+    assert.ok(restored.posts.slice(offset).every((p,i)=>!p.targets.length && p.seq>restored.posts[offset+i-1].seq))
+    stage = 'Отказ в доступе не повторяется'
+    await peer.evaluate(()=>{relayTest.deny=true;relayTest.outage=1})
+    await peer.locator('#call [data-action=retryVoice]').waitFor()
+    const blocked=(await stats(peer)).posts.length
+    await delay(1500)
+    assert.equal((await stats(peer)).posts.length,blocked)
+    await peer.evaluate(()=>{relayTest.deny=false})
+    await call(peer,'retryVoice')
+    await relayed()
+    await sound(true,false)
     await call(peer,'mute')
     await Promise.all([sound(),status(owner,'Борис','on')])
     await call(owner,'deafen')
@@ -249,14 +289,17 @@ async function main() {
     await owner.click('#actions [data-action=muteVoice][aria-pressed=true]')
     await sound()
 
-    stage = 'Выход и новая сессия'
+    stage = 'Выход отменяет ожидающее восстановление'
+    await peer.evaluate(()=>{relayTest.outage=5})
+    await peer.waitForFunction(()=>relayTest.outages===11)
     await call(peer,'leave')
     await peer.waitForFunction(()=>mic.readyState==='ended')
     await owner.locator('#channels .listener').filter({hasText:'Борис'}).waitFor({state:'detached'})
     const count = (await stats(peer)).posts.length
     const ownerCount = (await stats(owner)).posts.length
-    await delay(450)
+    await delay(1600)
     assert.equal((await stats(peer)).posts.length,count)
+    assert.equal((await stats(peer)).captures,1)
     stage = 'Таймаут прямого соединения, поздний ответ и задержка сети'
     await Promise.all(pages.map(p=>p.evaluate(()=>{relayTest.hang=true})))
     await join(peer)
@@ -270,15 +313,33 @@ async function main() {
     assert.ok(again.posts.length>count && again.posts.slice(count).every(p=>p.session===session))
     const next = (await stats(owner)).posts.slice(ownerCount)
     assert.ok(next.some(p=>p.targets.includes(session)) && next.every(p=>p.targets.every(id=>id===session)))
-    stage = 'Завершение обеих сессий'
-    await Promise.all(pages.map(p=>call(p,'leave')))
+    stage = 'Постоянный сбой кодера останавливает автоматические попытки'
+    await peer.evaluate(()=>{relayTest.brokenEncoder=true})
+    await peer.locator('#call [data-action=retryVoice]').waitFor()
+    assert.equal((await stats(peer)).encoderErrors,4)
+    await peer.evaluate(()=>{relayTest.brokenEncoder=false})
+    await call(peer,'retryVoice')
+    await relayed()
+    await sound()
+    assert.equal((await stats(peer)).joins.length,2)
+    assert.equal((await stats(peer)).captures,2)
+    stage = 'Исключение во время восстановления'
+    await peer.evaluate(()=>{relayTest.brokenEncoder=true})
+    await peer.waitForFunction(()=>relayTest.encoderErrors>=5)
+    await listener.click({button:'right'})
+    await owner.locator('#actions [data-action=disconnect]').click()
+    await peer.waitForFunction(()=>mic.readyState==='ended')
+    await peer.evaluate(()=>{relayTest.brokenEncoder=false})
+    await call(owner,'leave')
     await Promise.all(pages.map(p=>p.waitForFunction(()=>mic.readyState==='ended')))
     const counts = () => Promise.all(pages.map(p=>p.evaluate(()=>relayTest.posts.length)))
     const stopped = await counts()
-    await delay(500)
+    await delay(1600)
     assert.deepEqual(await counts(),stopped)
+    assert.equal((await stats(peer)).joins.length,2)
+    assert.equal((await stats(peer)).captures,2)
     assert.deepEqual(errors,[])
-    console.log('OK: резервный голос, двусторонний звук, потеря POST, мут, наушники, смена сессии и выход')
+    console.log('OK: резервный голос, потеря POST, восстановление, лимит попыток, мут, выход и исключение')
   } catch (error) {
     for (const ctx of browser.contexts()) for (const p of ctx.pages()) {
       console.error(await p.evaluate(()=>({

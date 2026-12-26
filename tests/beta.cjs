@@ -16,12 +16,13 @@ assert.equal(path.dirname(target), root)
 assert.equal(path.dirname(exe), path.join(target, 'debug'))
 const host = 'http://127.0.0.1:4141'
 const api = 'http://127.0.0.1:47831/mortcord/v1'
-const version = '0.12.0'
+const version = '0.13.0'
 const hash = text => createHash('sha256').update(text, 'ascii').digest('hex')
 const random = size => randomBytes(size).toString('hex')
 const assets = new Set(['index.html', 'app.js', 'profile.js', 'protocol.js', 'icons.js', 'voice.js', 'sounds.js', 'sealed.js','mic.js','audio.js','settings.css','updates.js','manage.js','manage.css','invitations.js',
   'style.css', 'setup.css', 'roles.js', 'roles.css', 'mark.svg', 'files.js', 'horizon.svg','timeline.js','relay.js','codec.js',
-  'audio.css','video.js','video.css','mentions.js','mentions.css','replies.js','chat.css','cards.js','cards.css','banner.js','peek.js'])
+  'audio.css','video.js','video.css','mentions.js','mentions.css','replies.js','chat.css','cards.js','cards.css','banner.js','peek.js',
+  'drafts.js','switcher.js','switcher.css'])
 const errors = []
 const requests = []
 let stage = 'Запуск тестового API'
@@ -90,8 +91,14 @@ async function client(browser, master) {
   await context.addInitScript(fakeClipboard)
   await context.addInitScript(localVoice)
   const vault = new Map()
+  let protectedDrafts
   let releaseChecks=0
   await context.exposeFunction('testVault',request=>{
+    if(request==='drafts:load') return protectedDrafts?'drafts:data:'+protectedDrafts:'drafts:empty'
+    if(request.startsWith('drafts:save:')) {
+      protectedDrafts=request.slice(12)
+      return 'drafts:ok'
+    }
     if(request==='keys:load') return 'keys:data:'+Array.from(vault,([id,wrapped])=>id+':'+wrapped).join(',')
     if(request.startsWith('keys:add:')) {
       const [, , id, wrapped] = request.split(':')
@@ -105,6 +112,7 @@ async function client(browser, master) {
       if(request==='identity:bind') window.testBound=true
       if(request==='invites:enable') window.testLinks=true
       const data=['identity:','identity:bind'].includes(request)?identity:await window.testVault(request)
+      if(data==='drafts:ok') window.testSaved=JSON.parse(request.slice(12)).rows
       if(data) queueMicrotask(()=>webview.dispatchEvent(new MessageEvent('message',{data})))
     }
     window.chrome ??= {}
@@ -364,13 +372,26 @@ async function scenario(browser, owner, member) {
   await b.locator('.message').filter({hasText:first}).hover()
   await b.locator('.message [data-action=reply]').click()
   await b.locator('#replying').waitFor()
+  const note='Черновик 🦉 '+random(8)
+  await b.fill('#composer textarea',note+' @Лин')
+  await b.locator('#mentionList [role=option]').filter({hasText:'Лина'}).click()
+  await b.waitForFunction(()=>window.testSaved?.[0]?.mentions.length===1)
+  assert.ok(!requests.some(r=>r.includes(note)))
+  assert.ok(!await b.evaluate(n=>JSON.stringify([localStorage,sessionStorage]).includes(n),note))
+  await b.reload()
+  await message(b,first)
+  await b.locator('#replying').waitFor()
+  assert.equal(await b.inputValue('#composer textarea'),note+' @Лина ')
   await enter(b,'#composer textarea',second)
   await message(a,second)
+  await b.waitForFunction(()=>window.testSaved?.length===0)
   await Promise.all([a.reload(), b.reload()])
   for (const p of [a,b]) {
     await message(p,first)
     await message(p,second)
     await p.locator('.reply-link').filter({hasText:first}).waitFor()
+    assert.equal(await p.inputValue('#composer textarea'),'')
+    assert.ok(!await p.locator('#replying').isVisible())
     const storage = await p.evaluate(()=>JSON.stringify(localStorage))
     assert.ok(![owner,member,key,invitation].some(value=>storage.includes(value)))
   }

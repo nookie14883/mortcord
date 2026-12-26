@@ -104,6 +104,11 @@ async function main(){
     }
     await page.locator('#feed').evaluate(feed=>{feed.scrollTop=0})
     await page.waitForSelector('#latest')
+    await page.keyboard.press('Control+k')
+    await page.fill('#search input','[1] <b>')
+    await page.keyboard.press('Escape')
+    assert.ok(await page.locator('#feed').evaluate(feed=>feed.scrollTop<3))
+    await page.waitForSelector('#latest')
     await fit('#messages')
     await fit('#board')
     await capture('narrow')

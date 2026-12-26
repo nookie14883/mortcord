@@ -1,10 +1,11 @@
 import {createMic, SPEECH_POWER} from './mic.js';
 import {createSounds} from './sounds.js';
-import {voiceKeys, createRelay} from './relay.js';
+import {voiceKeys, createRelay, temporary} from './relay.js';
 import {createVideo, videoCodecs} from './video.js';
 
 const MAX_SDP = 16 * 1024;
 const MAX_ROOM = 8;
+const RECOVERY_MS = [450, 1200, 2800];
 const validId = n => Number.isSafeInteger(n) && n > 0;
 const iceError = 'Не удалось настроить голосовую связь. Проверьте конфигурацию STUN/TURN.';
 
@@ -162,6 +163,7 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
     get route() {
       const all = [...peers.values()];
       if (all.some(p => p.failed)) return 'Нет связи · обновите оба клиента';
+      if (all.some(p => p.retryAt || p.signal || p.disconnected)) return 'Восстанавливаем связь…';
       if (all.some(p => p.relay && !p.route)) return 'Подключаем через сервер…';
       if (all.some(p => p.route)) return relay.healthy ? 'Через сервер' : 'Восстанавливаем связь…';
       return '';
@@ -218,9 +220,10 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
     try {
       await api('voice_status', session, voice.status, ...(codecs ? [voice.video.active || 'off'] : []));
       current.sent = status;
-    } catch {
+    } catch (error) {
       // Reconcile on the next regular snapshot, without a separate retry timer.
       current.sent = null;
+      if (!temporary(error)) current.attempts = 2;
     }
     current.busy = false;
     if (current === report && status !== statusKey()) publishStatus();
@@ -346,6 +349,7 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
     voice.video.drop(peer);
     const { pc, audio, timer } = peer;
     clearTimeout(timer);
+    peer.signal = null;
     peer.finishIce?.();
     peer.source?.disconnect();
     peer.meter?.disconnect();
@@ -487,7 +491,19 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
     const sdp = preferOpus(screenCandidates(pc.localDescription.sdp, options));
     const payload = JSON.stringify({from:session, to:peer.session, description:{type, sdp}});
     if (!validSdp(sdp, peer.v5) || payload.length > MAX_SDP) return connectionError(peer);
-    await api('voice_signal', voice.channelId, id, payload);
+    try {
+      await api('voice_signal', voice.channelId, id, payload);
+    } catch (error) {
+      if (peers.get(id) !== peer || peer.failed || peer.connected) return;
+      if (error?.status >= 400 && error.status < 500) {
+        return failed(peer, 'Сервер отклонил запрос на звонок. Проверьте доступ к каналу.');
+      }
+      if (!temporary(error)) throw error;
+      // One offer and one answer are allowed. A lost acknowledgement
+      // does not invalidate the original PC. Wait for a fresh snapshot.
+      peer.signal = {payload, type, at:performance.now() + 450};
+      onChange();
+    }
   }
 
   function failed(peer, message) {
@@ -501,7 +517,10 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
 
   function retryFailed() {
     for (const peer of [...peers.values()]) {
-      if (peer.failed && peer.key) fallback(peer, false);
+      if (peer.failed && peer.key) {
+        peer.retries = 0;
+        fallback(peer, peer.confirmed);
+      }
     }
   }
 
@@ -529,8 +548,22 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
 
   function connected(peer) {
     clearTimeout(peer.timer);
+    const recovering = peer.disconnected || peer.signal;
+    peer.signal = null;
+    peer.disconnected = false;
     if (!peer.connected && peer.session > session) peerCue('peerIn');
     peer.connected = true;
+    if (recovering) onChange();
+  }
+
+  function recover(peer, retry, message) {
+    if (peers.get(peer.id) !== peer || peer.failed || peer.retryAt) return;
+    const delay = RECOVERY_MS[peer.retries];
+    if (!retry || delay === undefined) return failed(peer, message);
+    peer.retries++;
+    peer.retryAt = performance.now() + delay;
+    dispose(peer);
+    onChange();
   }
 
   async function fallback(previous, confirmed) {
@@ -538,35 +571,30 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
     if (!relay || !key || peers.get(id) !== previous) return;
     // Replace the object as well as closing the PC. A late answer, timer or
     // rejected play() from the previous route must not touch the new one.
-    const peer = {id, key, session:remote, serverMuted, relay:true, v4:previous.v4,
+    const peer = {id, key, session:remote, serverMuted, relay:true, v4:previous.v4, confirmed,
+      retries:previous.retries || 0,
       connected:!previous.failed && previous.connected};
     peers.set(id, peer);
     dispose(previous);
     onChange();
-    const current = () => peers.get(id) === peer && !peer.failed;
-    const codecError = () => failed(peer, 'Не удалось запустить звук. Проверьте WebView2 и повторите подключение.');
+    const current = () => peers.get(id) === peer && !peer.failed && !peer.retryAt;
+    const unavailable = 'Не удалось подключить звук через сервер. Нажмите «Повторить подключение».';
     try {
       if (!confirmed) {
-        try {
-          await api('voice_fallback', voice.channelId, session, id, remote);
-        } catch (error) {
-          // A lost response is safe to repeat for exactly the same two sessions.
-          if (!['TypeError','TimeoutError'].includes(error.name)) throw error;
-          await new Promise(resolve => setTimeout(resolve, 400));
-          if (!current()) return;
-          await api('voice_fallback', voice.channelId, session, id, remote);
-        }
+        await api('voice_fallback', voice.channelId, session, id, remote);
         if (!current()) return;
+        peer.confirmed = true;
       }
-      const route = await relay.add(remote, key, voice.deafened || peer.serverMuted, current, codecError, peer.v4);
+      const route = await relay.add(remote, key, voice.deafened || peer.serverMuted, current,
+        retry => recover(peer, retry, unavailable), peer.v4);
       if (!current()) return route?.close();
       peer.route = route;
       syncPeer(peer);
       watchAudio(peer, route.node);
       connected(peer);
       onChange();
-    } catch {
-      failed(peer, 'Не удалось подключить звук через сервер. Нажмите «Повторить подключение».');
+    } catch (error) {
+      recover(peer, temporary(error), unavailable);
     }
   }
 
@@ -596,6 +624,8 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
     pc.onconnectionstatechange = () => {
       if (pc.connectionState === 'connected') connected(peer);
       if (pc.connectionState === 'disconnected') {
+        peer.disconnected = true;
+        onChange();
         clearTimeout(peer.timer);
         peer.timer = setTimeout(() => connectionError(peer), peer.key ? 3500 : 10000);
       }
@@ -692,8 +722,19 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
         syncPeer(peer);
         syncMeters();
       }
-      if (member.relay && !peer.relay && peer.key) fallback(peer, true);
+      // No automatic join, capture request or polling timer. Only a
+      // validated snapshot for these two live sessions can restart audio.
+      if (peer.retryAt) {
+        if (member.key !== peer.key) {
+          peer.key = null;
+          failed(peer, 'Изменились параметры звонка. Войдите в голосовой канал ещё раз.');
+        } else if (performance.now() >= peer.retryAt) fallback(peer, member.relay === true);
+      } else if (member.relay && !peer.relay && peer.key && !peer.failed) fallback(peer, true);
       else if (!peer.relay) measure(peer);
+      else if (peer.route && relay.healthy) {
+        peer.stableSince ??= performance.now();
+        if (performance.now() - peer.stableSince >= 12000) peer.retries = 0;
+      } else peer.stableSince = null;
     }
     try {
       for (const member of others) {
@@ -704,8 +745,19 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
       onError(iceError);
       return;
     }
+    relay?.confirm();
     voice.video.sync();
     for (const signal of signals) receive(signal);
+    for (const peer of peers.values()) {
+      if (!peer.signal || performance.now() < peer.signal.at) continue;
+      const {type, payload} = peer.signal;
+      peer.signal = null;
+      onChange();
+      if (peer.connected || (type === 'offer' && peer.accepted)) continue;
+      // Duplicate descriptions may be declined if the first POST arrived.
+      // Keep listening for the answer until the original PC timeout.
+      api('voice_signal', voice.channelId, peer.id, payload).catch(() => {});
+    }
   }
 
   document.addEventListener('visibilitychange', () => {

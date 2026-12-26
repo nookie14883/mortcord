@@ -1,4 +1,5 @@
 //! Win32 shell. Window handles and WebView2 objects live on the UI apartment only.
+pub(crate) mod drafts;
 mod github;
 mod install;
 mod invites;

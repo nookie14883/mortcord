@@ -278,7 +278,16 @@ mod tests {
             assert!(dir.join("old.test").is_file());
             assert!(child.is_file());
             for file in [child, dir.join("old.test")] {
-                fs::remove_file(file).unwrap();
+                // Windows may briefly retain the image mapping after the child exits.
+                for attempt in 0..=20 {
+                    match fs::remove_file(&file) {
+                        Ok(()) => break,
+                        Err(e) if attempt < 20 && matches!(e.raw_os_error(), Some(5 | 32)) => {
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                        }
+                        Err(e) => panic!("test executable cleanup failed: {e}"),
+                    }
+                }
             }
             fs::remove_dir(dir).unwrap();
             return;

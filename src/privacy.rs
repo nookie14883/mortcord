@@ -4,7 +4,7 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
 #[cfg(windows)]
-fn protect(data: &[u8], encrypt: bool) -> io::Result<Vec<u8>> {
+pub(crate) fn protect(data: &[u8], encrypt: bool) -> io::Result<Vec<u8>> {
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::{Foundation::LocalFree, Security::Cryptography::*};
     let input = CRYPT_INTEGER_BLOB {
@@ -332,6 +332,18 @@ mod profiles {
             }
             return Ok(profile);
         }
+        if command.starts_with("drafts:") {
+            if command == "drafts:load"
+                && saved.is_none()
+                && pending.try_exists()?
+                && !directory.join("drafts.bin").try_exists()?
+            {
+                return Ok("drafts:empty".into());
+            }
+            let profile = saved.ok_or(INVALID)?;
+            let tag = format!("drafts-v1:{scope}:{}:", sha256(profile.as_bytes())?);
+            return crate::desktop::drafts::reply(&directory, &tag, command);
+        }
         if command == "keys:load"
             && saved.is_none()
             && pending.try_exists()?
@@ -436,6 +448,96 @@ mod tests {
         fs::create_dir(&folder).unwrap();
         folder
     }
+    #[test]
+    fn drafts_follow_the_bound_beta_profile_across_installations() {
+        let root = scratch();
+        let app = scratch();
+        let other = scratch();
+        let origin = "https://first.invalid";
+        let run = |cmd: &str| beta_reply(&app, &root, origin, cmd);
+        assert!(desktop_reply(&app, None, "drafts:load").is_err());
+        assert!(run("drafts:save:{}").is_err());
+        let pending = run("identity:").unwrap();
+        assert_eq!(run("drafts:load").unwrap(), "drafts:empty");
+        assert!(run("drafts:save:{}").is_err());
+        assert!(run("identity:bind").unwrap() == pending);
+        let primary = root.join(sha256(origin.as_bytes()).unwrap());
+        let profile = fs::read(primary.join("profile.bin")).unwrap();
+        let data = r#"{"7":"Привет 🧭\nвторая строка"}"#;
+        assert_eq!(run(&format!("drafts:save:{data}")).unwrap(), "drafts:ok");
+        let file = primary.join("drafts.bin");
+        let blob = fs::read(&file).unwrap();
+        assert!(!blob.windows(data.len()).any(|part| part == data.as_bytes()));
+        assert_eq!(
+            beta_reply(&other, &root, "https://FIRST.invalid:443", "drafts:load").unwrap(),
+            format!("drafts:data:{data}")
+        );
+        let second = "https://second.invalid";
+        let other_run = |cmd: &str| beta_reply(&other, &root, second, cmd);
+        other_run("identity:bind").unwrap();
+        assert_eq!(other_run("drafts:load").unwrap(), "drafts:empty");
+        let foreign = root
+            .join(sha256(second.as_bytes()).unwrap())
+            .join("drafts.bin");
+        fs::write(&foreign, &blob).unwrap();
+        assert!(other_run("drafts:load").is_err());
+        assert!(other_run("drafts:save:{}").is_err());
+        assert_eq!(fs::read(foreign).unwrap(), blob);
+        assert_eq!(run("drafts:save:{}").unwrap(), "drafts:ok");
+        assert_eq!(run("drafts:load").unwrap(), "drafts:data:{}");
+        assert_eq!(fs::read(primary.join("profile.bin")).unwrap(), profile);
+        assert!(!primary.join("keys").exists());
+    }
+
+    #[test]
+    fn drafts_never_replace_invalid_or_unreadable_data() {
+        let root = scratch();
+        let app = scratch();
+        let origin = "https://drafts.invalid";
+        let run = |cmd: &str| beta_reply(&app, &root, origin, cmd);
+        let profile = run("identity:bind").unwrap();
+        let scope = sha256(origin.as_bytes()).unwrap();
+        let dir = root.join(&scope);
+        let file = dir.join("drafts.bin");
+        let full = format!(r#""{}""#, "я".repeat(75 * 1024 - 1));
+        run(&format!("drafts:save:{full}")).unwrap();
+        assert_eq!(run("drafts:load").unwrap(), format!("drafts:data:{full}"));
+        for invalid in ["", "{}\0", &format!("{full}x")] {
+            assert!(run(&format!("drafts:save:{invalid}")).is_err());
+        }
+        // Запрет замены на уровне ОС имитирует сбой последнего шага записи.
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        let held = File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&file)
+            .unwrap();
+        assert!(run("drafts:save:{}").is_err());
+        drop(held);
+        assert_eq!(run("drafts:load").unwrap(), format!("drafts:data:{full}"));
+        let tag = format!("drafts-v1:{scope}:{}:", sha256(profile.as_bytes()).unwrap());
+        for bad in [
+            b"damaged".to_vec(),
+            vec![1; 200 * 1024],
+            protect(b"other-v1:{}", true).unwrap(),
+            protect(format!("{tag}{{}}\0").as_bytes(), true).unwrap(),
+            protect(&[tag.as_bytes(), &[0xff]].concat(), true).unwrap(),
+        ] {
+            fs::write(&file, &bad).unwrap();
+            assert!(run("drafts:load").is_err());
+            assert!(run("drafts:save:{}").is_err());
+            assert_eq!(fs::read(&file).unwrap(), bad);
+        }
+        assert!(fs::read_dir(dir).unwrap().all(|entry| {
+            entry
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|ext| ext != "tmp")
+        }));
+    }
+
     #[test]
     fn protected_identity_survives_restart_and_corruption_does_not_replace_it() {
         let folder = scratch();

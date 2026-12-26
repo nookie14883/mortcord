@@ -18,6 +18,8 @@ cargo run --locked
 | Окно Win32 и WebView2 | [src/desktop.rs](../src/desktop.rs), [src/desktop/](../src/desktop/), [build.rs](../build.rs) |
 | Интерфейс, встроенный в EXE | [web/app.js](../web/app.js), [web/](../web/). Локальный HTTP на `127.0.0.1:4141` обслуживает [src/http.rs](../src/http.rs) |
 | Лента чата | [web/timeline.js](../web/timeline.js) сохраняет неизменённые строки по ID сообщения. Реплики одного автора с интервалом до пяти минут группируются в пределах одного дня. Для анимаций учитывается `prefers-reduced-motion` |
+| Переход между чатами | [web/switcher.js](../web/switcher.js) ищет по доступным каналам независимо от сервера. Последний чат каждого сервера запоминается по ID. Лента держит в памяти до 32 позиций чтения по ID сообщения и смещению |
+| Черновики | [web/drafts.js](../web/drafts.js) передаёт до 150 КиБ JSON через WebView2 в [src/desktop/drafts.rs](../src/desktop/drafts.rs). DPAPI, привязка к профилю и адресу службы, атомарная замена `drafts.bin`. В локальном режиме черновики живут в памяти |
 | Упоминания | [web/mentions.js](../web/mentions.js) сохраняет идентификаторы адресатов внутри сообщения до шифрования и считает непрочитанные локально |
 | Ответы и частота сообщений | [web/replies.js](../web/replies.js) включает ID оригинала в зашифрованное сообщение. [src/engine/limits.rs](../src/engine/limits.rs) ограничивает отправку |
 | Карточки участников и обложки | [web/cards.js](../web/cards.js), [web/peek.js](../web/peek.js), [web/banner.js](../web/banner.js), [src/engine/profiles.rs](../src/engine/profiles.rs). В общем снимке передаётся только версия обложки |
@@ -48,6 +50,7 @@ cargo test --locked
 
 ```powershell
 cargo build --locked
+node tests/drafts.cjs
 node tests/sealed.cjs
 node tests/mic.cjs
 node tests/sounds.cjs
@@ -56,7 +59,7 @@ node tests/beta.cjs
 node tests/check.cjs
 ```
 
-Флаги `node tests/check.cjs` позволяют проверить отдельно `--magic` (поиск, вступление и голос), `--manage` (контекстные меню и права), `--relay` (потери пакетов при сбое WebRTC) и `--motion` (движение, клавиатура и узкое окно). С `--preview` обновляются снимки в `designs/` и `target/`. Для локального замера формирования ответа Rust используйте `cargo test --release --locked state_benchmark -- --ignored --nocapture`.
+Флаги `node tests/check.cjs` позволяют проверить отдельно `--switcher` (переходы между серверами и смена прав), `--magic` (поиск, вступление и голос), `--manage` (контекстные меню и права), `--relay` (потери пакетов и восстановление связи), `--voice` (WebRTC с тестовыми микрофонами) и `--motion` (движение, клавиатура и узкое окно). С `--preview` обновляются снимки в `designs/` и `target/`. Для локального замера формирования ответа Rust используйте `cargo test --release --locked state_benchmark -- --ignored --nocapture`.
 
 Команда `node tests/check.cjs --video` проверяет захват на синтетических источниках, декодирование кадров и остановку трансляции, `--voice` проверяет громкость на выходе, `--mentions` — подсказки и отметки, `--cards` — профили и роли, `--replies` — ответы, реакции и лимиты. Команда `node tests/sounds.cjs --preview` сохраняет восемь сигналов в одном WAV в `dist/`. Для прослушивания громкость в файле увеличена в 3,5 раза.
 

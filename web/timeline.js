@@ -15,8 +15,24 @@ export function messageLinks(text,network,api='') {
 export function createTimeline({feed,latest,results,escape,avatar,btn,paintAvatars,network,endpoint}) {
   const list=feed.querySelector('#messages')
   const template=document.createElement('template')
+  const bookmarks=new Map()
+  let viewed
   let rows=new Map(), lastId=0, filter='', empty=''
   const atBottom=()=>feed.scrollHeight-feed.scrollTop-feed.clientHeight<8
+
+  // Remember a message, not a document offset. History may be trimmed meanwhile.
+  function remember() {
+    bookmarks.delete(viewed)
+    if(atBottom()) return
+    const top=feed.getBoundingClientRect().top
+    for(const [id,{node}] of rows) {
+      const rect=node.getBoundingClientRect()
+      if(rect.bottom<=top) continue
+      bookmarks.set(viewed,{id,offset:rect.top-top})
+      if(bookmarks.size>32) bookmarks.delete(bookmarks.keys().next().value)
+      break
+    }
+  }
 
   function updateJump() {
     latest.hidden=!!filter || atBottom()
@@ -39,6 +55,8 @@ export function createTimeline({feed,latest,results,escape,avatar,btn,paintAvata
   }
 
   function clear() {
+    bookmarks.clear()
+    viewed=null
     rows.clear()
     list.replaceChildren()
     lastId=0
@@ -48,6 +66,10 @@ export function createTimeline({feed,latest,results,escape,avatar,btn,paintAvata
   }
 
   function render({channel,users,me,rights,server,query,jump,unreadFrom}) {
+    if(viewed && !filter && (channel.id!==viewed || query)) remember()
+    viewed=channel.id
+    const restore=!query && bookmarks.get(viewed)
+    if(restore) bookmarks.delete(viewed)
     const near=jump || atBottom()
     const changedQuery=filter!==query
     filter=query
@@ -137,7 +159,11 @@ export function createTimeline({feed,latest,results,escape,avatar,btn,paintAvata
     // При входе показываем начало непрочитанного, даже если самые ранние
     // сообщения уже выпали из доступной истории.
     const first=jump && !filter && unreadFrom && [...rows].find(([id])=>id>=unreadFrom)
-    if(first) {
+    const anchor=restore && rows.get(restore.id)
+    if(anchor) {
+      feed.scrollTop+=anchor.node.getBoundingClientRect().top-feed.getBoundingClientRect().top-restore.offset
+      latest.classList.toggle('unread',!!unreadFrom)
+    } else if(first) {
       feed.scrollTop+=first[1].node.getBoundingClientRect().top-feed.getBoundingClientRect().top-12
       latest.classList.add('unread')
     } else if(changedQuery && filter) feed.scrollTop=0
