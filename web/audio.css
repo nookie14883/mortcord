@@ -4,8 +4,14 @@
 .mic-device svg {position:absolute;left:12px;top:50%;transform:translateY(-50%);pointer-events:none;color:var(--accent)}
 #micPanel .mic-device select {margin:0;width:100%;padding-left:37px;font-size:13px}
 #micPanel .mic-monitor {margin:12px 0 3px}
-#micPanel #micHint {margin-bottom:13px}
+#micPanel .mic-result {display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:13px}
+#micPanel #micHint {margin:0}
+#micPanel #micFix {background:var(--active);color:var(--accent);font-size:12px;font-weight:600;min-height:24px;padding:3px 9px;border-radius:7px}
+#micPanel #micFix[hidden] {display:none}
+#micPanel #micFix:hover {background:var(--accent);color:var(--accent-ink)}
 #micPanel #micLevel {color:var(--soft)}
+#micPanel .mic-scale {position:relative;display:block}
+#micPanel #micGate {position:absolute;top:-2px;bottom:-2px;width:3px;margin-left:-1.5px;border-radius:4px;background:var(--accent);box-shadow:0 0 0 1px var(--panel);cursor:help}
 #micPanel #micTest,#micPanel #cuePreview {background:var(--active)}
 #micPanel #micTest {min-width:105px}
 #micPanel #micTest[aria-pressed=true] {background:color-mix(in srgb,var(--danger) 11%,transparent)}

@@ -238,6 +238,31 @@ async function checkFilter(browser,rate) {
       }
     }
     const hammered=await render(clacks,true)
+    // Уровень и фаза основной частоты баса в смеси с сетевым гулом.
+    // Начало тона и окно измерения разделены паузой для оценки фона.
+    const bass=clean.map((_,i)=>{
+      const t=i/rate
+      return t<.7||t>=2.1 ? 0 : .04*(sine(84*t)+.46*sine(168*t)+.22*sine(420*t))
+    })
+    const low=await render(bass,true)
+    async function mains(hz) {
+      const tone=bass.map((_,i)=>.05*sine(hz*i/rate+.31))
+      const only=await render(tone,true,true)
+      const blend=await render(bass.map((x,i)=>x+tone[i]),true)
+      const held=await render(tone,true,false,false)
+      return [rms(only,0,2.9),rms(blend,.9,2,low),rms(held,.5,2.9)]
+    }
+    const hum50=await mains(50), hum60=await mains(60)
+    const stopped=await render(bass.map((_,i)=>i<rate*.875 ? .6*sine(60*i/rate+.17) : 0),true,false,false)
+    const vibration=clean.map((_,i)=>.05*sine(19*i/rate)+.032*sine(34*i/rate))
+    const tremor=await render(vibration,true,true)
+    const shaking=await render(clean.map((x,i)=>x+vibration[i]),true)
+    let sin=0,cos=0
+    for(let i=rate;i<2*rate;i++) {
+      const phase=84*(i/rate-.04)
+      sin+=low[i]*sine(phase)
+      cos+=low[i]*sine(phase+.25)
+    }
     let peakError=0
     for(let i=Math.round(rate*.8);i<rate*2;i++)
       peakError=Math.max(peakError,Math.abs(hammered[i]-speech[i]))
@@ -268,6 +293,11 @@ async function checkFilter(browser,rate) {
       sh:sh.gain, shMatch:sh.match, hiss:hiss.gain, hissMatch:hiss.match,
       below:below.gain, steady:rms(steady,0,2.9),
       clacks:rms(hammered,.8,2,speech), peakError,
+      hum50:hum50[0],voice50:hum50[1],ptt50:hum50[2],
+      hum60:hum60[0],voice60:hum60[1],ptt60:hum60[2],
+      tremor:rms(tremor,0,2.9), vibration:rms(shaking,.85,2,speech),
+      bassGain:2*sin/(rate*.04),phase:Math.atan2(cos,sin),
+      humTail:rms(stopped,.915,1.1),
     }
   },rate)
   console.log('RMS',rate,Object.fromEntries(Object.entries(result).map(([k,v])=>[k,+v.toFixed(5)])))
@@ -290,6 +320,10 @@ async function checkFilter(browser,rate) {
   assert.ok(result.held<result.fan*.1,'Фон в рации ослаблен менее чем на 20 дБ')
   assert.ok(result.clacks<.004 && result.peakError<.05,'Щелчок отпускания клавиши поверх речи')
   assert.ok(result.reduced<.00091,'Искажение гармоник гласной во время сильного удара')
+  assert.ok(!result.hum50 && !result.hum60 && !result.tremor,'Гул или дрожание открыли микрофон')
+  assert.ok(result.ptt50<.0001 && result.ptt60<.0001 && result.humTail<.0001,'Гул в рации или после остановки')
+  assert.ok(result.voice50<.003 && result.voice60<.003 && result.vibration<.004,'Гул или дрожание перекрывают речь')
+  assert.ok(Math.abs(result.bassGain-1)<.01 && Math.abs(result.phase)<.01,'Искажён низкий голос')
   await page.close()
 }
 

@@ -223,9 +223,13 @@ export function audioControls(voice,dialog,modal,notify) {
     byId('micProgress').hidden=phase!=='playing'
     byId('micMeter').hidden=phase==='playing'
     const hint=byId('micHint')
+    const report=!mic.testing && !mic.missing && mic.testReport
+    const fix=byId('micFix')
+    fix.hidden=!report?.gain
+    if(report?.gain) fix.textContent=(report.gain>mic.settings.gain?'Усилить до ':'Убавить до ')+report.gain+' %'
     hint.classList.toggle('invalid',!!mic.testWarning)
     hint.textContent=mic.missing?'Выберите устройство или подключите прежнее. После подключения микрофон останется выключенным.':
-      mic.testWarning || (voice.channelId && voice.deafened?'Для проверки включите звук в звонке.':
+      mic.testWarning || report?.text || (voice.channelId && voice.deafened?'Для проверки включите звук в звонке.':
       phase==='recording'?'Скажите пару слов. Запись услышите только вы.':
       phase==='playing'?'Звук только у вас. Запись не сохраняется.':
       voice.channelId?'На время проверки передача в канал остановится.':'Проба на 3 секунды. Запись не сохраняется.')
@@ -248,6 +252,15 @@ export function audioControls(voice,dialog,modal,notify) {
     if(hint.textContent!==summary) hint.textContent=summary
     const phase=mic.testPhase
     const progress=phase?mic.testProgress:0
+    // The meter includes gain. Auto-calibration reports its gate before gain.
+    const mark=byId('micGate')
+    const gate=mic.settings.calibrate ? (auto?auto.threshold+auto.gain:null) : mic.settings.threshold
+    const hide=ptt || phase==='playing' || !Number.isFinite(gate)
+    if(mark.hidden!==hide) mark.hidden=hide
+    if(!hide && mark.style.left!==(gate+100)+'%') {
+      mark.style.left=(gate+100)+'%'
+      mark.title='Порог активации после усиления · '+gate+' дБ'
+    }
     const left=Math.ceil((1-progress)*3)
     let readout
     if(phase==='playing') {
@@ -282,11 +295,17 @@ export function audioControls(voice,dialog,modal,notify) {
       </div>
       <div class="mic-monitor"><div class="mic-readout">
           <div><span id="micStatus"></span><span id="micLevel"></span></div>
-          <meter id="micMeter" aria-label="Уровень микрофона" min="-100" max="0" value="-100"></meter>
+          <span class="mic-scale">
+            <meter id="micMeter" aria-label="Уровень микрофона" min="-100" max="0" value="-100"></meter>
+            <span id="micGate" hidden></span>
+          </span>
           <progress id="micProgress" aria-label="Прослушивание" max="1" value="0" hidden></progress>
         </div><button id="micTest" class="secondary" type="button" aria-describedby="micHint">Проверить</button>
       </div>
-      <small id="micHint" aria-live="polite"></small>
+      <div class="mic-result">
+        <small id="micHint" aria-live="polite"></small>
+        <button id="micFix" type="button" title="Применить предложенное усиление" hidden></button>
+      </div>
       <fieldset id="micOptions" aria-label="Настройки передачи">
       <div class="mic-modes" role="group" aria-label="Активация микрофона">
         <button data-mode="voice">${icon('audio',17)}По голосу</button>
@@ -328,6 +347,7 @@ export function audioControls(voice,dialog,modal,notify) {
       capturing=false
       if(button.dataset.mode) await apply({mode:button.dataset.mode})
       if(button.id==='cuePreview') await listen()
+      if(button.id==='micFix' && mic.testReport?.gain) await apply({gain:mic.testReport.gain})
       if(button.id==='micReset') {
         stopCue()
         voice.setBalance?.(true)
@@ -375,6 +395,7 @@ export function audioControls(voice,dialog,modal,notify) {
     capturing=false
     navigator.mediaDevices?.removeEventListener('devicechange',devices)
     if(mic.testing) mic.test(false).catch(e=>notify(e.message))
+    mic.dismissReport?.()
     sync()
   })
   return {show,release,sync}

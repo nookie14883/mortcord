@@ -12,29 +12,46 @@ async function check(rate) {
     for(let i=from;i<to;i++)power+=samples[i]*samples[i]
     return Math.sqrt(power/(to-from))
   }
-  async function render(inputs,enabled=true) {
+  async function render(inputs,enabled=true,muteAt=0) {
     const ctx=new OfflineAudioContext(1,rate*2,rate)
     const mix=await playback(ctx,enabled)
-    for(const [amplitude,volume=1,frequency=187,until=2,modulation=.21] of inputs) {
+    let reference,input
+    for(const [amplitude,volume=1,frequency=187,until=2,modulation=.21,offset=0] of inputs) {
       const buffer=ctx.createBuffer(1,rate*2,rate)
       const data=buffer.getChannelData(0)
+      reference=data
       for(let i=0;i<rate*until;i++) {
-        const phase=2*Math.PI*frequency*i/rate
-        data[i]=amplitude*(.79+modulation*Math.sin(2*Math.PI*3*i/rate))*Math.sin(phase)
+        const phase=2*Math.PI*frequency*i/rate+offset
+        const level=typeof amplitude==='function' ? amplitude(i/rate) : amplitude
+        data[i]=level*(.79+modulation*Math.sin(2*Math.PI*3*i/rate))*Math.sin(phase)
       }
       const source=ctx.createBufferSource(), gain=ctx.createGain()
+      input=gain
       source.buffer=buffer
       gain.gain.value=volume
       source.connect(gain)
       mix.connect(gain,volume)
       source.start()
     }
-    const output=await ctx.startRendering()
+    const stop=muteAt && ctx.suspend(muteAt)
+    const rendering=ctx.startRendering()
+    if(stop) {
+      await stop
+      mix.volume(input,0)
+      await ctx.resume()
+    }
+    const output=await rendering
     const data=output.getChannelData(0)
-    let peak=0
-    for(const value of data)peak=Math.max(peak,Math.abs(value))
+    let peak=0,attack=0,slope=0,floor=1,error=0
+    for(let i=0;i<data.length;i++) {
+      peak=Math.max(peak,Math.abs(data[i]))
+      if(i>=rate && i<rate*1.05)attack=Math.max(attack,Math.abs(data[i]))
+      slope=Math.max(slope,Math.abs(data[i]-(data[i-1]??0)))
+      if(inputs.length===1)error=Math.max(error,Math.abs(data[i]-reference[i]))
+    }
+    for(let i=rate;i<2*rate;i+=rate/50)floor=Math.min(floor,rms(data,i,i+rate/50))
     mix.close()
-    return {peak,rms:rms(data,rate,2*rate),tail:rms(data,rate*1.5,rate*2)}
+    return {peak,attack,slope,floor,error,rms:rms(data,rate,2*rate),tail:rms(data,rate*1.5,rate*2)}
   }
   const quiet=await render([[.035]]), loud=await render([[.62]]), normal=await render([[.16]])
   const oldQuiet=await render([[.035]],false),oldLoud=await render([[.62]],false)
@@ -44,9 +61,16 @@ async function check(rate) {
   const group=Array.from({length:7},(_,i)=>[.6,2,160+40*i,1.5])
   const chorus=await render(group), limit=await render(group,false)
   const mute=await render([[.6,0]])
+  const phrase=t=>t<1 ? .035 : .98
+  const shout=await render([[phrase]]), join=await render([[.98,1,187,2,.21,Math.PI/2]])
+  const halfShout=await render([[phrase,.5]]), twiceShout=await render([[phrase,2]])
+  const sudden=await render([[phrase,1,187,2,.21,Math.PI/2]])
+  const late=await render([[t=>t<115/rate ? 0 : .98,1,187,2,.21,Math.PI/2-2*Math.PI*187*115/rate]])
+  const silenced=await render([[phrase]],true,1.1)
   URL.revokeObjectURL(url)
   return {quiet:quiet.rms,loud:loud.rms,normal:normal.rms,oldQuiet:oldQuiet.rms,oldLoud:oldLoud.rms,
-    manual:half.rms/quiet.rms, neutral:neutral.rms,noise:noise.rms,fan:fan.rms,mute:mute.peak,chorus,limit}
+    manual:half.rms/quiet.rms, neutral:neutral.rms,noise:noise.rms,fan:fan.rms,mute:mute.peak,chorus,limit,
+    shout,join,halfShout,twiceShout,sudden,late,silenced,clean:normal.error}
 }
 
 async function main(){
@@ -70,6 +94,16 @@ async function main(){
       const r=await page.evaluate(check,rate)
       const db=x=>(20*Math.log10(x)).toFixed(1)
       console.log(rate,'разница',db(r.oldLoud/r.oldQuiet),'→',db(r.loud/r.quiet),'дБ, пик группы',r.chorus.peak.toFixed(3))
+      console.log('Крик: пик',r.shout.attack.toFixed(3),'шаг',r.shout.slope.toFixed(3),'мин. RMS',r.shout.floor.toFixed(3),
+        'подключение: пик',r.join.peak.toFixed(3),'шаг',r.join.slope.toFixed(3))
+      console.log('Шаг при резком переходе', r.sudden.slope.toFixed(3), 'поздний вход',r.late.slope.toFixed(3),'чистый',r.clean)
+      assert.equal(r.clean,0)
+      assert.equal(r.silenced.tail,0)
+      for(const row of [r.shout,r.join,r.sudden,r.late]){
+        assert.ok(row.peak<=.301 && row.floor>.08 && row.slope<.05)
+      }
+      assert.ok(Math.abs(r.halfShout.attack/r.shout.attack-.5)<.01)
+      assert.ok(Math.abs(r.twiceShout.attack/r.shout.attack-2)<.01)
       assert.ok(r.quiet>r.oldQuiet*1.65 && r.loud<r.oldLoud*.55)
       assert.ok(Math.abs(r.manual-.5)<.01)
       assert.ok(r.normal>.08 && Math.abs(r.normal-r.neutral)<.001)

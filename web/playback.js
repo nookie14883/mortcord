@@ -4,10 +4,12 @@ const SLOTS = 7;
 
 if (typeof registerProcessor === 'function') {
   const step = Math.round(sampleRate * .02);
+  const fadeIn = 1 / Math.round(sampleRate * .002);
   const smoothing = seconds => 1 - Math.exp(-1 / (seconds * sampleRate));
   const attack = smoothing(.018), release = smoothing(.24), relax = smoothing(.095);
   function channel(volume) {
-    return {volume, sum:0, samples:0, level:0, low:0, motion:0, quiet:0, voiced:0, target:1, gain:1};
+    return {volume, sum:0, samples:0, level:0, low:0, motion:0, quiet:0, voiced:0, target:1, gain:1,
+      fresh:true, fade:1, last:0, skip:0};
   }
   function measure(c) {
     // Measure *before* individual volume adjustments so we never undo a slider.
@@ -15,7 +17,7 @@ if (typeof registerProcessor === 'function') {
     c.sum = c.samples = 0;
     if (rms < .006) {
       c.voiced = c.low = c.motion = 0;
-      if (++c.quiet > 9) c.target = Math.min(1,c.target);
+      if (++c.quiet > 9) { c.target = Math.min(1,c.target); c.fresh = true; }
       if (c.quiet > 40) { c.level = 0; c.target = 1; }
       return;
     }
@@ -62,15 +64,51 @@ if (typeof registerProcessor === 'function') {
         const data = inputs[k][0], c = this.channels[k];
         if (!data || !c.volume) continue;
         active = true;
-        const target = c.target, speed = target < c.gain ? attack : release;
-        let sum = 0, gain = c.gain;
+        let sum = 0, gain = c.gain, target = c.target, cap = Infinity, drop = 0, fadeStart = -1;
+        // The slow RMS estimate may still be boosting a whisper. Inspect the
+        // current quantum and bring the gain down before its first loud sample.
+        // Scale the guard with the user's slider; never queue samples across mute.
+        if (this.balance && c.skip <= 0) {
+          const ceiling = .30 * c.volume;
+          let peak = 0, first = data.length;
+          for (let i=0; i<data.length; i++) {
+            const amplitude = Math.abs(data[i]);
+            if (amplitude > peak) peak = amplitude;
+            if (first === data.length && amplitude*gain > ceiling) first = i;
+          }
+          if (peak > .006*c.volume) {
+            cap = ceiling / peak;
+            target = Math.min(target,cap);
+            if (gain > cap) {
+              drop = (gain-cap)/(Math.abs(data[0]) < .001*c.volume ? 1 : first+1);
+              // An incoming stream can start part-way through the quantum.
+              // Fade at the onset itself, not during the leading silence.
+              if (c.fresh) {
+                fadeStart = 0;
+                while (fadeStart < first && Math.abs(data[fadeStart]) <= .006*c.volume) fadeStart++;
+              } else if (gain > 1.3 && Math.abs(data[first]) > ceiling) {
+                fadeStart = first;
+              }
+            }
+            c.fresh = false;
+          }
+        } else c.fresh = false;
+        const speed = target < gain ? attack : release;
         for (let i=0; i<data.length; i++) {
           const x = data[i];
           sum += x*x;
-          gain += (target-gain)*speed;
-          mix[i] += x*gain;
+          if (gain > cap) gain = Math.max(cap,gain-drop);
+          else gain += (target-gain)*speed;
+          if (i === fadeStart) {
+            // At a quantum boundary start from the preceding level if the
+            // waveform has the same polarity. Never synthesize a missing sample.
+            c.fade = !i && c.last*x > 0 ? Math.min(1,c.last/(x*gain)) : 0;
+          }
+          if (c.fade < 1) c.fade = Math.min(1,c.fade+fadeIn);
+          mix[i] += x*gain*c.fade;
         }
         c.gain = gain;
+        c.last = data[data.length-1]*gain*c.fade;
         if (!this.balance) continue;
         if (c.skip > 0) { c.skip -= data.length; continue; }
         c.sum += sum;

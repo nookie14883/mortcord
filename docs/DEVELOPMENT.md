@@ -29,7 +29,8 @@ cargo run --locked
 | Контроль размера ответов и проверка данных перед отрисовкой | [web/protocol.js](../web/protocol.js) |
 | Профиль, шифрование и вложения | [src/privacy.rs](../src/privacy.rs), [web/sealed.js](../web/sealed.js), [web/files.js](../web/files.js), [src/files.rs](../src/files.rs) |
 | Звонки и микрофон | [src/voice.rs](../src/voice.rs), [web/voice.js](../web/voice.js) управляют сессией и связью. Клиент учитывает потери и пропуски буфера WebRTC. [web/mic.js](../web/mic.js) сохраняет выходную дорожку отключённой, если захват недоступен. Переключение вывода через AudioContext не меняет сессию. [Звуки звонка](../web/sounds.js) синтезируются на устройстве |
-| Воспроизведение | [web/playback.js](../web/playback.js) сводит до семи входящих голосов после индивидуальных регуляторов, отдельно оценивает уровень каждого до ручной поправки и ограничивает общие пики. При недоступном AudioWorklet остаётся ручная громкость |
+| Обработка микрофона | [web/mic.js](../web/mic.js) вычитает устойчивые составляющие на 50/60 Гц. Ограничитель после усиления работает на текущем блоке. Оценка трёхсекундной пробы выполняется в памяти до ослабления для прослушивания |
+| Воспроизведение | [web/playback.js](../web/playback.js) сводит до семи входящих голосов, сглаживает резкие пики каждого с учётом ручной громкости и ограничивает общие пики. При недоступном AudioWorklet остаётся ручная громкость |
 | Аудио и видео | [web/audio.js](../web/audio.js) управляет настройками. Фильтр и калибровка работают в AudioWorklet. [web/video.js](../web/video.js) переключает источник в согласованной видеодорожке WebRTC |
 | Видео через сервер | [web/screencodec.js](../web/screencodec.js) кодирует VP8 один раз для всех зрителей на резервном маршруте. [web/screenrelay.js](../web/screenrelay.js) шифрует пакеты и ключи для каждого адресата, восстанавливает темп кадров. [src/voice/video.rs](../src/voice/video.rs) проверяет голосовые сессии, маршруты и права |
 | Резервный голос | [web/codec.js](../web/codec.js) обрабатывает моно Opus 40 кбит/с и выравнивает очередь воспроизведения по форме волны. [web/relay.js](../web/relay.js) шифрует пакеты для каждой пары. [src/voice/relay.rs](../src/voice/relay.rs) проверяет сессии и хранит короткие очереди в памяти |
@@ -55,6 +56,7 @@ cargo build --locked
 node tests/drafts.cjs
 node tests/sealed.cjs
 node tests/mic.cjs
+node tests/levels.cjs
 node tests/playback.cjs
 node tests/codec.cjs
 node tests/screencodec.cjs

@@ -3,6 +3,74 @@
 if (typeof registerProcessor === 'function') {
   const db = power => 10 * Math.log10(Math.max(1e-10, power));
 
+  // Both mains frequencies complete whole cycles in 100 ms. Estimate their
+  // in-phase and quadrature components on the raw input, then subtract only
+  // repeatable components. No notch phase rotation on the nearby bass notes.
+  class Mains {
+    constructor() {
+      const n = Math.round(sampleRate * .1);
+      this.tones = [50,60].map(hz => {
+        const sin = new Float32Array(n), cos = new Float32Array(n);
+        for (let i=0; i<n; i++) {
+          sin[i] = Math.sin(i*2*Math.PI*hz/sampleRate);
+          cos[i] = Math.cos(i*2*Math.PI*hz/sampleRate);
+        }
+        return {sin,cos};
+      });
+    }
+
+    reset() {
+      this.weak = 0;
+      for (const t of this.tones) {
+        t.pos = t.x = t.y = t.energy = t.oldX = t.oldY = 0;
+        t.a = t.b = t.targetA = t.targetB = 0;
+      }
+    }
+
+    clean(input, output) {
+      let raw = 0, residual = 0;
+      for (let k=0; k<2; k++) {
+        const t = this.tones[k], {sin,cos} = t, n = sin.length;
+        for (let j=0; j<input.length; j++) {
+          const x = input[j], i = t.pos++;
+          t.x += x*sin[i];
+          t.y += x*cos[i];
+          t.energy += x*x;
+          t.a += (t.targetA-t.a)*.004;
+          t.b += (t.targetB-t.b)*.004;
+          output[j] = (k ? output[j] : x) - t.a*sin[i] - t.b*cos[i];
+          if (k) {
+            raw += x*x;
+            residual += output[j]*output[j];
+          }
+          if (t.pos === n) {
+            const a = 2*t.x/n, b = 2*t.y/n, power = a*a + b*b;
+            const delta = (a-t.oldX)**2 + (b-t.oldY)**2;
+            if (power > .3*t.energy/n && delta < .035*power) {
+              t.targetA = (a+t.oldX)/2;
+              t.targetB = (b+t.oldY)/2;
+            } else if (power < .25*(t.targetA**2+t.targetB**2) ||
+                       a*t.targetA + b*t.targetB < 0) {
+              t.targetA = t.targetB = 0;
+            }
+            t.oldX = a;
+            t.oldY = b;
+            t.pos = t.x = t.y = t.energy = 0;
+          }
+        }
+      }
+      // Do not synthesize the old hum when the source has gone quiet.
+      this.weak = residual > 8*raw ? this.weak+1 : 0;
+      if (this.weak >= 3 || (!raw && residual)) {
+        output.set(input);
+        this.reset();
+      }
+      if (!input[input.length-1] && !input[input.length-2]) {
+        for (let i=input.length-1; i>=0 && !input[i]; i--) output[i] = 0;
+      }
+    }
+  }
+
   // Half-overlapping sine windows sum to unity after analysis and synthesis.
   // Reuse every array, including the FFT plan, on the audio thread.
   class NoiseFilter {
@@ -39,6 +107,7 @@ if (typeof registerProcessor === 'function') {
       this.gain.fill(1);
       this.reference.fill(0);
       this.impact = 0;
+      this.shake = 0;
     }
 
     fft(sign) {
@@ -103,6 +172,10 @@ if (typeof registerProcessor === 'function') {
         } else this.reference[i] += .45 * (p - this.reference[i]);
       }
       this.impact = Math.max(0, this.impact - size / 2);
+      if (this.shake > sampleRate*.28) {
+        gain[0] *= .1;
+        gain[1] *= .28;
+      }
       // Real input has mirrored frequency bins. Smooth each pair just once.
       // DC and Nyquist have no imaginary component and only one neighbour.
       const half = size/2;
@@ -138,19 +211,29 @@ if (typeof registerProcessor === 'function') {
       this.delay = new Float32Array(Math.round(sampleRate * 0.04));
       this.smoothed = new Float32Array(this.delay.length);
       this.filter = new NoiseFilter();
+      this.mains = new Mains();
+      this.slopes = new Float32Array(Math.max(2,Math.round(sampleRate*.016/128)));
       this.attack = 1 - Math.exp(-1 / (sampleRate * 0.003));
       this.release = 1 - Math.exp(-1 / (sampleRate * 0.009));
+      this.recover = 1 - Math.exp(-1 / (sampleRate * .072));
+      this.frame = new Float32Array(128);
       this.count = 0;
       const configure = data => {
         if (data.reset) {
           this.delay.fill(0);
           this.smoothed.fill(0);
           this.filter.reset();
+          this.frame.fill(0);
+          this.mains.reset();
+          this.slopes.fill(0);
+          this.motion = this.slopeIndex = 0;
           this.position = this.hold = this.volume = this.power = 0;
           this.count = this.energy = this.speakingUntil = 0;
           this.written = 0;
           this.last = this.high = this.candidate = this.burst = this.duration = 0;
           this.peak = -100;
+          this.safety = 1;
+          this.keepPeak = this.hot = 0;
           this.floor = -58;
           this.gainDb = this.measured = this.freeze = this.tail = this.ringing = 0;
           this.nextReport = 0;
@@ -278,7 +361,8 @@ if (typeof registerProcessor === 'function') {
     }
 
     process(inputs, outputs) {
-      const input = inputs[0][0], output = outputs[0][0], p = this.params;
+      let input = inputs[0][0];
+      const output = outputs[0][0], p = this.params;
       if (p?.enabled && currentTime >= this.expires) {
         p.enabled = false;
         this.port.postMessage({epoch:p.epoch, expired:true});
@@ -288,6 +372,12 @@ if (typeof registerProcessor === 'function') {
         return true;
       }
       const n = input.length;
+      if (n > this.frame.length) this.frame = new Float32Array(n);
+      const frame = this.frame;
+      if (p.noise) {
+        this.mains.clean(input,frame);
+        input = frame;
+      }
       let sum = 0, diff = 0, last = this.last;
       for (let i = 0; i < n; i++) {
         const x = input[i];
@@ -297,6 +387,13 @@ if (typeof registerProcessor === 'function') {
       }
       this.last = last;
       const power = sum / n, high = diff / n * (sampleRate / 48000) ** 2;
+      // A low-frequency wave alone is too slow to count as speech.
+      this.slopes[this.slopeIndex] = high - .000088*power;
+      this.slopeIndex = (this.slopeIndex+1)%this.slopes.length;
+      this.motion = 0;
+      for (let i=0; i<this.slopes.length; i++) this.motion += this.slopes[i];
+      this.filter.shake = this.motion < 0 && power > 1e-7
+        ? Math.min(sampleRate*.6,this.filter.shake+n) : Math.max(0,this.filter.shake-.18*n);
       const bright = high > .09 * power, raw = db(power);
       // An unvoiced consonant can precede the first pitch period by 50–100 ms.
       // Recognise a rise in the sibilant band above a quiet room. It still
@@ -355,7 +452,7 @@ if (typeof registerProcessor === 'function') {
       if (!this.ringing && raw >= Math.max(evidence, this.peak - 9) && (!bright || consonant || this.voiced && !this.burst)) {
         this.candidate = Math.min(sampleRate * .034, this.candidate + n);
       } else this.candidate = Math.max(0, this.candidate - 2 * n);
-      const confirmed = !p.noise || (this.candidate >= sampleRate * .026 && (this.voiced || signal >= this.floor + 8));
+      const confirmed = !p.noise || (this.motion > 0 && this.candidate >= sampleRate * .026 && (this.voiced || signal >= this.floor + 8));
       if (signal >= limit && confirmed) this.hold = sampleRate * 0.24;
       else this.hold = Math.max(0, this.hold - n);
       const gate = !p.automatic || this.hold > 0;
@@ -365,7 +462,9 @@ if (typeof registerProcessor === 'function') {
       // Share the same 40 ms lookahead between click suppression and the
       // spectral filter. No extra block delay on voice activation.
       const offset = p.noise ? this.filter.size : p.automatic ? 0 : -1;
-      let energy = 0;
+      // Scan only the render quantum already available. Ramp down before a
+      // loud sample instead of flattening its peak or queuing extra audio.
+      let minimum = 1, slope = 0;
       for (let i = 0; i < n; i++) {
         let value = input[i];
         if (offset >= 0 || p.calibrate) {
@@ -376,7 +475,24 @@ if (typeof registerProcessor === 'function') {
         }
         if (p.noise) value = this.filter.sample(value, !this.freeze);
         this.volume += (target - this.volume) * rate;
-        const sample = Math.max(-1, Math.min(1, value * this.volume));
+        const magnitude = Math.abs(frame[i] = value * this.volume);
+        if (magnitude > .9) {
+          const safe = .9 / magnitude;
+          minimum = Math.min(minimum, safe);
+          slope = Math.max(slope, (this.safety - safe) / (i + 1));
+          if (p.clip && magnitude >= 1) this.hot++;
+        }
+      }
+      if (minimum < 1) this.keepPeak = Math.round(sampleRate * .014);
+      let energy = 0;
+      for (let i=0; i<n; i++) {
+        if (slope > 0) this.safety = Math.max(minimum, this.safety - slope);
+        else if (!this.keepPeak && this.safety < 1) {
+          this.safety += (1 - this.safety) * this.recover;
+          if (this.safety > .99999) this.safety = 1;
+        }
+        if (this.keepPeak) this.keepPeak--;
+        const sample = frame[i] * this.safety;
         // A test uses exactly the call's processing, but its samples only
         // enter this private buffer. The WebRTC output stays silent.
         if (p.clip && this.written < p.clip.length) p.clip[this.written++] = sample;
@@ -385,7 +501,7 @@ if (typeof registerProcessor === 'function') {
       }
       if (p.clip && this.written === p.clip.length) {
         p.enabled = false;
-        this.port.postMessage({epoch:p.epoch, clip:p.clip}, [p.clip.buffer]);
+        this.port.postMessage({epoch:p.epoch, clip:p.clip, hot:this.hot}, [p.clip.buffer]);
         p.clip = null;
         return true;
       }
@@ -411,6 +527,29 @@ if (typeof registerProcessor === 'function') {
 
 export const SPEECH_POWER = 10 ** (-48 / 10); // mean square, -48 dBFS
 const TEST_SECONDS = 3;
+
+// Inspect the same local audio the user will hear, before the preview fade.
+// Ignore pauses and require several voiced windows before recommending gain.
+export function checkLevel(clip, rate, hot, settings) {
+  const width = Math.round(rate * .03), levels = [];
+  for (let at=0; at+width<=clip.length; at+=width) {
+    let sum = 0;
+    for (let i=at; i<at+width; i++) sum += clip[i]*clip[i];
+    const rms = Math.sqrt(sum/width);
+    if (rms > .002) levels.push(rms);
+  }
+  if (levels.length < 8) return {text:'Повторите пробу с фразой подлиннее.'};
+  levels.sort((a,b)=>a-b);
+  const level = levels[Math.floor(.75 * levels.length)];
+  const loud = level > .20 || hot > rate * .003;
+  const quiet = !loud && level < .032;
+  if (!loud && !quiet) return {text:'Громкость в норме.'};
+  const gain = Math.round(Math.max(1,Math.min(200, settings.gain * Math.min(.08/level, loud ? .8 : 2))));
+  if (!settings.calibrate && gain !== settings.gain) {
+    return {text:loud ? 'Слишком громко.' : 'Тихая запись.',gain};
+  }
+  return {text:loud ? 'Слишком громко. Отодвиньте микрофон.' : 'Тихая запись. Поднесите микрофон ближе.'};
+}
 
 const defaults = {
   mode:'voice', threshold:-45, gain:100, noise:true, echo:true, agc:false,
@@ -454,7 +593,7 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
     if (canRoute && validOutput(savedOutput)) outputId = savedOutput;
   } catch {}
   let active, held = false, allowed = false, level = -100, transmitting = false, speaking = false;
-  let testWarning = '';
+  let testWarning = '', report;
 
   function speech(value) {
     if (speaking === value) return;
@@ -639,6 +778,7 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
 
   async function configure(patch) {
     cancelTest();
+    report = null;
     testWarning = '';
     const previous = settings;
     settings = normalize(settings,patch);
@@ -671,7 +811,7 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
       c.node.port.onmessage = ({data}) => {
         if (active !== c || c.epoch !== data.epoch) return;
         if (data.expired) return press(false);
-        if (data.clip) return playTest(c, data.clip);
+        if (data.clip) return playTest(c, data.clip, data.hot);
         if (data.calibration) c.calibration = data.calibration;
         level = data.level;
         transmitting = data.open;
@@ -732,7 +872,7 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
     sync();
   }
 
-  function playTest(c, clip) {
+  function playTest(c, clip, hot) {
     if (c.phase !== 'recording') return;
     clearTimeout(c.watchdog);
     c.phase = 'playing';
@@ -744,6 +884,7 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
     }
     try {
       const ctx = c.context;
+      const result = checkLevel(clip,ctx.sampleRate,hot,settings);
       const buffer = ctx.createBuffer(1,clip.length,ctx.sampleRate);
       const fade = ctx.sampleRate * 0.006;
       for (let i=0; i<clip.length; i++) {
@@ -753,7 +894,11 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
       const player = ctx.createBufferSource();
       player.buffer = buffer;
       player.connect(ctx.destination);
-      player.onended = () => { if (c.player === player) cancelTest(); };
+      player.onended = () => {
+        if (c.player !== player || active !== c) return;
+        report = result;
+        cancelTest();
+      };
       c.started = ctx.currentTime;
       player.start();
       c.player = player;
@@ -767,6 +912,7 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
     if (!enable) return cancelTest();
     if (active?.missing) throw new Error('Сначала подключите микрофон.');
     if (active?.phase) return;
+    report = null;
     testWarning = '';
     if (!settings.calibrate && !settings.gain) throw new Error('Для проверки увеличьте усиление выше 0 %.');
     if (active?.switching || (busy() && !active?.raw)) {
@@ -806,6 +952,8 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
     get testing() { return !!active?.phase; },
     get testPhase() { return active?.phase || ''; },
     get testWarning() { return testWarning; },
+    get testReport() { return report; },
+    dismissReport() { report = null; testWarning = ''; },
     get testProgress() {
       if (!active?.phase || active.started === undefined) return 0;
       return Math.min(1, (active.context.currentTime - active.started) / TEST_SECONDS);
