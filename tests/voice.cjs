@@ -78,6 +78,7 @@ function observeAudio(synthetic) {
   AudioBufferSourceNode.prototype.start = function (...args) {
     const data = this.buffer.getChannelData(0)
     const cue = {duration:Math.round(1000 * this.buffer.duration), peak:data.reduce((peak,x)=>Math.max(peak,Math.abs(x)),0)}
+    cue.sink=this.context.sinkId
     this.addEventListener('ended', () => { cue.finished = true })
     if (this.buffer.duration > 1) window.playbacks.push(cue)
     else window.cues.push(cue)
@@ -95,6 +96,18 @@ function observeAudio(synthetic) {
     constructor(...args) { super(...args); window.speaker = this }
   }
   const media = navigator.mediaDevices
+  // Only virtual endpoints. The live WebRTC graph and its microphone must
+  // survive both a successful switch and a rejected one.
+  const devices=media.enumerateDevices.bind(media)
+  media.enumerateDevices=async()=>[...await devices(),
+    {kind:'audiooutput',deviceId:'phones',label:'Тестовые наушники'},
+    {kind:'audiooutput',deviceId:'gone',label:'Недоступны'}]
+  const nativeSink=AudioContext.prototype.setSinkId
+  AudioContext.prototype.setSinkId=async function(id) {
+    if(id==='gone') throw new DOMException('missing','NotFoundError')
+    if(id!=='phones' && id!=='') return nativeSink.call(this,id)
+    Object.defineProperty(this,'sinkId',{value:id,configurable:true})
+  }
   const request = media.getUserMedia.bind(media)
   media.getUserMedia = async constraints => {
     if (window.denyNext) {
@@ -201,6 +214,8 @@ async function checkListenerVolume(owner,peer) {
 
 async function checkMicSetup(page) {
   await audioPanel(page)
+  await page.selectOption('#micOutput','phones')
+  assert.equal(await page.locator('#micDevice option[value=phones]').count(),0)
   assert.ok(await page.isChecked('#micBalance'))
   await page.uncheck('#micBalance')
   await page.keyboard.press('Escape')
@@ -235,6 +250,7 @@ async function checkMicSetup(page) {
   await audioPanel(page)
   assert.equal(await page.evaluate(()=>!!window.mic),false)
   assert.equal(await page.getAttribute('[data-mode=ptt]','aria-pressed'),'true')
+  assert.equal(await page.inputValue('#micOutput'),'phones')
   assert.equal(await page.inputValue('#micThreshold'),'-30')
   assert.equal(await page.inputValue('#micGain'),'50')
   assert.equal(await page.isChecked('#micEcho'),false)
@@ -386,17 +402,43 @@ async function checkCueVolume(page) {
   await audioPanel(page)
   assert.equal(await page.inputValue('#micCues'),'0')
   await page.fill('#micCues','42')
+  await page.selectOption('#micOutput','phones')
   assert.equal(await page.textContent('#readCues'),'42 %')
   await page.click('#cuePreview')
   await checkCues(page,'join')
+  assert.equal(await page.evaluate(()=>cues[0].sink),'phones')
   assert.equal(await page.evaluate(()=>!!window.mic || window.call instanceof RTCPeerConnection),false)
   await page.click('#micReset')
   await page.locator('#readCues').filter({hasText:'75 %'}).waitFor()
+  assert.equal(await page.inputValue('#micOutput'),'')
+  await page.keyboard.press('Escape')
+}
+
+async function checkOutput(page) {
+  await audioPanel(page)
+  assert.equal(await page.evaluate(()=>window.cues[0].sink),'phones')
+  await page.evaluate(()=>{window.originalCall=call;window.originalMic=mic})
+  await page.selectOption('#micOutput','gone')
+  await page.locator('#micError').filter({hasText:'Устройство вывода недоступно'}).waitFor()
+  assert.equal(await page.inputValue('#micOutput'),'phones')
+  assert.equal(await page.evaluate(()=>playbackMeter.context.sinkId),'phones')
+  await page.selectOption('#micOutput','')
+  await page.waitForFunction(()=>playbackMeter.context.sinkId==='')
+  assert.ok(await page.evaluate(()=>call===originalCall && mic===originalMic && mic.enabled))
   await page.keyboard.press('Escape')
 }
 
 // Только разбор настроек. Синтетические адреса не передаются в RTCPeerConnection.
 async function checkBuffer(page) {
+  const late=await page.evaluate(async () => {
+    const {tuneBuffer,playoutLoss}=await import('/voice.js')
+    const peer={stable:0}, receiver={jitterBufferTarget:null}
+    return [12,16,30,30,30,30,30,30,30,0,undefined,44].map(count=>{
+      tuneBuffer(peer,receiver,3,playoutLoss(peer,count,180,0))
+      return receiver.jitterBufferTarget
+    })
+  })
+  assert.deepEqual(late,[null,55,100,100,100,55,55,55,null,null,null,null])
   const steps=await page.evaluate(async () => {
     const {tuneBuffer}=await import('/voice.js')
     const peer={stable:0}, receiver={jitterBufferTarget:null}
@@ -547,12 +589,23 @@ async function main() {
     await owner.evaluate(() => { window.denyNext = true })
     await room(owner, 'Лобби').click()
     await owner.waitForFunction(() => !window.denyNext)
-    assert.equal(await owner.evaluate(() => window.cues.length), 0)
-    await room(owner, 'Лобби').click()
+    await owner.locator('#call [data-action=reconnectMic]').waitFor()
     await checkCues(owner,'join')
     const otherTab = await open(first)
     await owner.evaluate(()=>{window.dropSignal=true})
     await room(peer, 'Лобби').click()
+    await status(peer,'Алиса','mic')
+    await waitForAudio(owner)
+    await silent(peer,'Передача без разрешения на захват')
+    await checkCues(owner,'peerIn')
+    assert.ok(await owner.evaluate(()=>!window.mic && !call.getSenders()[0].track.enabled))
+    await click(owner,'reconnectMic')
+    await owner.click('#micTest')
+    await owner.waitForFunction(()=>window.mic?.readyState==='live' && !mic.enabled)
+    await owner.keyboard.press('Escape')
+    await silent(peer,'Самопроизвольное включение после выдачи доступа')
+    await click(owner,'mute')
+    await checkCues(owner,'unmute')
     await Promise.all([owner, peer].map(waitForAudio))
     for (const page of [owner,peer]) assert.equal(await page.evaluate(()=>window.hasMix),true)
     assert.equal(await owner.evaluate(()=>descriptions),2,'Одна повторная доставка предложения')
@@ -571,6 +624,7 @@ async function main() {
     assert.equal(await owner.evaluate(()=>call===beforeDrop && descriptions===2),true)
     for (const page of [owner,peer]) {
       assert.equal(await page.evaluate(() => window.call.getConfiguration().iceServers.length), 0)
+      assert.equal(await page.evaluate(()=>call.getSenders().find(s=>s.track?.kind==='audio').getParameters().encodings[0].priority),'high')
       assert.ok(await page.evaluate(async () => {
         const stats=await window.call.getStats()
         const sender=[...stats.values()].find(s=>s.type==='outbound-rtp' && s.kind==='audio')
@@ -587,7 +641,7 @@ async function main() {
     await checkCueVolume(otherTab)
     await otherTab.close()
     await checkCues(peer,'join')
-    await checkCues(owner,'peerIn')
+    await checkOutput(peer)
 
     await checkListenerVolume(owner,peer)
     await checkTransmission(peer,owner)
@@ -690,7 +744,7 @@ async function main() {
     assert.equal(await owner.evaluate(() => window.mic.readyState), 'ended')
     await checkCues(owner,'leave')
     assert.deepEqual(errors, [])
-    console.log('OK: WebRTC, приватное прослушивание, мут сервера и профиля, порог, усиление, F8, индикация речи и права')
+    console.log('OK: WebRTC, приоритет голоса, вход слушателем, устройства, приватная проба, мут, порог, усиление, F8 и права')
   } finally { await browser.close() }
 }
 main().catch(e => { console.error(e.stack); process.exitCode = 1 })

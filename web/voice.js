@@ -100,6 +100,16 @@ function preferOpus(sdp) {
   }).join('\r\n');
 }
 
+// A burst can miss the playout deadline even when jitter has already settled
+// by the next stats sample. Do not count those packets as network loss.
+export function playoutLoss(peer, discarded, total, networkLoss) {
+  const previous = peer.discarded;
+  peer.discarded = Number.isFinite(discarded) ? discarded : undefined;
+  if (previous === undefined || !Number.isFinite(discarded) || total < 20) return networkLoss;
+  const missed = Math.max(0, discarded - previous);
+  return Math.min(100, networkLoss + 100 * missed / total);
+}
+
 // Raise the jitter buffer floor immediately. A single quieter interval is
 // not sufficient evidence to shorten it again on a fluctuating connection.
 export function tuneBuffer(peer,receiver,jitter,loss) {
@@ -296,7 +306,10 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
           peer.quality = {jitterMs, lossPercent};
           onChange();
         }
-        if ('jitterBufferTarget' in receiver) tuneBuffer(peer,receiver,jitterMs,lossPercent);
+        if ('jitterBufferTarget' in receiver) {
+          const missed = playoutLoss(peer,row.packetsDiscarded,received+lost,lossPercent);
+          tuneBuffer(peer,receiver,jitterMs,missed);
+        }
         break;
       }
     } catch { /* Missing statistics or delay controls must not break a call. */ }
@@ -485,11 +498,12 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
         onPulse:() => videoRelay?.pulse(), epoch:() => capture.epoch});
       voice.serverMuted = joined.muted !== false;
       // Joining as a listener never consents to opening the mic later.
-      if (voice.serverMuted) voice.muted = true;
+      if (voice.serverMuted || voice.mic.missing) voice.muted = true;
       voice.channelId = channelId;
       voice.connecting = false;
       syncAudio();
       if (!voice.deafened) sounds.play(capture.context, 'join');
+      if (voice.mic.missing) onError('Вы вошли слушателем. Нажмите на значок микрофона, чтобы подключить его.');
     } catch (error) {
       if (attempt !== generation) return;
       endSession(session);
@@ -584,11 +598,23 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
     syncMeters();
   }
 
+  // Prefer speech when a camera or screen shares the same constrained uplink.
+  async function prioritizeVoice(pc) {
+    try {
+      const sender = pc.getSenders().find(s => s.track?.kind === 'audio');
+      const params = sender?.getParameters();
+      if (!params?.encodings?.length || !('priority' in params.encodings[0])) return;
+      params.encodings[0].priority = 'high';
+      await sender.setParameters(params);
+    } catch { /* Older WebView2 builds keep the browser's default priority. */ }
+  }
+
   function connected(peer) {
     clearTimeout(peer.timer);
     const recovering = peer.disconnected || peer.signal;
     peer.signal = null;
     peer.disconnected = false;
+    if (!peer.connected && peer.pc) prioritizeVoice(peer.pc);
     if (!peer.connected && peer.session > session) peerCue('peerIn');
     peer.connected = true;
     if (recovering) onChange();

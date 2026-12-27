@@ -167,6 +167,17 @@ if (typeof registerProcessor === 'function') {
       if (options?.processorOptions?.reset) configure(options.processorOptions);
     }
 
+    correlation(begin, end, step, lag) {
+      const {delay} = this, size = delay.length;
+      let energy = 0, cross = 0;
+      for (let i = begin; i < end; i += step) {
+        const a = delay[i % size], b = delay[(i - lag) % size];
+        energy += a * a + b * b;
+        cross += a * b;
+      }
+      return energy < 1e-9 ? null : 2 * cross / energy;
+    }
+
     // Sample the recent input at ~8 kHz. A repeated waveform over pitch
     // periods of 2–13 ms helps keep vowels out of the noise floor estimate.
     period(before = 0) {
@@ -176,18 +187,23 @@ if (typeof registerProcessor === 'function') {
       if (begin < sampleRate * .013) return 0;
       let dip = false, best = before ? .9 : .65, period = 0;
       for (let lag = step; lag <= sampleRate * .013; lag += step) {
-        let energy = 0, cross = 0;
-        for (let i = begin; i < end; i += step) {
-          const a = delay[i % size], b = delay[(i - lag) % size];
-          energy += a * a + b * b;
-          cross += a * b;
-        }
-        if (2 * cross < .25 * energy) dip = true;
-        if (!dip || lag < sampleRate * .002 || energy < 1e-9) continue;
-        const score = 2 * cross / energy;
+        const score = this.correlation(begin, end, step, lag);
+        if (score === null) continue;
+        if (score < .25) dip = true;
+        if (!dip || lag < sampleRate * .002) continue;
         if (score > best) { best = score; period = lag; }
       }
       if (!before) this.confidence = period ? best : 0;
+      // Only a confirmed click needs waveform reconstruction. Refine the
+      // coarse pitch lag to one sample so upper harmonics stay in phase.
+      if (before && period && step > 1) {
+        const centre = period, radius = Math.floor(step / 2);
+        for (let lag = centre-radius; lag <= centre+radius; lag++) {
+          if (lag === centre || lag > begin) continue;
+          const score = this.correlation(begin, end, step, lag);
+          if (score > best) { best = score; period = lag; }
+        }
+      }
       return period;
     }
 
@@ -195,6 +211,7 @@ if (typeof registerProcessor === 'function') {
     // attack if it has also decayed within 12–15 ms. Leave sustained sounds alone.
     suppressClick(n, high, bright, power) {
       if (!this.burst && bright && high > Math.max(1e-6, this.high * 9)) {
+        this.beforeClick = this.high;
         this.burst = high;
         this.strike = power;
         this.duration = 0;
@@ -204,7 +221,9 @@ if (typeof registerProcessor === 'function') {
       this.burst = Math.max(this.burst, high);
       this.strike = Math.max(this.strike, power);
       if (this.duration >= sampleRate * .012) {
-        if (high < this.burst * .12) this.soften(power < this.strike * .2);
+        if (high < this.burst * .12) {
+          this.soften(power < this.strike * .2, high);
+        }
         this.burst = 0;
       }
       this.duration += n;
@@ -212,7 +231,7 @@ if (typeof registerProcessor === 'function') {
 
     // A centred moving average preserves low vocal harmonics under the
     // click. Crossfade into it for 1 ms and gradually restore the treble.
-    soften(decaying) {
+    soften(decaying, high) {
       const {delay, position, duration, smoothed} = this, size = delay.length;
       const fade = Math.round(sampleRate * .001), radius = Math.round(sampleRate * .0006);
       const length = duration + fade - radius, start = position + size - duration - fade;
@@ -227,10 +246,15 @@ if (typeof registerProcessor === 'function') {
       // Protect ongoing speech. Only duck the resonating tail when there
       // was no comparable signal before the impact and it is already fading.
       const period = this.period(duration + fade);
+      // On voiced speech a confirmed strike must not mask a quieter key-up.
+      if (period) this.high = Math.min(this.high, Math.max(this.beforeClick, high));
       let previous = 0;
       for (let i=1; i<=5*fade; i++) previous += delay[(start+size-i)%size] ** 2;
       previous /= 5 * fade;
-      const isolated = decaying && !period && previous < this.strike * .05;
+      // Quiet consonants can lack a stable pitch. During a phrase, duck the
+      // entire tail only if the pre-impact signal really was below −50 dBFS.
+      const isolated = decaying && !period && previous < this.strike * .05 &&
+        (!this.hold || previous < 1e-5);
       if (isolated || period) {
         this.filter.impact = sampleRate * (period ? .057 : .048);
         this.peak = db(previous);
@@ -393,6 +417,7 @@ const defaults = {
   deviceId:'', key:'F8', global:false, calibrate:false,
 };
 const hardware = ['deviceId','noise','echo','agc'];
+const outputError = 'Устройство вывода недоступно. Выберите наушники или динамики в настройках звука.';
 const agc = s => !s.calibrate && s.agc;
 const changed = (a,b) => hardware.some(key => key === 'agc' ? agc(a) !== agc(b) : a[key] !== b[key]);
 const stopTracks = stream => stream?.getTracks().forEach(track => {
@@ -421,6 +446,13 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
   let saved;
   try { saved = JSON.parse(localStorage.getItem(storageKey)); } catch {}
   let settings = normalize(defaults, saved);
+  const canRoute = typeof window.AudioContext?.prototype.setSinkId === 'function';
+  const validOutput = id => typeof id === 'string' && id.length <= 512 && !/[\0\r\n]/.test(id);
+  let outputId = '', routing = false;
+  try {
+    const savedOutput = localStorage.getItem(prefix + 'output');
+    if (canRoute && validOutput(savedOutput)) outputId = savedOutput;
+  } catch {}
   let active, held = false, allowed = false, level = -100, transmitting = false, speaking = false;
   let testWarning = '';
 
@@ -432,6 +464,27 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
 
   function persist() {
     try { localStorage.setItem(storageKey, JSON.stringify(settings)); } catch {}
+  }
+
+  // The same context plays the call, cues and private mic test. Never route
+  // a saved headset to the default speakers after a failed selection.
+  async function route(context, id = outputId) {
+    if (!context || (context.sinkId ?? '') === id) return;
+    try { await context.setSinkId(id); }
+    catch { throw new Error(outputError); }
+  }
+
+  async function setOutput(id) {
+    if (!canRoute || id === outputId) return;
+    if (!validOutput(id) || routing || active?.phase || (busy() && !active)) throw new Error(outputError);
+    const c = active;
+    routing = true;
+    try {
+      if (c) await route(c.context,id);
+      if (active !== c) return;
+      outputId = id;
+      try { localStorage.setItem(prefix + 'output',id); } catch {}
+    } finally { routing = false; }
   }
 
   function sync(reset = true) {
@@ -558,12 +611,19 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
       track.onmute = track.onunmute = () => {
         if (c === active && c.raw === raw) sync();
       };
-      if (c.standalone) record(c);
-      else sync();
+      if (!c.standalone) sync();
       if (restored) onMissing(false);
     } catch (error) {
       stopTracks(raw);
       if (!current()) return;
+      // Initial capture failure must never send audio. A disabled destination
+      // track keeps the same WebRTC/relay session across a manual reconnect.
+      if (!c.prefs && !c.standalone && onMissing && !raw &&
+          ['NotAllowedError','NotFoundError','NotReadableError','OverconstrainedError','AbortError'].includes(error.name)) {
+        Object.assign(c,{prefs,switching:false,missing:true});
+        held = allowed = false;
+        return;
+      }
       if (c.prefs) {
         const previous = Object.fromEntries([...hardware,'calibrate'].map(key => [key, c.prefs[key]]));
         settings = normalize(settings,previous);
@@ -585,7 +645,7 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
     persist();
     const reset = ['mode','key','global','calibrate'].some(k => previous[k] !== settings[k]);
     if (reset || (!settings.calibrate && !settings.gain)) held = false;
-    if (active?.raw && changed(previous,settings) &&
+    if ((active?.raw || active?.missing) && changed(previous,settings) &&
         (!active.missing || previous.deviceId!==settings.deviceId)) return replaceInput(active);
     if (active?.raw && !active.switching) active.prefs = settings;
     sync(reset || (!settings.calibrate && (!settings.gain || !previous.gain)));
@@ -618,7 +678,11 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
         speech(data.speaking);
       };
       await replaceInput(c);
-      if (active === c) return c.output.stream;
+      if (active !== c) return;
+      await route(context);
+      if (active !== c) return;
+      if (testing) record(c);
+      return c.output.stream;
     } catch (error) {
       if (active !== c) return;
       stop();
@@ -714,8 +778,8 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
 
   async function devices() {
     const list = await navigator.mediaDevices?.enumerateDevices() ?? [];
-    return list.filter(d => d.kind === 'audioinput' && d.deviceId)
-      .map((d,i) => ({deviceId:d.deviceId, label:d.label || 'Микрофон ' + (i+1)}));
+    return list.filter(d => d.deviceId && d.deviceId !== 'default' &&
+      (d.kind === 'audioinput' || (canRoute && d.kind === 'audiooutput')));
   }
 
   window.addEventListener('blur', () => { press(false); cancelTest(); });
@@ -729,7 +793,9 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
 
   return {start, stop, allow, get context() { return active?.context; },
     get epoch() { return active?.epoch; }, mic:{
-    configure, press, test, devices, reconnect,
+    configure, press, test, devices, reconnect, canRoute, route, setOutput,
+    get outputId() { return outputId; },
+    get routing() { return routing; },
     get missing() { return !!active?.missing; },
     get switching() { return !!active?.switching; },
     get settings() { return settings; },

@@ -225,6 +225,22 @@ async function checkFilter(browser,rate) {
     const sh=await initial(3800,.05,false), hiss=await initial(6100,.026,true)
     const below=await initial(3800,.009,false)
     const steady=await render(fan.map(x=>x*.4+random()*.035),true,true)
+    // Удар и более тихий щелчок отпускания на непрерывной речи.
+    // Сравниваем с выходом того же процессора на чистой фразе.
+    const clacks=clean.slice()
+    for(let k=0;k<8;k++) {
+      const start=Math.round((.816+k*.145)*rate)
+      for (let j=0;j<rate*.06;j++) {
+        const t=j/rate
+        clacks[start+j]+=(.72*random()+.10*sine(3300*t))*Math.exp(-t*480)
+          +.15*sine((470+k*41)*t)*Math.exp(-t*140)
+        if (t>.036) clacks[start+j]+=(.24*random()+.07*sine(2150*t))*Math.exp(-330*(t-.036))
+      }
+    }
+    const hammered=await render(clacks,true)
+    let peakError=0
+    for(let i=Math.round(rate*.8);i<rate*2;i++)
+      peakError=Math.max(peakError,Math.abs(hammered[i]-speech[i]))
     // Убедиться, что восстановлена именно фраза, а не только усилен шум.
     let cross=0, signal=0, target=0
     for (let i=Math.round(rate*1.9); i<rate*2.8; i++) {
@@ -251,6 +267,7 @@ async function checkFilter(browser,rate) {
       loudRoom:rms(loudRoom,.8,2.9), similarity:cross/Math.sqrt(signal*target||1),
       sh:sh.gain, shMatch:sh.match, hiss:hiss.gain, hissMatch:hiss.match,
       below:below.gain, steady:rms(steady,0,2.9),
+      clacks:rms(hammered,.8,2,speech), peakError,
     }
   },rate)
   console.log('RMS',rate,Object.fromEntries(Object.entries(result).map(([k,v])=>[k,+v.toFixed(5)])))
@@ -271,6 +288,8 @@ async function checkFilter(browser,rate) {
   assert.ok([result.sh,result.hiss].every(g=>g>.9 && g<1.1),'Искажение уровня начальной согласной')
   assert.ok(result.below===0 && result.steady<.00005,'Обойдён ручной порог или постоянный шум открыл передачу')
   assert.ok(result.held<result.fan*.1,'Фон в рации ослаблен менее чем на 20 дБ')
+  assert.ok(result.clacks<.004 && result.peakError<.05,'Щелчок отпускания клавиши поверх речи')
+  assert.ok(result.reduced<.00091,'Искажение гармоник гласной во время сильного удара')
   await page.close()
 }
 
@@ -280,6 +299,10 @@ async function main() {
     args:['--use-fake-device-for-media-stream','--disable-background-networking','--disable-sync','--metrics-recording-only']
   })
   try {
+    if (process.argv.includes('--dsp')) {
+      for (const rate of [44100,48000]) await checkFilter(browser,rate)
+      return
+    }
     await checkMeter(browser)
     for (const rate of [44100,48000]) await checkFilter(browser,rate)
     const page=await fixture(browser,'<button>Test</button>')
@@ -410,6 +433,19 @@ async function main() {
     await page.evaluate(() => mic.configure({gain:50,threshold:-45}))
     await assert.rejects(page.evaluate(() => mic.configure({deviceId:'missing'})))
     assert.equal(await page.evaluate(() => create().mic.settings.deviceId),'second')
+    // Exercise Chromium's real sink selection with a nonexistent device. No
+    // fallback to another output and no open microphone after a failed start.
+    await page.evaluate(async () => {
+      ctl.stop()
+      await mic.setOutput('mortcord-test-unavailable-headset')
+    })
+    if(await page.evaluate(()=>mic.canRoute)) {
+      assert.equal(await page.evaluate(()=>create().mic.outputId),'mortcord-test-unavailable-headset')
+      await assert.rejects(page.evaluate(()=>ctl.start()),/Устройство вывода недоступно/)
+      await wait(()=>raw.readyState==='ended' && !ctl.context)
+      await page.evaluate(()=>mic.setOutput(''))
+      assert.equal(await page.evaluate(()=>create().mic.outputId),'')
+    }
     await page.evaluate(async () => {
       ctl.stop()
       window.defer = true

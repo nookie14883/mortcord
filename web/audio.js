@@ -15,10 +15,10 @@ export function audioControls(voice,dialog,modal,notify) {
   const mic=voice.mic
   const native=window.chrome?.webview
   let capturing=false, localDown=false, nativeDown=false, registered='', timeout, display
-  let revision=0, displayInterval=0
+  let revision=0, displayInterval=0, deviceRevision=0
   const byId=id=>document.getElementById(id)
   const panel=()=>byId('micPanel')
-  const testBlocked=()=>voice.connecting || !!mic.switching || Boolean(!mic.missing && voice.channelId && voice.deafened)
+  const testBlocked=()=>voice.connecting || !!mic.switching || !!mic.routing || Boolean(!mic.missing && voice.channelId && voice.deafened)
   let cueContext
   function stopCue() {
     cueContext?.close().catch(()=>{})
@@ -34,13 +34,15 @@ export function audioControls(voice,dialog,modal,notify) {
       cueContext=context
       await context.resume()
       if(context!==cueContext) return
+      await mic.route(context)
+      if(context!==cueContext) return
       const cue=voice.sounds.play(context,'join')
       if(!cue) throw new Error()
       cue.addEventListener('ended',()=>{if(context===cueContext) stopCue()},{once:true})
-    } catch {
+    } catch (e) {
       if(context && context!==cueContext) return
       stopCue()
-      error('Не удалось воспроизвести звук входа.')
+      error(e.message || 'Не удалось воспроизвести звук входа.')
     }
   }
   const active=()=>voice.channelId && mic.settings.mode==='ptt' && !voice.muted && !voice.deafened
@@ -144,23 +146,38 @@ export function audioControls(voice,dialog,modal,notify) {
     if(text) text.textContent=message
     else if(message) notify(message)
   }
+  function choose(select,id,missing) {
+    if(id && !Array.from(select.options).some(o=>o.value===id)) select.add(new Option(missing,id))
+    select.value=id || ''
+    select.title=select.selectedOptions[0]?.text || ''
+  }
   async function devices() {
-    const select=byId('micDevice')
-    if(!select) return
+    const input=byId('micDevice'), output=byId('micOutput')
+    if(!input) return
+    const request=++deviceRevision
     try {
-      const inputs=await mic.devices()
-      if(!select.isConnected) return
-      select.replaceChildren(new Option('Системный микрофон',''))
-      let number=0
-      for(const device of inputs) {
-        if(!device.deviceId || device.deviceId==='default') continue
-        number++
-        select.add(new Option(device.label||('Микрофон '+number),device.deviceId))
+      const list=await mic.devices()
+      if(!input.isConnected || request!==deviceRevision) return
+      input.replaceChildren(new Option('Системный микрофон',''))
+      output.replaceChildren(new Option('Системный звук',''))
+      for(const {kind,deviceId,label} of list) {
+        const recording=kind==='audioinput', select=recording?input:output
+        select.add(new Option(label || (recording?'Микрофон ':'Устройство ')+select.length,deviceId))
       }
-      const selected=mic.settings.deviceId
-      if(selected && !Array.from(select.options).some(o=>o.value===selected)) select.add(new Option('Выбранный микрофон недоступен',selected))
-      select.value=selected
-    } catch (e) {error(e.message)}
+      choose(input,mic.settings.deviceId,'Микрофон недоступен')
+      choose(output,mic.outputId,'Вывод недоступен')
+    } catch {if(input.isConnected && request===deviceRevision) error('Не удалось получить список устройств.')}
+  }
+  async function outputDevice(id) {
+    stopCue()
+    error('')
+    const select=byId('micOutput')
+    try {
+      const change=mic.setOutput(id)
+      preview(panel())
+      await change
+    } catch(e) {if(select.isConnected) error(e.message)}
+    finally {if(select.isConnected) draw()}
   }
   function draw() {
     const el=panel()
@@ -182,7 +199,8 @@ export function audioControls(voice,dialog,modal,notify) {
       byId('mic'+id).value=val
       byId('read'+id).textContent=val+(id==='Gain'?' %':' дБ')
     }
-    byId('micDevice').value=s.deviceId
+    choose(byId('micDevice'),s.deviceId,'Микрофон недоступен')
+    if(!mic.routing) choose(byId('micOutput'),mic.outputId,'Вывод недоступен')
     byId('micCues').value=voice.sounds.volume
     byId('readCues').textContent=voice.sounds.volume+' %'
     preview(el)
@@ -197,10 +215,11 @@ export function audioControls(voice,dialog,modal,notify) {
     test.setAttribute('aria-pressed',String(mic.testing))
     test.textContent=mic.missing?(mic.switching?'Подключение…':'Подключить'):mic.testing?'Остановить':'Проверить'
     byId('micDevice').disabled=mic.testing
+    byId('micOutput').disabled=mic.testing || voice.connecting || !!mic.routing
     byId('micOptions').disabled=mic.testing
-    byId('micReset').disabled=mic.testing
+    byId('micReset').disabled=mic.testing || !!mic.routing || voice.connecting
     byId('cuePreview').hidden=Boolean(voice.channelId || voice.connecting)
-    byId('cuePreview').disabled=!voice.sounds.volume
+    byId('cuePreview').disabled=!voice.sounds.volume || !!mic.routing
     byId('micProgress').hidden=phase!=='playing'
     byId('micMeter').hidden=phase==='playing'
     const hint=byId('micHint')
@@ -253,8 +272,13 @@ export function audioControls(voice,dialog,modal,notify) {
   function show() {
     capturing=false
     modal('Микрофон и звук',`<section id="micPanel">
-      <div class="mic-device">${icon('mic',18)}
-        <select id="micDevice" aria-label="Устройство ввода"><option value="">Системный микрофон</option></select>
+      <div class="audio-devices">
+        <div class="mic-device">${icon('mic',18)}
+          <select id="micDevice" aria-label="Устройство ввода"><option value="">Системный микрофон</option></select>
+        </div>
+        <div class="mic-device" ${mic.canRoute?'':'hidden'}>${icon('headphones',18)}
+          <select id="micOutput" aria-label="Устройство вывода"><option value="">Системный звук</option></select>
+        </div>
       </div>
       <div class="mic-monitor"><div class="mic-readout">
           <div><span id="micStatus"></span><span id="micLevel"></span></div>
@@ -308,6 +332,7 @@ export function audioControls(voice,dialog,modal,notify) {
         stopCue()
         voice.setBalance?.(true)
         voice.sounds.setVolume()
+        if(mic.outputId) await outputDevice('')
         await apply({mode:'voice',gain:100,threshold:-45,key:'F8',noise:true,echo:true,agc:false,calibrate:false,deviceId:'',global:false})
       }
       if(button.id==='micTest') {
@@ -326,6 +351,7 @@ export function audioControls(voice,dialog,modal,notify) {
     el.addEventListener('input',e=>{
       const t=e.target
       if(!t.matches('input,select')) return
+      if(t.id==='micOutput') return outputDevice(t.value)
       if(t.id==='micBalance') {
         voice.setBalance?.(t.checked)
         return

@@ -1,7 +1,8 @@
 #dialog:has(#micPanel) {width:min(498px,94vw);padding:20px 24px}
-#micPanel .mic-device {position:relative}
+#micPanel .audio-devices {display:flex;gap:10px}
+#micPanel .mic-device {position:relative;min-width:0;flex:1}
 .mic-device svg {position:absolute;left:12px;top:50%;transform:translateY(-50%);pointer-events:none;color:var(--accent)}
-#micPanel #micDevice {margin:0;width:100%;padding-left:38px}
+#micPanel .mic-device select {margin:0;width:100%;padding-left:37px;font-size:13px}
 #micPanel .mic-monitor {margin:12px 0 3px}
 #micPanel #micHint {margin-bottom:13px}
 #micPanel #micLevel {color:var(--soft)}
@@ -28,6 +29,7 @@
 #micPanel footer .primary {min-height:38px;width:auto;padding:0 18px}
 #micPanel #micReset {margin-left:-10px}
 @media (max-width:510px) {
+  #micPanel .audio-devices {display:grid;grid-template-columns:minmax(0,1fr);gap:7px}
   #dialog:has(#micPanel) {padding:16px}
   .mic-levels,.mic-filters {grid-template-columns:minmax(0,1fr);gap:8px}
   #micPanel .mic-monitor {gap:8px}

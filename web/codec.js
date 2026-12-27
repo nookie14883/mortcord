@@ -66,6 +66,41 @@ function at48k(pcm) {
   return result;
 }
 
+// Downsampling by simply picking samples folds ultrasonic input into speech.
+// A causal windowed-sinc filter needs only ~0.5 ms of history, never a future
+// packet. Cache the fractional phases used by the device (one at 96 kHz).
+function downsampler(size) {
+  const ratio = size / SAMPLES, radius = Math.ceil(12 * ratio);
+  const cutoff = .85 / ratio, phases = [];
+  const input = new Float32Array(size + 2 * radius);
+  function kernel(phase) {
+    const weights = new Float32Array(2 * radius + 1);
+    let sum = 0;
+    for (let k = 0; k < weights.length; k++) {
+      const x = Math.PI * (k - radius - phase / 160);
+      const window = .42 + .5 * Math.cos(x / radius) + .08 * Math.cos(2 * x / radius);
+      sum += weights[k] = window * (x ? Math.sin(cutoff * x) / x : cutoff);
+    }
+    for (let k = 0; k < weights.length; k++) weights[k] /= sum;
+    return weights;
+  }
+  return pcm => {
+    input.set(pcm, 2 * radius);
+    const result = new Float32Array(SAMPLES);
+    for (let i = 0; i < SAMPLES; i++) {
+      const pos = i * size / SAMPLES, start = Math.floor(pos);
+      const phase = Math.round((pos - start) * 160);
+      const weights = phases[phase] ??= kernel(phase);
+      let sum = 0;
+      for (let k = 0; k < weights.length; k++) sum += input[start + k] * weights[k];
+      result[i] = sum;
+    }
+    input.copyWithin(0, size);
+    input.fill(0, 2 * radius);
+    return result;
+  };
+}
+
 // Opus TOC: single frame, mono, exactly 20 ms (SILK, hybrid or CELT).
 function validFrame(toc) {
   const config = toc >> 3;
@@ -77,7 +112,7 @@ export function encodeVoice(context, processedStream, onPacket, onError, epoch =
   const [track] = processedStream.getAudioTracks();
   let closed = false, source, worklet, encoder, packet, count, offset, capturedAt, revision, timestamp = 0;
   const enabled = () => track.enabled && !track.muted && track.readyState === 'live';
-  let lastEpoch = epoch(), wasEnabled = enabled();
+  let lastEpoch = epoch(), wasEnabled = enabled(), downsample;
 
   function close() {
     if (closed) return;
@@ -90,6 +125,7 @@ export function encodeVoice(context, processedStream, onPacket, onError, epoch =
     }
     source?.disconnect();
     if (encoder && encoder.state !== 'closed') encoder.close();
+    downsample = null;
     packet = null;
   }
 
@@ -111,7 +147,10 @@ export function encodeVoice(context, processedStream, onPacket, onError, epoch =
       const fresh = enabled() && revision === epoch() && context.currentTime - capturedAt <= 0.2;
       const bytes = fresh ? packet.slice(0, offset) : null;
       packet = null;
-      if (!bytes) encoder.reset();
+      if (!bytes) {
+        encoder.reset();
+        downsample = null;
+      }
       onPacket(bytes);
     }
   }
@@ -129,12 +168,16 @@ export function encodeVoice(context, processedStream, onPacket, onError, epoch =
     // Drop stale or unfinished audio. Never flush a tail across mute/PTT.
     if (!pcm || !active || interrupted || packet || context.currentTime - time > 0.2) {
       if (encoder.state === 'configured') encoder.reset();
+      downsample = null;
       packet = null;
       onPacket(null);
       return;
     }
     try {
       if (encoder.state === 'unconfigured') encoder.configure(encoderConfig);
+      if (pcm.length > SAMPLES && (!downsample || time - capturedAt > .15)) {
+        downsample = downsampler(pcm.length);
+      }
       capturedAt = time;
       revision = current;
       packet = new Uint8Array(MAX_BYTES);
@@ -142,7 +185,7 @@ export function encodeVoice(context, processedStream, onPacket, onError, epoch =
       count = 0;
       offset = HEADER;
       const data = new AudioData({format:'f32', sampleRate:RATE, numberOfFrames:SAMPLES,
-        numberOfChannels:1, timestamp, data:at48k(pcm)});
+        numberOfChannels:1, timestamp, data:downsample ? downsample(pcm) : at48k(pcm)});
       try { encoder.encode(data); } finally { data.close(); }
     } catch { fail(); }
   }
