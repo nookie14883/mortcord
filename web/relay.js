@@ -58,16 +58,17 @@ function withPrevious(previous, current) {
   return packet;
 }
 
-// Up to three requests can overlap. Let an earlier response catch up before
-// treating a small sequence gap as lost. Never wait across a long silence.
-function drain(route) {
+// The server drains each inbox in ascending request order. Only an older
+// outstanding response for this route can still fill a hole in the audio.
+function drain(route, pending) {
   clearTimeout(route.timer);
   while (route.queue.size) {
     const seq = Math.min(...route.queue.keys());
     const item = route.queue.get(seq);
     const wait = item.until - performance.now();
-    if (wait > 0 && route.last && seq > route.last + 1 && seq <= route.last + 3 && route.queue.size < 3) {
-      route.timer = setTimeout(() => drain(route), Math.ceil(wait));
+    if (wait > 0 && seq > route.last + 1 && (!route.last || seq <= route.last + 3) && route.queue.size < 3 &&
+        [...pending].some(id => id > route.ignoreThrough && id < item.request)) {
+      route.timer = setTimeout(() => drain(route,pending), Math.ceil(wait));
       break;
     }
     route.queue.delete(seq);
@@ -86,7 +87,8 @@ function clearQueue(route) {
 export function createRelay({session, channel, privateKey, context, stream, exchange, onStatus, onPulse, epoch = () => 0}) {
   const routes = new Map();
   const track = stream.getAudioTracks()[0];
-  let encoder, controller, sequence = 0, pending = 0, failures = 0, resume = 0;
+  const pending = new Set();
+  let encoder, controller, sequence = 0, failures = 0, resume = 0, waiting, wake;
   let nextTick = 0, closed = false, healthy = false;
   let settled = 0, lastReply = 0, started = 0, rejected, responseMs;
   let repair, nextRepair = 0;
@@ -95,12 +97,14 @@ export function createRelay({session, channel, privateKey, context, stream, exch
     controller?.abort();
     encoder?.close();
     encoder = controller = null;
+    clearWaiting();
+    pending.clear();
     repair = null;
     rejected = null;
     lastReply = 0;
     responseMs = undefined;
     healthy = false;
-    pending = failures = resume = nextTick = 0;
+    failures = resume = nextTick = 0;
   }
 
   function interrupt(recoverable) {
@@ -114,6 +118,7 @@ export function createRelay({session, channel, privateKey, context, stream, exch
     healthy = false;
     responseMs = undefined;
     settled = sequence;
+    clearWaiting();
     repair = null;
     for (const route of routes.values()) {
       route.ignoreThrough = sequence;
@@ -137,7 +142,7 @@ export function createRelay({session, channel, privateKey, context, stream, exch
     if (!rejected) return checkProgress(performance.now());
     // At most two already issued requests can still confirm a newer packet.
     // No new requests are sent until the rejection has been reconciled.
-    if (pending) return;
+    if (pending.size) return;
     // A listener can leave between a snapshot and an outgoing batch. The
     // server rejects the entire batch. Never repeat a rejected operation.
     const changed = rejected.some(route => !routes.has(route.to));
@@ -157,33 +162,68 @@ export function createRelay({session, channel, privateKey, context, stream, exch
         const offset = 3 + (bytes[1] << 8) + bytes[2];
         if (!route.v4 || bytes.length > 1450 || bytes[3] !== 1 || bytes[offset] !== 1 || offset < 19) return;
         if (seq === route.last + 2 && !route.queue.has(seq - 1)) {
-          route.queue.set(seq - 1, {bytes:bytes.subarray(3, offset), until});
+          route.queue.set(seq - 1, {bytes:bytes.subarray(3, offset), until, request});
         }
         bytes = bytes.subarray(offset);
       }
-      route.queue.set(seq, {bytes, until});
-      drain(route);
+      route.queue.set(seq, {bytes, until, request});
+      drain(route,pending);
     } catch {
       // Не воспроизводить повреждённый пакет, не прерывать остальные пары.
     }
   }
 
   const needsPacket = route => !route.sent && !route.sending;
+  const enabled = () => track.enabled && !track.muted && track.readyState === 'live';
 
-  async function tick(data, silence) {
+  function clearWaiting() {
+    clearTimeout(wake);
+    waiting = wake = null;
+  }
+
+  // A brief RTT spike can occupy all three slots just as the next block
+  // arrives. Keep only that block until a slot opens or the next audio tick.
+  function flush() {
+    if (!waiting) return;
+    const now = performance.now(), frame = waiting;
+    if (!controller || rejected || now < resume || now-frame.time >= 100 ||
+        !enabled() || epoch() !== frame.revision ||
+        frame.targets.some(route => routes.get(route.to) !== route)) return clearWaiting();
+    if (pending.size >= 3) return;
+    if (now < nextTick) {
+      clearTimeout(wake);
+      wake = setTimeout(flush, Math.ceil(nextTick-now));
+      return;
+    }
+    clearWaiting();
+    send(frame.data,false,frame.targets,frame.revision,frame.time);
+  }
+
+  function tick(data, silence) {
     const now = performance.now();
     checkProgress(now);
     onPulse?.();
-    for (const route of routes.values()) if (route.queue.size) drain(route);
-    // Не копим старую речь при плохом соединении или после сна компьютера.
-    if (!controller || rejected || now < resume || now < nextTick || pending >= 3) return;
-    nextTick = now + 55;
-    const seq = ++sequence, {signal} = controller, revision = epoch();
-    const sending = () => data && track.enabled && !track.muted && track.readyState === 'live' && epoch() === revision;
-    const targets = sending() ? [...routes.values()].filter(route => !silence || needsPacket(route)) : [];
+    for (const route of routes.values()) if (route.queue.size) drain(route,pending);
+    clearWaiting();
+    if (!controller || rejected || now < resume) return;
+    const targets = data && enabled() ? [...routes.values()].filter(route => !silence || needsPacket(route)) : [];
+    if (now < nextTick || pending.size >= 3) {
+      if (!silence && targets.length) {
+        waiting = {data,targets,revision:epoch(),time:now};
+        flush();
+      }
+      return;
+    }
+    return send(data,silence,targets,epoch(),now);
+  }
+
+  async function send(data, silence, targets, revision, now) {
+    nextTick = performance.now() + 65; // At most 16 calls per rolling second.
+    const seq = ++sequence, {signal} = controller;
+    const sending = () => data && enabled() && epoch() === revision;
     const previous = repair;
     repair = null;
-    pending++;
+    pending.add(seq);
     try {
       const packets = await Promise.all(targets.map(async route => {
         const {to} = route;
@@ -261,7 +301,11 @@ export function createRelay({session, channel, privateKey, context, stream, exch
       if (failures === 3) offline();
     } finally {
       for (const route of targets) if (route.sending === seq) route.sending = 0;
-      if (!signal.aborted) pending--;
+      if (!signal.aborted) {
+        pending.delete(seq);
+        for (const route of routes.values()) if (route.queue.size) drain(route,pending);
+        flush();
+      }
     }
   }
 
@@ -288,7 +332,7 @@ export function createRelay({session, channel, privateKey, context, stream, exch
         started = performance.now();
         const run = controller = new AbortController();
         encoder = encodeVoice(context, stream, (bytes, silence) => {
-          if (controller === run) tick(bytes, silence);
+          if (controller === run) return tick(bytes, silence);
         }, () => {
           if (controller === run) interrupt(true);
         }, epoch, () => {

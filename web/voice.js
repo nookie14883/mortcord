@@ -121,15 +121,49 @@ export function playoutLoss(peer, discarded, total, networkLoss) {
   return Math.min(100, networkLoss + 100 * missed / total);
 }
 
-// Raise the jitter buffer floor immediately. A single quieter interval is
-// not sufficient evidence to shorten it again on a fluctuating connection.
-export function tuneBuffer(peer,receiver,jitter,loss) {
-  const desired = jitter>=35 || loss>=6 ? 100 : jitter>=15 || loss>=2 ? 55 : 0;
+// Raise the floor quickly, but only go past 100 ms if the previous reserve
+// still left a gap. High round trip time alone is not a reason to wait.
+export function tuneBuffer(peer,receiver,jitter,loss,concealed=0) {
   const current = receiver.jitterBufferTarget || 0;
+  const risk = Math.max(loss,concealed);
+  const desired = current >= 100 && jitter >= 35 && concealed >= 3 ? 140 :
+    jitter>=35 || risk>=6 ? 100 : jitter>=15 || risk>=2 ? 55 : 0;
   if (desired < current && ++peer.stable < 3) return;
   peer.stable = 0;
   if (desired === current) return;
-  receiver.jitterBufferTarget = desired < current && current > 55 ? 55 : desired || null;
+  const lower = current > 100 ? 100 : current > 55 ? 55 : null;
+  receiver.jitterBufferTarget = desired < current ? lower : desired;
+}
+
+// Keep counters from the same RTP interval. A decoder can hide a burst
+// before the next jitter sample. Exclude comfort noise, and never add
+// concealment to network loss: the two can describe the very same gap.
+export function audioWindow(peer,row) {
+  const {ssrc,packetsReceived:rx,packetsLost:lost,jitter,packetsDiscarded,
+    totalSamplesReceived:samples,concealedSamples,silentConcealedSamples=0} = row;
+  if (![rx,lost,jitter].every(Number.isFinite)) return;
+  const voiced = concealedSamples - silentConcealedSamples;
+  const prev = peer.interval;
+  const fresh = !prev || prev.ssrc !== ssrc || rx < prev.rx;
+  if (fresh) {
+    peer.discarded = undefined;
+    peer.stable = 0;
+  }
+  const missing = fresh ? 0 : Math.max(0,lost-prev.lost);
+  const total = fresh ? rx : rx-prev.rx+missing;
+  if (total <= 0) return;
+  peer.interval = {ssrc,rx,lost,samples,voiced};
+  const lossPercent = Math.round(missing * 1000 / total) / 10;
+  const jitterMs = Math.max(0, Math.round(jitter * 1000));
+  if ('jitterBufferTarget' in peer.receiver) {
+    const missed = playoutLoss(peer,packetsDiscarded,total,lossPercent);
+    const played = fresh ? 0 : samples-prev.samples;
+    const hidden = fresh ? 0 : voiced-prev.voiced;
+    const concealed = total>=20 && hidden>0 && hidden<=played ? 100 * hidden / played : 0;
+    try { tuneBuffer(peer,peer.receiver,jitterMs,missed,concealed); }
+    catch { /* Preserve call statistics on receivers without a writable target. */ }
+  }
+  return {lossPercent,jitterMs};
 }
 
 // Optional config object or async provider, evaluated once per explicit join.
@@ -427,10 +461,7 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
       } else if (peer.ready && now - peer.lastFlow > 2300) {
         recheck(peer);
       }
-      if (peer.ready && now >= (peer.nextQuality ?? 0) && input) {
-        peer.nextQuality = now + 3600;
-        quality(peer, input, stats);
-      }
+      if (peer.ready && input) quality(peer, input, stats);
     } catch { /* The media timeout is still armed if the browser cannot report RTP. */ }
     finally {
       peer.measuring = false;
@@ -445,14 +476,9 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
   }
 
   function quality(peer, row, stats) {
-    if (![row.packetsLost, row.packetsReceived, row.jitter].every(Number.isFinite)) return;
-    const received = row.packetsReceived - (peer.received ?? 0);
-    const lost = Math.max(0, row.packetsLost - (peer.lost ?? 0));
-    peer.received = row.packetsReceived;
-    peer.lost = row.packetsLost;
-    if (received + lost <= 0) return;
-    const lossPercent = Math.round(lost * 1000 / (received + lost)) / 10;
-    const jitterMs = Math.max(0, Math.round(row.jitter * 1000));
+    const interval = audioWindow(peer,row);
+    if (!interval) return;
+    const {lossPercent,jitterMs} = interval;
     const transport = stats.get(row.transportId);
     const pair = transport && stats.get(transport.selectedCandidatePairId);
     const rtt = pair?.currentRoundTripTime;
@@ -461,10 +487,6 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
         peer.quality?.roundTripMs !== roundTripMs) {
       peer.quality = {jitterMs, lossPercent, roundTripMs};
       voice.onQualityChange?.();
-    }
-    if ('jitterBufferTarget' in peer.receiver) {
-      const missed = playoutLoss(peer,row.packetsDiscarded,received+lost,lossPercent);
-      tuneBuffer(peer,peer.receiver,jitterMs,missed);
     }
   }
 
@@ -788,7 +810,7 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
     if (peer.ready) {
       peer.ready = false;
       peer.quality = null;
-      peer.nextQuality = 0;
+      peer.interval = null;
       mediaTimeout(peer);
       onChange();
     }
@@ -906,7 +928,7 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
       peer.track = track;
       peer.receiver = receiver;
       peer.lastRx = peer.lastTx = peer.lastTime = peer.lastEmitted = 0;
-      peer.received = peer.lost = peer.discarded = undefined;
+      peer.interval = null;
       track.enabled = !peer.serverMuted && !silentForMe(peer.id);
       track.onmute = () => recheck(peer);
       track.onunmute = () => measure(peer);

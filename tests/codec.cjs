@@ -101,11 +101,17 @@ async function exercise() {
     let ready, seq, failure
     const source = ctx.createBufferSource.bind(ctx)
     ctx.createBufferSource = () => {
-      const node = source(), start = node.start.bind(node)
+      const node = source(), start = node.start.bind(node), stop = node.stop.bind(node)
+      let block
       node.start = t => {
-        starts.push({seq, t, end:t+node.buffer.duration})
+        block = {seq, t, end:t+node.buffer.duration}
+        starts.push(block)
         start(t)
         ready()
+      }
+      node.stop = t => {
+        block.stop = t
+        stop(t)
       }
       return node
     }
@@ -116,7 +122,12 @@ async function exercise() {
     let due = 0
     for (let i=0;i<(reset ? 3 : count);i++) {
       if (missing.includes(i)) continue
-      const delay = unstable && i>=16 && i<88 ? delivery[(i-16)%delivery.length] : 0
+      let delay = 0
+      if (unstable && i>=16 && i<88) {
+        if (unstable==='spikes') delay = i%18===0 ? 162 : 0
+        else if (unstable==='bursts') delay = i%25===0 ? 212 : 0
+        else delay = delivery[(i-16)%delivery.length]
+      }
       due = Math.max(due, 20+100*i+delay)
       if (!schedule.has(due)) schedule.set(due,[])
       schedule.get(due).push(i)
@@ -163,7 +174,11 @@ async function exercise() {
       const expected = [...schedule.values()].flat()
       check(starts.length===expected.length && starts.every((s,i)=>s.seq===expected[i]+1),
         'Воспроизводить только доставленные пакеты, каждый ровно один раз')
-      const gaps = starts.slice(1).map((s,i)=>Math.max(0,Math.round((s.t-starts[i].end)*1000)))
+      check(starts.every(s=>s.stop===s.end),'Граница блока при пересчёте частоты')
+      const gaps = starts.slice(1).map((s,i)=>{
+        if (unstable==='spikes' && s.seq-starts[i].seq>2) return 0 // пауза говорящего
+        return Math.max(0,Math.round((s.t-starts[i].end)*1000))
+      })
       let step=0, quiet=0, longest=0
       for (let i=1;i<raw.length;i++) step=Math.max(step,Math.abs(raw[i]-raw[i-1]))
       for (let i=Math.ceil((starts[0].t+.1)*rate);i<(starts.at(-1).end-.1)*rate;i++) {
@@ -231,6 +246,16 @@ async function exercise() {
     }
     // Потери с неравными интервалами, включая потерю перед поздней пачкой.
     rows.push(await render(rate,packets,true,false,false,[20,37,75,92]))
+    // В конце серии коротких фраз буфер должен вернуться к обычной глубине.
+    for (const pause of [[],[28,29,30,31],[79,80,81,92,93,94,105,106,107]]) {
+      const spikes = await render(rate,packets,'spikes',false,false,pause)
+      check(spikes.gaps<=1 && spikes.gapMs<=135 && spikes.step<.06, 'Скачки задержки '+JSON.stringify(spikes))
+      check(spikes.firstMs<=55 && spikes.peakMs<=190 && spikes.lastMs<=85,
+        'Медленное восстановление после скачков '+JSON.stringify(spikes))
+    }
+    const bursts = await render(rate,packets,'bursts')
+    check(bursts.gapMs<=200 && bursts.peakMs<=240 && bursts.lastMs<=100 && bursts.step<.06,
+      'Повторные задержки более 200 мс '+JSON.stringify(bursts))
     await render(rate,packets,false,true)
     await burst(rate,packets)
   }

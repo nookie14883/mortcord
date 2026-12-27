@@ -240,16 +240,17 @@ export function decodeVoice(context, onError, onPlayed) {
   const node = context.createGain();
   const playing = new Set(), pending = [];
   let decoder, closed = false, timestamp = 0, end = 0;
-  let lastPacket = 0, nominal = 0, jitter = 0, played = false, deadline;
+  let lastPacket = 0, nominal = 0, jitter = 0, holdUntil = 0;
+  let extended = false, played = false, deadline;
 
   function reset() {
     clearTimeout(deadline);
     deadline = undefined;
-    played = false;
+    played = extended = false;
     if (decoder && decoder.state !== 'closed') decoder.close();
     decoder = null;
     pending.length = 0;
-    end = lastPacket = nominal = jitter = 0;
+    end = lastPacket = nominal = jitter = holdUntil = 0;
     node.gain.cancelScheduledValues(0);
     node.gain.value = 0;
     for (const source of playing) {
@@ -282,7 +283,7 @@ export function decodeVoice(context, onError, onPlayed) {
       if (++block.count !== COUNT) return;
       pending.shift();
       const now = context.currentTime;
-      const start = end > now ? end : now + (block.resume ? .010 : .045);
+      const start = end > now ? end : now + (block.resume ? .010 : block.lead);
       const missed = block.resume && !block.contiguous;
       const samples = adjustPlayout(block.samples, block.target - (start - block.nominal), missed);
       const buffer = context.createBuffer(1, samples.length, RATE);
@@ -310,6 +311,9 @@ export function decodeVoice(context, onError, onPlayed) {
       node.gain.setValueAtTime(1, end - .003);
       node.gain.linearRampToValueAtTime(0, end);
       source.start(start);
+      // Match the next start exactly. At 44.1 kHz resampling can otherwise
+      // overlap the two 48 kHz buffers for a single output sample.
+      source.stop(end);
     } catch { fail(); }
     finally { data.close(); }
   }
@@ -336,10 +340,27 @@ export function decodeVoice(context, onError, onPlayed) {
     // but fade across the break. Only received audio is scheduled.
     const distance = seq - lastPacket;
     const resume = lastPacket > 0 && (distance === 1 || distance === 2) && now - nominal < .4;
+    const recent = lastPacket > 0 && distance > 0 && distance <= 16 && now - nominal <= 1.8;
+    const excess = recent ? Math.max(0, now - nominal - distance * .1005) : 0;
     const contiguous = resume && distance === 1;
     nominal = resume ? Math.min(now, nominal + distance * .1005) : now;
-    jitter = resume ? Math.max(now - nominal, jitter * .94) : 0;
-    const target = Math.min(.16, .045 + jitter * 1.25);
+    // Keep a peak across short pauses and recurring bursts, then decay
+    // quickly once the path settles. Never carry audio across a reset.
+    const late = now - nominal;
+    if (late >= jitter * .9) {
+      holdUntil = now + (late > .18 ? 2.45 : 1.5);
+      extended = false;
+    } else if (!resume && !extended) {
+      // Extend once per peak. A series of short phrases must not keep
+      // renewing a large reserve after the connection has recovered.
+      holdUntil = now + 1.5;
+      extended = true;
+    }
+    jitter = recent ? Math.min(.22, Math.max(late, now <= holdUntil ? jitter : jitter * .78)) : 0;
+    const ceiling = Math.min(.22, Math.max(.17, jitter + .012));
+    const target = Math.min(ceiling, .045 + jitter * 1.25);
+    // Credit time already spent waiting for the first packet of a phrase.
+    const lead = Math.min(.140, Math.max(.010, target - excess));
     lastPacket = seq;
     try {
       if (!decoder) {
@@ -352,7 +373,7 @@ export function decodeVoice(context, onError, onPlayed) {
         // packet arrives, a wedged decoder must not stay pending forever.
         if (onPlayed) deadline = setTimeout(fail, 2500);
       }
-      pending.push({timestamp, count:0, contiguous, resume, nominal, target, samples:new Float32Array(SAMPLES)});
+      pending.push({timestamp, count:0, contiguous, resume, nominal, target, lead, samples:new Float32Array(SAMPLES)});
       for (const data of frames) {
         decoder.decode(new EncodedAudioChunk({type:'key', timestamp, duration:FRAME_US, data}));
         timestamp += FRAME_US;

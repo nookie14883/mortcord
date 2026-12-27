@@ -641,6 +641,39 @@ async function checkBuffer(page) {
     })
   })
   assert.deepEqual(steps,[null,100,100,100,100,100,55,55,55,null])
+
+  const bursts=await page.evaluate(async () => {
+    const {audioWindow}=await import('/voice.js')
+    const peer={receiver:{jitterBufferTarget:null}}
+    const row={ssrc:1,packetsReceived:0,packetsLost:0,packetsDiscarded:0,totalSamplesReceived:0,
+      concealedSamples:0,silentConcealedSamples:0}
+    function sample(jitter=3,concealed=0,silent=0,lost=0) {
+      row.jitter=jitter/1000
+      row.packetsReceived+=100-lost
+      row.packetsLost+=lost
+      row.totalSamplesReceived+=96000
+      row.concealedSamples+=960*concealed
+      row.silentConcealedSamples+=960*silent
+      const {lossPercent}=audioWindow(peer,row)
+      return [peer.receiver.jitterBufferTarget,lossPercent]
+    }
+    // Equal amounts of lost and concealed audio describe one event.
+    // A silent pause, counter reset or new source must not look like a spike.
+    const results=[sample(3,8),sample(3,8,8),sample(3,4,0,4),sample(3,8),sample(41,4),sample(72,10)]
+    for(let i=0;i<9;i++) results.push(sample())
+    row.ssrc++
+    results.push(sample(3,9,0,10))
+    row.packetsReceived=0
+    results.push(sample(3,8,0,8))
+    delete row.concealedSamples
+    results.push(sample(20))
+    return results
+  })
+  assert.deepEqual(bursts,[
+    [null,0],[null,0],[55,4],[100,0],[140,0],[140,0],
+    [140,0],[140,0],[100,0],[100,0],[100,0],[55,0],[55,0],[55,0],[null,0],
+    [null,0],[null,0],[55,0]
+  ])
 }
 
 async function checkListenOnly(page,room) {
@@ -951,6 +984,10 @@ async function main() {
     })
     await health.locator('[data-state=weak] small').filter({hasText:'Джиттер 77 мс'}).waitFor()
     assert.match(await health.locator('small').innerText(),/Пинг 128 мс/)
+    assert.ok(await owner.evaluate(()=>{
+      const mic=call.getReceivers().find(r=>r.track.kind==='audio')
+      return !('jitterBufferTarget' in mic) || mic.jitterBufferTarget>=100
+    }),'Подстройка приёмника WebRTC при джиттере')
     assert.ok(await owner.evaluate(()=>{
       delete call.getStats
       return controlsBefore===document.querySelector('#call .controls') &&
