@@ -67,8 +67,27 @@ async function check(rate) {
   const sudden=await render([[phrase,1,187,2,.21,Math.PI/2]])
   const late=await render([[t=>t<115/rate ? 0 : .98,1,187,2,.21,Math.PI/2-2*Math.PI*187*115/rate]])
   const silenced=await render([[phrase]],true,1.1)
+  // One short click, two syllables separated by a breath, then silence.
+  // The detector must release even after every input has disconnected.
+  const ctx=new OfflineAudioContext(1,rate*2,rate)
+  const mix=await playback(ctx,false), transitions=[]
+  const source=ctx.createBufferSource(), gain=ctx.createGain()
+  source.buffer=ctx.createBuffer(1,rate,rate)
+  const wave=source.buffer.getChannelData(0)
+  wave[Math.round(.1*rate)]=.8
+  for(let i=0;i<rate;i++){
+    const t=i/rate
+    wave[i]+=(t>.42 && t<.55 || t>.73 ? .08 : .001)*Math.sin(2*Math.PI*180*t)
+  }
+  source.connect(gain)
+  mix.connect(gain,1)
+  mix.observe(value=>transitions.push(value))
+  source.start()
+  await ctx.startRendering()
+  await new Promise(resolve=>setTimeout(resolve,30))
+  mix.close()
   URL.revokeObjectURL(url)
-  return {quiet:quiet.rms,loud:loud.rms,normal:normal.rms,oldQuiet:oldQuiet.rms,oldLoud:oldLoud.rms,
+  return {transitions,quiet:quiet.rms,loud:loud.rms,normal:normal.rms,oldQuiet:oldQuiet.rms,oldLoud:oldLoud.rms,
     manual:half.rms/quiet.rms, neutral:neutral.rms,noise:noise.rms,fan:fan.rms,mute:mute.peak,chorus,limit,
     shout,join,halfShout,twiceShout,sudden,late,silenced,clean:normal.error}
 }
@@ -98,6 +117,7 @@ async function main(){
         'подключение: пик',r.join.peak.toFixed(3),'шаг',r.join.slope.toFixed(3))
       console.log('Шаг при резком переходе', r.sudden.slope.toFixed(3), 'поздний вход',r.late.slope.toFixed(3),'чистый',r.clean)
       assert.equal(r.clean,0)
+      assert.deepEqual(r.transitions,[true,false])
       assert.equal(r.silenced.tail,0)
       for(const row of [r.shout,r.join,r.sudden,r.late]){
         assert.ok(row.peak<=.301 && row.floor>.08 && row.slope<.05)

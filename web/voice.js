@@ -129,11 +129,18 @@ export function tuneBuffer(peer,receiver,jitter,loss,concealed=0,gapMs=0) {
   const burst = gapMs >= 20;
   const desired = current >= 100 && (burst || (jitter >= 35 && concealed >= 3)) ? 140 :
     burst || jitter>=35 || risk>=6 ? 100 : jitter>=15 || risk>=2 ? 55 : 0;
-  if (desired < current && ++peer.stable < 3) return;
+  // Keep a little more reserve for a second burst. After three clean
+  // intervals keep easing down each poll until the browser takes over.
+  if (desired < current) {
+    peer.clean = jitter <= 5 && risk === 0 ? (peer.clean || 0) + 1 : 0;
+    if (++peer.stable < 3 && peer.clean < 3) return;
+    receiver.jitterBufferTarget = current > 100 ? 100 :
+      current > 80 && peer.clean >= 3 ? 80 : current > 55 ? 55 : null;
+  } else {
+    peer.clean = 0;
+    if (desired !== current) receiver.jitterBufferTarget = desired;
+  }
   peer.stable = 0;
-  if (desired === current) return;
-  const lower = current > 100 ? 100 : current > 55 ? 55 : null;
-  receiver.jitterBufferTarget = desired < current ? lower : desired;
 }
 
 // Keep counters from the same RTP interval. A decoder can hide a burst
@@ -149,7 +156,7 @@ export function audioWindow(peer,row) {
   const fresh = !prev || prev.ssrc !== ssrc || rx < prev.rx;
   if (fresh) {
     peer.discarded = undefined;
-    peer.stable = 0;
+    peer.stable = peer.clean = 0;
   }
   const missing = fresh ? 0 : Math.max(0,lost-prev.lost);
   const total = fresh ? rx : rx-prev.rx+missing;
@@ -161,14 +168,16 @@ export function audioWindow(peer,row) {
     const missed = playoutLoss(peer,packetsDiscarded,total,lossPercent);
     const played = fresh ? 0 : samples-prev.samples;
     const hidden = fresh ? 0 : voiced-prev.voiced;
-    const concealed = total>=20 && hidden>0 && hidden<=played ? 100 * hidden / played : 0;
+    const concealed = hidden>0 && hidden<=played ? 100 * hidden / played : 0;
     // A continuous gap of one Opus frame can be just 1% of a poll.
     // Estimate duration per event without assuming a sample rate. Extra
     // buffering can help late speech, not packets that never arrived.
     const count = events - prev?.events, elapsed = timestamp - prev?.timestamp;
     const gapMs = !missing && count > 0 && elapsed > 0 && elapsed <= 6000
       ? elapsed * concealed / (100 * count) : 0;
-    try { tuneBuffer(peer,peer.receiver,jitterMs,missed,concealed,gapMs); }
+    // Keep diagnostics live on short startup and recovery probes without
+    // holding extra delay for seconds based on a handful of packets.
+    try { if (total >= 20) tuneBuffer(peer,peer.receiver,jitterMs,missed,concealed,gapMs); }
     catch { /* Preserve call statistics on receivers without a writable target. */ }
   }
   return {lossPercent,jitterMs};
@@ -691,6 +700,7 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
     videoRelay?.close();
     videoRelay = null;
     for (const id of peers.keys()) closePeer(id);
+    streamAudio.monitor(null);
     mixer?.close();
     mixer = null;
     relay?.close();
@@ -754,6 +764,7 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
       const output = await playback(capture.context,balance).catch(() => null);
       if (attempt !== generation) return output?.close();
       mixer = output;
+      streamAudio.monitor(mixer);
       stream = processed;
       watchdog();
       codecs = keys && videoEnabled === true ? videoCodecs() : null;

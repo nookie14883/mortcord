@@ -43,19 +43,36 @@ export function viewerControls(dialog, tile, voice, move, pin, room, name) {
   heading.querySelector('strong').textContent = room || 'Голосовой канал';
   heading.querySelector('b').textContent = name;
   dialog.append(heading);
+  let fill;
   if (channel) {
-    const fill = button('expand',dialog.classList.contains('fill')?'Показать каналы':'На всё окно',()=>{
+    fill = button('expand',dialog.classList.contains('fill')?'Показать каналы (F)':'На всё окно (F)',()=>{
       const active = dialog.classList.toggle('fill');
       fill.setAttribute('aria-pressed',String(active));
-      fill.title = active ? 'Показать каналы' : 'На всё окно';
+      fill.title = active ? 'Показать каналы (F)' : 'На всё окно (F)';
       fill.setAttribute('aria-label',fill.title);
       resize();
     });
     fill.className='view-fill';
+    fill.setAttribute('aria-keyshortcuts','F');
     fill.setAttribute('aria-pressed',String(dialog.classList.contains('fill')));
   }
   const speaker = remote && Number.isSafeInteger(tile.id) && tile.id > 0
     ? personalVolume(tile.id) : null;
+  let feedback, feedbackTimer;
+  function streamLevel(delta) {
+    const level=tile.changeStreamSound?.(delta);
+    if (!level) return false;
+    if (!feedback) {
+      feedback=document.createElement('output');
+      feedback.className='view-feedback';
+      dialog.append(feedback);
+    }
+    feedback.hidden=false;
+    feedback.textContent='Звук трансляции · '+level;
+    clearTimeout(feedbackTimer);
+    feedbackTimer=setTimeout(()=>feedback.hidden=true,1050);
+    return true;
+  }
 
   // Keep the author's level separate from the headphones, which control the whole call.
   function personalVolume(id) {
@@ -278,9 +295,15 @@ export function viewerControls(dialog, tile, voice, move, pin, room, name) {
   listen(dialog,'keydown',e=>{
     e.stopPropagation();
     wake();
-    if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || e.target.type==='range') return;
+    if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || e.isComposing || e.target.matches('input')) return;
     if (channel && e.key==='Escape') dialog.close();
-    else if (e.key==='+' || e.key==='=') zoom(1);
+    else if (!e.shiftKey && e.code==='KeyF' && fill?.offsetWidth && !compact()) {
+      if (!e.repeat) fill.click();
+    } else if (!e.shiftKey && e.code==='KeyM' && tile.changeStreamSound) {
+      if (!e.repeat && !streamLevel(0)) return;
+    } else if (!step && !e.shiftKey && (e.key==='ArrowUp' || e.key==='ArrowDown')) {
+      if (!streamLevel(e.key==='ArrowUp' ? 5 : -5)) return;
+    } else if (e.key==='+' || e.key==='=') zoom(1);
     else if (e.key==='-') zoom(-1);
     else if (e.key==='0') zoom(-step);
     else if (!step && !next.hidden && (e.key==='ArrowLeft' || e.key==='ArrowRight'))
@@ -303,6 +326,8 @@ export function viewerControls(dialog, tile, voice, move, pin, room, name) {
       cancelAnimationFrame(frame);
       clearTimeout(timer);
       clearTimeout(statsTimer);
+      clearTimeout(feedbackTimer);
+      feedback?.remove();
       events.abort();
       speaker?.destroy();
       for (const control of [tools,close,previous,next,heading]) control.remove();

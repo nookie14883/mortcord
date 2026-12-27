@@ -470,6 +470,7 @@ async function soloScreen(host,viewer) {
     await host.locator('.video-self .video-caption').filter({hasText:'Ждём зрителя'}).waitFor()
   }
   await start([480,30])
+  assert.ok(await host.locator('.video-self[data-waiting]').isVisible())
   await preview(host,'solo-screen')
   await host.click('.video-self .video-settings')
   await host.locator('#screenOptions input[name=height][value="1080"]').waitFor({state:'attached'})
@@ -482,6 +483,7 @@ async function soloScreen(host,viewer) {
   await lobby(viewer)
   await Promise.all([liveAudio(host),liveAudio(viewer),frame(viewer,'screen')])
   assert.doesNotMatch(await host.innerText('.video-self .video-caption'),/Ждём зрителя/)
+  assert.equal(await host.locator('.video-self[data-waiting]').count(),0)
   assert.equal(await host.evaluate(()=>prompts.length),count,'Вход зрителя повторно запросил захват')
   assert.ok(await host.evaluate(()=>videoTestPc.getSenders().some(s=>
     s.track===sources.at(-1) && s.getParameters().encodings[0].maxBitrate<=1800000)))

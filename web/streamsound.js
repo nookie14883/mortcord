@@ -3,6 +3,7 @@
 import {connectSound} from './native-media.js';
 import {streamEncoder,streamDecoder} from './streamcodec.js';
 import {icon} from './icons.js';
+import {volumeStep} from './audio.js';
 
 export function streamSound(peers, getContext, deaf, prefix, notify) {
   const levels = new Map();
@@ -17,6 +18,45 @@ export function streamSound(peers, getContext, deaf, prefix, notify) {
     return levels.get(id);
   }
   const volume = id=>entry(id).level;
+  const duckKey = prefix+'streamDuck';
+  let mixer, duck=false, talking=false, watching=false;
+  try {duck = localStorage.getItem(duckKey)==='1';} catch {}
+  function applyVolume(peer, automatic=false) {
+    const out=peer.streamOut;
+    if (!out) return;
+    const level=volume(peer.id)*(talking ? .4 : 1);
+    if (out.level===level) return;
+    const param=out.gain.gain;
+    if (out.level==null) param.value=level/100;
+    else param.setTargetAtTime(level/100,out.gain.context.currentTime,automatic ? (talking ? .025 : .16) : .008);
+    out.level=level;
+  }
+  function speech(value) {
+    if (value===null) {monitor(null);return;}
+    talking=value;
+    for (const peer of peers.values()) applyVolume(peer,true);
+  }
+  function watch() {
+    const enable=!!mixer && duck && [...peers.values()].some(p=>p.streamOut);
+    if (enable===watching) return;
+    watching=enable;
+    if (!enable && talking) speech(false);
+    mixer?.observe(enable ? speech : null);
+  }
+  function monitor(output) {
+    mixer=output;
+    watch();
+    for (const peer of peers.values()) peer.streamUI?.();
+  }
+  function setDuck(on) {
+    duck=on;
+    try {
+      if (duck) localStorage.setItem(duckKey,'1');
+      else localStorage.removeItem(duckKey);
+    } catch { notify('Не удалось сохранить настройку приглушения.'); }
+    watch();
+    for (const peer of peers.values()) peer.streamUI?.();
+  }
   const allowed = peer=>peer.v7 && peer.streamAudio && peer.videoKind==='screen' &&
     !peer.serverMuted && !peer.failed && !peer.retryAt && peers.get(peer.id)===peer;
   function setVolume(id,value,save=false) {
@@ -42,6 +82,7 @@ export function streamSound(peers, getContext, deaf, prefix, notify) {
     out.decoder?.close();
     out.gain.disconnect();
     peer.streamOut=null;
+    watch();
   }
   function sync(peer) {
     peer.streamUI?.();
@@ -66,13 +107,9 @@ export function streamSound(peers, getContext, deaf, prefix, notify) {
         out.player.srcObject=media;
         out.player.play().catch(()=>{});
       }
+      watch();
     }
-    const level=volume(peer.id);
-    if (out.level!==level) {
-      if (out.level==null) out.gain.gain.value=level/100;
-      else out.gain.gain.setTargetAtTime(level/100,context.currentTime,.008);
-      out.level=level;
-    }
+    applyVolume(peer);
   }
   function packet(peer,bytes) {
     if (!peer.route || !allowed(peer) || deaf() || !volume(peer.id)) return;
@@ -153,6 +190,7 @@ export function streamSound(peers, getContext, deaf, prefix, notify) {
     } catch {error();}
   }
   return {volume,setVolume,previous:id=>entry(id).previous,sync,release,send,stop,packet,
+    monitor,setDuck,get duck(){return mixer ? duck : null;},
     take:limit=>active?.encoder?.take(Math.min(limit,2560))};
 }
 
@@ -165,19 +203,25 @@ export function streamControl(tile,peer,sound) {
   box.innerHTML=`<button type="button" class="stream-toggle"></button>
     <div class="stream-panel" hidden><label>Звук трансляции
     <input type="range" min="0" max="200" step="1" aria-label="Громкость трансляции"></label>
-    <button type="button" title="Вернуть 100%" aria-label="Вернуть громкость трансляции на 100%"></button></div>`;
+    <button type="button" title="Вернуть 100%" aria-label="Вернуть громкость трансляции на 100%"></button>
+    <label class="stream-duck" title="Приглушать звук всех трансляций, пока говорят собеседники">
+      Тише при разговоре<input type="checkbox" role="switch" autocomplete="off"></label></div>`;
   const button=box.firstElementChild, panel=box.lastElementChild;
-  const range=panel.querySelector('input'), percent=panel.lastElementChild;
+  const range=panel.querySelector('input'), percent=panel.querySelector('button');
+  const duck=panel.querySelector('input[type=checkbox]');
+  duck.onchange=()=>sound.setDuck(duck.checked);
   function sync() {
     box.hidden=!(peer.v7 && peer.streamAudio && peer.videoKind==='screen' && !peer.serverMuted);
     if (box.hidden) {panel.hidden=true;return;}
+    duck.parentElement.hidden=sound.duck===null;
+    duck.checked=!!sound.duck;
     const value=sound.volume(peer.id);
     if (range.dataset.level===String(value)) return;
     range.dataset.level=range.value=value;
     range.setAttribute('aria-valuetext',value+'%');
     percent.textContent=value+'%';
     button.innerHTML=icon(value?'volume':'volumeOff',17);
-    button.title='Звук трансляции · '+value+'%';
+    button.title='Звук трансляции · '+value+'% · Колесо для громкости · M при просмотре';
     button.setAttribute('aria-label',value?'Заглушить трансляцию':'Вернуть звук трансляции');
     button.setAttribute('aria-pressed',String(!value));
   }
@@ -186,20 +230,35 @@ export function streamControl(tile,peer,sound) {
   percent.onclick=()=>set(100);
   range.oninput=()=>set(+range.value,false);
   range.onchange=()=>set(+range.value);
-  box.onwheel=e=>{e.preventDefault();e.stopPropagation();set(sound.volume(peer.id)-Math.sign(e.deltaY)*5);};
+  box.onwheel=e=>{
+    const step=volumeStep(e,box);
+    e.stopPropagation();
+    if (step) set(sound.volume(peer.id)+step);
+  };
   box.onpointerenter=box.onfocusin=()=>{panel.hidden=false;};
   box.onpointerleave=()=>{if (!box.contains(document.activeElement)) panel.hidden=true;};
   box.onfocusout=e=>{if (!box.contains(e.relatedTarget)) panel.hidden=true;};
   box.onkeydown=e=>{
-    e.stopPropagation();
-    if(e.key==='Escape'){e.preventDefault();button.focus();panel.hidden=true;}
+    if(e.key==='Escape' && !panel.hidden){
+      e.preventDefault();
+      e.stopPropagation();
+      button.focus();
+      panel.hidden=true;
+    }
   };
   box.oncontextmenu=e=>{e.preventDefault();e.stopPropagation();panel.hidden=false;range.focus();};
   peer.streamUI=sync;
+  tile.changeStreamSound=step=>{
+    if (box.hidden) return;
+    if (step) set(sound.volume(peer.id)+step);
+    else button.click();
+    return sound.volume(peer.id)+'%';
+  };
   tile.root.append(box);
   tile.releaseVolume=()=>{
     if(peer.streamUI===sync) peer.streamUI=null;
     box.remove();
+    tile.changeStreamSound=null;
     tile.streamPeer=null;
   };
   sync();

@@ -99,11 +99,39 @@ function unpack(bytes) {
   return {frames,id:new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength).getUint32(0)};
 }
 
+// Recover only the extra delay from an underrun. Join similar waveforms
+// at the same sample on both channels instead of changing playback pitch.
+function shorten(buffer, spare) {
+  const width = 288, limit = Math.floor(Math.min(spare*RATE, buffer.length*.035, 288));
+  if (limit < 80) return 0;
+  const left = buffer.getChannelData(0), right = buffer.getChannelData(1);
+  const start = (buffer.length-width-limit) >> 1;
+  let best = .5, skip = 0;
+  for (let shift = Math.max(80,limit >> 1); shift <= limit; shift++) {
+    let error = 0, power = 1e-8;
+    for (let i=start; i<start+width; i+=3) {
+      const a = left[i], b = left[i+shift], c = right[i], d = right[i+shift];
+      error += (a-b)**2 + (c-d)**2;
+      power += a*a + b*b + c*c + d*d;
+    }
+    const cost = error/power + (limit-shift)*.0001;
+    if (cost < best) { best = cost; skip = shift; }
+  }
+  if (!skip) return 0;
+  for (const samples of [left,right]) {
+    for (let i=start; i<start+width; i++) {
+      samples[i] += (samples[i+skip]-samples[i]) * ((i-start)/width);
+    }
+    samples.copyWithin(start+width,start+width+skip);
+  }
+  return skip/RATE;
+}
+
 export function streamDecoder(context, destination, fail) {
   const gate = context.createGain();
   gate.connect(destination);
   const pending = [], playing = new Set();
-  let codec, closed = false, timestamp = 0, queued = 0, end = 0, next, cushion = .08;
+  let codec, closed = false, timestamp = 0, queued = 0, end = 0, next, extra = 0;
   function close() {
     if (closed) return;
     closed = true;
@@ -124,12 +152,15 @@ export function streamDecoder(context, destination, fail) {
   }
   function play({buffer,id}) {
     const now = context.currentTime;
-    const contiguous = next === id && end > now+.005;
-    // Keep a small lead across the 102 ms relay polls. Refill after an
-    // underrun, but never schedule missing packets or replay stale samples.
-    if (end && end <= now && now-end < .3) cushion = Math.min(.14,cushion+.02);
-    else cushion = Math.max(.08,cushion-.001);
-    const start = end > now+.005 ? end : now+cushion;
+    const ahead = end > now+.005, recent = end && now-end < .3;
+    const contiguous = next === id && ahead;
+    // A late batch has already used up the startup lead. Resume promptly,
+    // then remove the delay gradually only once the network catches up.
+    const start = ahead ? end : now + (recent ? .010 : .08);
+    if (!recent || next !== id) extra = 0;
+    else if (!ahead) extra = Math.min(.2,extra+start-end);
+    const cut = shorten(buffer,Math.min(extra,start-now-.08));
+    extra -= cut;
     const source = context.createBufferSource();
     source.buffer = buffer;
     source.connect(gate);
@@ -140,11 +171,12 @@ export function streamDecoder(context, destination, fail) {
       gate.gain.setValueAtTime(0,start);
       gate.gain.linearRampToValueAtTime(1,start+.003);
     }
-    end = start+buffer.duration;
+    end = start+buffer.duration-cut;
     next = (id+buffer.length/FRAME)>>>0;
     gate.gain.setValueAtTime(1,end-.003);
     gate.gain.linearRampToValueAtTime(0,end);
     source.start(start);
+    if (cut) source.stop(end);
   }
   function output(data) {
     try {

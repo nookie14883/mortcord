@@ -308,7 +308,8 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
       tile.dialog = dialog;
       tile.root.before(marker);
       dialog.setAttribute('aria-label',tile.caption.textContent);
-      tile.view.title = 'Двойной щелчок или Enter — 2× / 100% · Колесо — масштаб · Esc — свернуть';
+      tile.view.title = 'Двойной щелчок или Enter — 2× / 100% · Колесо — масштаб · Esc — свернуть' +
+        (tile.changeStreamSound && !tile.root.querySelector('.stream-volume')?.hidden ? '\nЗвук трансляции · ↑ ↓ при 100% · M — выключить или вернуть' : '');
       dialog.append(tile.root);
       controls = focused = viewerControls(dialog,tile,context().voice,move,host && pin,api.room(),api.name(tile.id));
       controls.sync();
@@ -358,6 +359,7 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
 
   function updateFold(tile) {
     const {fold, folded} = tile;
+    tile.root.toggleAttribute('data-waiting',sharing.waiting);
     const status = sharing.editing === 'source' ? 'Выбор окна…' : sharing.paused ? 'Показ на паузе' :
       sharing.waiting ? 'Ждём зрителя' : sharing.kind === 'screen' ? 'Идёт показ экрана' : 'Камера включена';
     fold.title = folded ? status+' · Показать превью' : 'Свернуть превью без остановки видео';

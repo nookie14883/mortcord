@@ -16,7 +16,7 @@ assert.equal(path.dirname(target), root)
 assert.equal(path.dirname(exe), path.join(target, 'debug'))
 const host = 'http://127.0.0.1:4141'
 const api = 'http://127.0.0.1:47831/mortcord/v1'
-const version = '0.50.0'
+const version = '0.51.0'
 const hash = text => createHash('sha256').update(text, 'ascii').digest('hex')
 const random = size => randomBytes(size).toString('hex')
 // Тот же порядок, что у STYLES в src/http.rs.
@@ -68,6 +68,19 @@ function fakeClipboard() {
 }
 
 function localVoice() {
+  // AudioWorklet загружает модули в обход перехвата Playwright. Передаём
+  // исходники из тестовой страницы, чтобы не зависеть от запущенного EXE.
+  const load=Worklet.prototype.addModule
+  Worklet.prototype.addModule=async function(url,...args) {
+    const file=new URL(url,location.href)
+    if(file.origin!==location.origin || !['/mic.js','/playback.js','/codec.js'].includes(file.pathname))
+      throw new Error('Неизвестный модуль звука')
+    const response=await fetch(file)
+    if(!response.ok) throw new Error('Модуль звука недоступен')
+    const local=URL.createObjectURL(await response.blob())
+    try {await load.call(this,local,...args)}
+    finally {URL.revokeObjectURL(local)}
+  }
   // Не запускаем ICE и STUN. Реальный звук идёт через локальный резервный API.
   window.RTCPeerConnection=class extends window.RTCPeerConnection {
     constructor() {super({iceServers:[],iceTransportPolicy:'relay'})}

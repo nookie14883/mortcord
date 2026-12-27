@@ -167,7 +167,7 @@ body:has(.video-focus.in-channel[open]) #app :is(main,#people) {visibility:hidde
   }
   .video-focus.in-channel:has(.video-tile:not(.video-self)) .view-channel {left:63px;max-width:calc(100% - 192px)}
   .view-channel b,.view-channel svg {font-weight:500;color:#cecedd}
-  .video-focus.in-channel:has(.video-tile:is(.paused,.selecting,[data-kind=camera])) .view-channel span {display:none}
+  .video-focus.in-channel:has(.video-tile:is(.paused,.selecting,[data-kind=camera],[data-waiting])) .view-channel span {display:none}
   .video-focus.in-channel:not(.compact,.fill) .video-tile .video-caption {
     inset:auto auto 88px 18px;max-width:calc(100% - 36px);
   }
@@ -200,6 +200,17 @@ body:has(.video-focus.in-channel[open]) #app :is(main,#people) {visibility:hidde
   width:auto;height:40px;padding-inline:16px;border-radius:12px;
 }
 .video-focus .paused .video-pause::after {content:attr(aria-label);font-weight:600;white-space:nowrap}
+@media (min-width:860px) {
+  .video-focus.in-channel:not(.compact,.fill) .paused .video-actions .video-pause {
+    left:calc((100dvw + var(--nav) + var(--side)) / 2);
+  }
+}
+.view-feedback {
+  position:absolute;left:50%;bottom:clamp(54px,18dvh,100px);translate:-50% 0;
+  pointer-events:none;white-space:nowrap;border-radius:12px;padding:9px 14px;
+  background:#14141ff2;color:white;border:1px solid #ffffff24;
+  font:600 13px var(--body);font-variant-numeric:tabular-nums;
+}
 .view-tools,.view-close,.view-left,.view-right,.view-person .view-volume,.view-level {
   position:absolute;z-index:1;background:#14141ff2;color:#fff;
   border:1px solid #ffffff24;box-shadow:0 6px 24px #0004;
@@ -361,7 +372,19 @@ body:has(.video-focus.in-channel[open]) #app :is(main,#people) {visibility:hidde
 .stream-volume {position:absolute;bottom:9px;right:9px;z-index:3;display:flex;align-items:flex-end;flex-direction:column-reverse;color:#fff}
 .stream-volume .stream-toggle {width:32px;height:32px;background:#0d0d19df;border-radius:10px;display:grid;place-items:center}
 .stream-volume .stream-toggle[aria-pressed=true] {color:#ff97ac}
-.stream-panel {display:flex;align-items:flex-end;gap:6px;padding:9px 10px;width:min(224px,calc(100vw - 42px));border-radius:11px;background:#11111ef5;color:#fff;box-shadow:0 6px 24px #0004}
+.stream-panel {display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:end;gap:6px;padding:9px 10px;width:min(224px,calc(100vw - 72px));border-radius:11px;background:#11111ef5;color:#fff;box-shadow:0 6px 24px #0004}
+.stream-panel .stream-duck:not([hidden]) {
+  display:flex;grid-column:1/-1;align-items:center;justify-content:space-between;
+  gap:4px;cursor:pointer;color:#e5e3fc;
+}
+.stream-duck input[type=checkbox] {
+  appearance:none;flex:none;width:28px;height:16px;margin:0;padding:3px;border:0;
+  border-radius:12px;background:#53536a;cursor:pointer;
+}
+.stream-duck input::before {content:"";display:block;width:10px;height:10px;border-radius:50%;background:white}
+.stream-duck input:checked {background:#bba6ff}
+.stream-duck input:checked::before {translate:12px;background:#201632}
+.stream-duck input:focus-visible {outline:2px solid white;outline-offset:2px}
 .stream-panel label {font-size:12px;line-height:1.35;flex:1;min-width:0}
 .stream-panel input[type=range] {display:block;width:100%;margin:4px 0 0;padding:0;height:18px;accent-color:#bba6ff;cursor:pointer}
 .stream-panel button {padding:1px 3px;color:#d9ceff;min-width:38px;font-size:12px;font-variant-numeric:tabular-nums}
@@ -369,9 +392,14 @@ body:has(.video-focus.in-channel[open]) #app :is(main,#people) {visibility:hidde
 .video-focus .stream-volume {top:16px;right:62px;bottom:auto;flex-direction:column}
 .video-tile:has(.stream-volume:not([hidden])) .video-caption {max-width:calc(100% - 60px)}
 .stream-volume[hidden],.stream-panel[hidden] {display:none}
-@media (max-width:650px),(max-height:430px) {
-  .video-focus .stream-volume {top:9px;right:50px}
-  #videos .stream-panel {width:155px;padding:5px 8px;gap:3px}
+#videos .video-tile {container-type:inline-size}
+#videos .stream-panel {width:min(224px,100cqw - 18px)}
+@container (max-width:222px) {
+  #videos .stream-panel {padding:5px 8px;gap:3px}
   #videos .stream-volume {bottom:5px;right:5px}
   #videos .stream-panel label {font-size:10px}
+  #videos .stream-panel label:first-child {font-size:0}
+}
+@media (max-width:650px),(max-height:430px) {
+  .video-focus .stream-volume {top:9px;right:50px}
 }

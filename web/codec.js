@@ -208,7 +208,7 @@ export function encodeVoice(context, processedStream, onPacket, onError, epoch =
 // milliseconds without changing pitch or cutting at an arbitrary sample.
 function adjustPlayout(samples, error, missed, pressure) {
   if (Math.abs(error) < .008) return samples;
-  const width = 240, mid = (SAMPLES - width) / 2;
+  const width = 240, search = 144;
   // After one lost packet allow up to 4 ms more correction to refill the
   // buffer, avoiding a second underrun on the next slightly late packet.
   // Only a late batch with more audio ready can spend up to 18 ms
@@ -216,8 +216,21 @@ function adjustPlayout(samples, error, missed, pressure) {
   const limit = pressure && error < -.018 ? 864 : missed && error > 0 ? 600 : 408;
   const target = Math.min(limit, Math.round(Math.abs(error) * RATE / 2));
   const direction = Math.sign(error);
+  // Avoid cutting out a short consonant or repeating its attack. Compare
+  // the entire span the edit can touch, including the overlap and search.
+  // Keep the usual midpoint unless a side is at least 6 dB quieter.
+  const center = (SAMPLES - width) / 2, step = SAMPLES / 4;
+  const reach = target + search;
+  const from = direction > 0 ? center - reach : center;
+  let left = 0, middle = 0, right = 0;
+  for (let i = from; i < from + width + reach; i++) {
+    left += samples[i - step] ** 2;
+    middle += samples[i] ** 2;
+    right += samples[i + step] ** 2;
+  }
+  const mid = Math.min(left, right) * 4 < middle ? center + (left < right ? -step : step) : center;
   let best = Infinity, shift = 0;
-  for (let distance = Math.max(120, target - 144); distance <= target + 144; distance++) {
+  for (let distance = Math.max(120, target - search); distance <= reach; distance++) {
     const offset = direction * distance;
     let diff = 0, power = 1e-8;
     for (let i = mid; i < mid + width; i += 3) {
@@ -350,7 +363,10 @@ export function decodeVoice(context, onError, onPlayed) {
     const distance = seq - lastPacket;
     const resume = lastPacket > 0 && (distance === 1 || distance === 2) && now - nominal < .4;
     const recent = lastPacket > 0 && distance > 0 && distance <= 16 && now - nominal <= 1.8;
-    const contiguous = resume && distance === 1;
+    // A longer network path can exceed the resume window for every
+    // packet. Keep adjacent audio joined while the previous block is
+    // still playing. output() checks the actual playback deadline.
+    const contiguous = recent && distance === 1;
     // Keep the arrival clock across a short break, even if the first
     // packet of the next phrase is late. Do not replay the missing audio.
     // A long wait is mostly network delay. Don't let it move the clock

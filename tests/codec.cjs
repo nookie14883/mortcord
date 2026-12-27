@@ -14,6 +14,7 @@ async function exercise() {
   // Вместо входного устройства подаём ровно те блоки, которые даёт AudioWorklet.
   // Opus, упаковка, декодирование и воспроизведение остаются настоящими.
   async function encode(rate, probe=false) {
+    const transient = probe==='attack' || probe==='refill'
     let port, next, error, epoch = 0
     const track = {enabled:true, muted:false, readyState:'live'}
     const ctx = {currentTime:0, audioWorklet:{addModule:async()=>{}},
@@ -30,6 +31,12 @@ async function exercise() {
       for (let i=0;i<count+3;i++) {
         const pcm = Float32Array.from({length:rate/10}, (_,j)=>{
           const phase = 2*Math.PI*(i/10+j/rate)
+          if (transient) {
+            // Один короткий всплеск на фоне тихого тона в каждом пакете.
+            const at = probe==='refill' ? .0385 : .0475 + .0025*Math.sin(2*Math.PI*i*.27)
+            const x = j/rate - at
+            return .042*Math.sin(187*phase) + .47*Math.sin(1850*phase)*Math.exp(-x*x/.000002)
+          }
           return probe ? .28*Math.sin(1000*phase)+.14*Math.sin(40000*phase) : .28*Math.sin(hz*phase)
         })
         const packet = new Promise(resolve=>{next=resolve})
@@ -41,6 +48,7 @@ async function exercise() {
         if (i>=count) check(bytes===null,'Передача после выключения микрофона')
         else packets.push(bytes)
       }
+      if (transient) return packets
       // Контроль на входе Opus отделяет качество пересчёта от потерь сжатия.
       const native=AudioEncoder.prototype.encode, raw=new Float32Array(4800)
       AudioEncoder.prototype.encode=function(data) {
@@ -123,12 +131,13 @@ async function exercise() {
     for (let i=0;i<(reset ? 3 : count);i++) {
       if (missing.includes(i)) continue
       let delay = 0
-      if (unstable && i>=16 && i<88) {
+      if (unstable==='late') delay = i>=19 ? 348 : 0
+      else if (unstable && unstable!=='refill' && i>=16 && i<88) {
         if (unstable==='spikes') delay = i%18===0 ? 162 : 0
         else if (unstable==='bursts') delay = i%25===0 ? 212 : 0
         else if (unstable==='heavy') delay = i%21===19 ? 246 : i%7===2 ? 187 : Math.round(15*(1+Math.sin(.27*i)))
         else if (unstable==='rise') delay = i>=26 && i<70 ? 285 : 0
-        else if (unstable==='batch') delay = i%15===11 && i<80 ? 275 : 0
+        else if (unstable==='batch' || unstable==='attack') delay = i%15===11 && i<80 ? 275 : 0
         else delay = delivery[(i-16)%delivery.length]
       }
       due = Math.max(due, 20+100*i+delay)
@@ -178,6 +187,27 @@ async function exercise() {
       check(starts.length===expected.length && starts.every((s,i)=>s.seq===expected[i]+1),
         'Воспроизводить только доставленные пакеты, каждый ровно один раз '+JSON.stringify({rate,unstable,dropped}))
       check(starts.every(s=>s.stop===s.end),'Граница блока при пересчёте частоты')
+      if (unstable==='attack' || unstable==='refill') {
+        let adjusted = 0
+        for (const {t,end} of starts) {
+          if (unstable==='attack' ? end-t<.098 : end-t>.102) adjusted++
+          const block = raw.subarray(Math.round(t*rate),Math.round(end*rate))
+          const first = block.findIndex(x=>Math.abs(x)>.14)
+          const last = block.findLastIndex(x=>Math.abs(x)>.14)
+          check(first>=0 && last-first<.006*rate,'Пропуск или повтор короткой атаки при коррекции буфера')
+        }
+        check(adjusted>=6,'Для теста атаки нужна серия блоков с коррекцией длительности')
+        return
+      }
+      if (unstable==='late') {
+        // После смены маршрута пакеты снова идут ровно, но все опаздывают
+        // относительно начальных часов. Слушаем стыки, а не только метки времени.
+        for (const {t} of starts.slice(24)) {
+          const seam = raw.subarray(Math.round((t-.001)*rate),Math.round((t+.001)*rate))
+          const rms = Math.sqrt(seam.reduce((power,x)=>power+x*x,0)/seam.length)
+          check(rms>.10,'Провал громкости на стыке соседних пакетов при высокой задержке')
+        }
+      }
       const gaps = starts.slice(1).map((s,i)=>{
         if (unstable==='spikes' && s.seq-starts[i].seq>2) return 0 // пауза говорящего
         return Math.max(0,Math.round((s.t-starts[i].end)*1000))
@@ -267,6 +297,10 @@ async function exercise() {
     const batch = await render(rate,packets,'batch')
     check(batch.gaps<=4 && batch.gapMs<=400 && batch.step<.06 && batch.lastMs<=100,
       'Приход нескольких пакетов сразу '+JSON.stringify(batch))
+    const late = await render(rate,packets,'late')
+    check(late.gaps===1 && late.gapMs<=330 && late.step<.06,'Задержка более 300 мс '+JSON.stringify(late))
+    await render(rate,await encode(rate,'attack'),'attack')
+    await render(rate,await encode(rate,'refill'),'refill',false,false,[9,23,37,51,65,79,93])
     const pairs = await render(rate,packets,false,false,false,[20,21,57,58,87,88])
     check(pairs.gaps===3 && pairs.gapMs<=540 && pairs.step<.06, 'Парные потери '+JSON.stringify(pairs))
     await render(rate,packets,false,true)

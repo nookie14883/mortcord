@@ -38,8 +38,14 @@ if (typeof registerProcessor === 'function') {
       super();
       this.balance = options.processorOptions?.balance !== false;
       this.limit = 1;
+      this.watch = false;
       this.channels = Array.from({length:SLOTS}, () => channel(0));
       this.port.onmessage = ({data}) => {
+        if (typeof data.watch === 'boolean') {
+          this.watch = data.watch;
+          this.frames = this.energy = this.speech = this.hold = 0;
+          return;
+        }
         if (typeof data.balance === 'boolean') {
           this.balance = data.balance;
           for (const c of this.channels) c.target = 1;
@@ -57,8 +63,25 @@ if (typeof registerProcessor === 'function') {
         }
       };
     }
+    // Reuse the audible voice channels' energy. No stream audio, local mic,
+    // UI timer or return path from the loudspeakers enters this detector.
+    activity(energy, frames) {
+      this.energy += energy;
+      this.frames += frames;
+      if (this.frames < step) return;
+      const talking = this.hold > 0;
+      if (this.energy > this.frames * .009 ** 2) {
+        if (talking || ++this.speech >= 2) this.hold = 14;
+      } else {
+        this.speech = 0;
+        if (talking) this.hold--;
+      }
+      this.frames = this.energy = 0;
+      if (talking !== (this.hold > 0)) this.port.postMessage(this.hold > 0);
+    }
     process(inputs, outputs) {
       const mix = outputs[0][0];
+      let energy = 0;
       let active = false;
       for (let k=0; k<inputs.length; k++) {
         const data = inputs[k][0], c = this.channels[k];
@@ -109,12 +132,14 @@ if (typeof registerProcessor === 'function') {
         }
         c.gain = gain;
         c.last = data[data.length-1]*gain*c.fade;
+        if (this.watch) energy = Math.max(energy,sum);
         if (!this.balance) continue;
         if (c.skip > 0) { c.skip -= data.length; continue; }
         c.sum += sum;
         c.samples += data.length;
         if (c.samples >= step) measure(c);
       }
+      if (this.watch) this.activity(energy,mix.length);
       if (!active) { this.limit = 1; return true; }
       // Inspect a render quantum already in memory. Fast attack and a
       // smooth release, no extra playback delay or samples queued past mute.
@@ -142,10 +167,12 @@ export async function playback(context, balance) {
     channelCountMode:'explicit',outputChannelCount:[1],processorOptions:{balance}
   });
   const sources = new Map();
-  let failed = false;
+  let failed = false, listener;
   node.connect(context.destination);
   node.onprocessorerror = () => {
     failed = true;
+    node.port.onmessage = null;
+    listener?.(null);
     node.disconnect();
     for (const input of sources.keys()) {
       input.disconnect(node);
@@ -154,6 +181,12 @@ export async function playback(context, balance) {
     sources.clear();
   };
   return {
+    observe(fn) {
+      if (failed) return fn?.(null);
+      listener = fn;
+      node.port.onmessage = fn ? ({data}) => fn(data) : null;
+      node.port.postMessage({watch:!!fn});
+    },
     connect(input,volume) {
       if (failed) return input.connect(context.destination);
       const used = new Set(sources.values());
@@ -175,6 +208,7 @@ export async function playback(context, balance) {
     balance(value) {node.port.postMessage({balance:value});},
     close() {
       node.onprocessorerror = null;
+      node.port.onmessage = null;
       node.disconnect();
       node.port.close();
       sources.clear();

@@ -631,7 +631,7 @@ async function checkBuffer(page) {
       return receiver.jitterBufferTarget
     })
   })
-  assert.deepEqual(late,[null,55,100,100,100,55,55,55,null,null,null,null])
+  assert.deepEqual(late,[null,55,100,100,100,80,55,null,null,null,null,null])
   const steps=await page.evaluate(async () => {
     const {tuneBuffer}=await import('/voice.js')
     const peer={stable:0}, receiver={jitterBufferTarget:null}
@@ -671,7 +671,7 @@ async function checkBuffer(page) {
   })
   assert.deepEqual(bursts,[
     [null,0],[null,0],[55,4],[100,0],[140,0],[140,0],
-    [140,0],[140,0],[100,0],[100,0],[100,0],[55,0],[55,0],[55,0],[null,0],
+    [140,0],[140,0],[100,0],[80,0],[55,0],[null,0],[null,0],[null,0],[null,0],
     [null,0],[null,0],[55,0]
   ])
 
@@ -697,6 +697,23 @@ async function checkBuffer(page) {
       sample(),sample(),sample()]
   })
   assert.deepEqual(gaps,[null,null,null,null,100,140,140,140,100])
+
+  const recovery=await page.evaluate(async () => {
+    const {audioWindow}=await import('/voice.js')
+    const peer={receiver:{jitterBufferTarget:null}}
+    const row={ssrc:2,packetsReceived:0,packetsLost:0}
+    function sample(jitter=2,count=75) {
+      row.packetsReceived+=count
+      row.jitter=jitter/1000
+      audioWindow(peer,row)
+      return peer.receiver.jitterBufferTarget
+    }
+    // Neither readiness probes nor short retries establish a trend.
+    // A second burst during recovery restores the reserve immediately.
+    return [sample(60,4),sample(45),sample(),sample(),sample(1,10),sample(),
+      sample(40),sample(),sample(),sample(),sample(17),sample(17),sample(17)]
+  })
+  assert.deepEqual(recovery,[null,100,100,100,100,80,100,100,100,80,80,80,55])
 }
 
 async function checkUplink(page) {
