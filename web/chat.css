@@ -4,8 +4,12 @@
 .copy:has(.reactions) {--tools-space:37px}
 .message.grouped .copy,.copy>.meta {padding-right:var(--tools-space,0)}
 .copy:has(.message-tools)>.meta {min-height:23px}
-#latest.unread {width:auto;padding-inline:12px 9px;border-radius:20px;gap:6px}
-#latest.unread::before {content:"Новые";font-weight:600;font-size:13px}
+#firstUnread {padding:0 12px 0 15px;border-radius:20px 0 0 20px;background:var(--accent);color:var(--accent-ink);font:650 13px var(--body);font-variant-numeric:tabular-nums}
+#latest.unread {border-radius:0 20px 20px 0;border:0;border-left:1px solid color-mix(in srgb,var(--accent-ink) 25%,transparent)}
+#feedJumps button:hover {filter:brightness(1.09)}
+.day.new-line {color:var(--accent);margin:0 0 12px;gap:10px;user-select:none}
+.day.new-line::before,.day.new-line::after {background:var(--accent);opacity:.55}
+.day.new-line::after {flex:0 0 12px}
 .message-tools {
   display:flex;gap:3px;position:absolute;top:0;right:0;opacity:0;
   pointer-events:none;transition:opacity .13s;
@@ -40,6 +44,7 @@
 .message.reply-target {
   background:var(--tint);box-shadow:-3px 0 var(--accent);border-radius:6px;outline:none;
 }
+::highlight(found-word) {background-color:var(--accent);color:var(--accent-ink)}
 #replying,#chatPace {
   max-width:calc(1060px - 2 * var(--gutter));margin:0 auto 6px;display:flex;align-items:center;
 }

@@ -88,9 +88,11 @@ dialog .once {cursor:pointer}
 }
 
 #dialog:has(#edit[data-type=channel]) {width:min(474px,95vw);max-height:94dvh;padding:21px}
+#dialog[open]:has(.channel-content),#edit[data-type=channel] {display:flex;flex-direction:column;min-height:0}
+#edit .channel-content {overflow:auto;padding:5px;margin:-5px;scroll-padding-block:8px}
 #dialog:has(#edit[data-type=channel]) header {margin-bottom:14px}
 #edit[data-type=channel] #error:empty {display:none}
-#edit[data-type=channel]>.primary {margin-top:13px}
+#edit[data-type=channel]>.primary {flex:none;margin-top:13px}
 #edit[data-type=channel]>.primary:disabled {opacity:.55}
 .section-title {position:relative}
 .section-title svg {position:absolute;top:50%;translate:0 -50%;left:13px;color:var(--accent)}
@@ -111,6 +113,7 @@ dialog .once {cursor:pointer}
 #dialog #slowModeForm select {margin:0 0 0 auto;flex:none;padding:5px 8px;width:auto;font-size:13px}
 #slowModeForm>div {display:flex;align-items:center;gap:9px;margin-top:9px}
 #slowModeForm>div small {font-size:12px}
+#slowModeForm>div button {flex:none;font-size:13px}
 
 #edit .type,.access-presets {display:flex;gap:3px;margin:0 0 14px;padding:4px;background:var(--field);border-radius:12px;flex-wrap:nowrap}
 #edit .type label,.access-presets :is(label,button) {

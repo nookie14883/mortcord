@@ -12,11 +12,12 @@ export function messageLinks(text,network,api='') {
   return text.split(new RegExp('(\\b(?:mortcord://join/#'+web+')[\\da-f]{32}\\.[\\da-f]{64}\\b)','gi'))
 }
 
-export function createTimeline({feed,latest,onResults,escape,avatar,btn,paintAvatars,network,endpoint}) {
+export function createTimeline({feed,latest,firstUnread,onResults,escape,avatar,btn,paintAvatars,network,endpoint}) {
   const list=feed.querySelector('#messages')
   const template=document.createElement('template')
   const bookmarks=new Map()
   let viewed, follow=true
+  let receipt, boundary
   let rows=new Map(), lastId=0, filter='', empty=''
   const atBottom=()=>feed.scrollHeight-feed.scrollTop-feed.clientHeight<8
 
@@ -37,8 +38,23 @@ export function createTimeline({feed,latest,onResults,escape,avatar,btn,paintAva
   function updateJump() {
     follow=atBottom()
     latest.hidden=!!filter || follow
-    if(latest.hidden) latest.classList.remove('unread')
+    firstUnread.hidden=latest.hidden || !receipt?.unread || !rows.has(boundary)
+    latest.classList.toggle('unread',!firstUnread.hidden)
+    if(!firstUnread.hidden) {
+      const label='Новые · '+receipt.unread
+      if(firstUnread.textContent!==label) firstUnread.textContent=label
+    }
   }
+  function showStart(node) {
+    feed.scrollTop+=node.getBoundingClientRect().top-feed.getBoundingClientRect().top-12
+  }
+  firstUnread.addEventListener('click',()=>{
+    const row=rows.get(boundary)
+    if(!row) return
+    showStart(row.node)
+    feed.focus({preventScroll:true})
+    updateJump()
+  })
   feed.addEventListener('scroll',updateJump,{passive:true})
   // Keep the last line visible when the composer, reply preview or video
   // takes space from the feed. Leave readers of older messages in place.
@@ -68,11 +84,12 @@ export function createTimeline({feed,latest,onResults,escape,avatar,btn,paintAva
     list.replaceChildren()
     lastId=0
     empty=filter=''
-    latest.hidden=true
+    receipt=boundary=null
+    firstUnread.hidden=latest.hidden=true
     latest.classList.remove('unread')
   }
 
-  function render({channel,users,me,rights,server,query,jump,unreadFrom}) {
+  function render({channel,users,me,rights,server,query,jump,receipt:current,visible}) {
     if(viewed && !filter && (channel.id!==viewed || query)) remember()
     viewed=channel.id
     const restore=!query && bookmarks.get(viewed)
@@ -80,6 +97,13 @@ export function createTimeline({feed,latest,onResults,escape,avatar,btn,paintAva
     const near=jump || atBottom()
     const changedQuery=filter!==query
     filter=query
+    receipt=current
+    // Keep the separator stable while reading. Do not insert one for every
+    // live message in an active chat. Only use IDs still in the short history.
+    if(jump || filter || !receipt.unread || boundary<receipt.first) boundary=null
+    if(!filter && receipt.first && (jump || changedQuery || !near || !visible)) {
+      boundary=channel.messages.find(m=>m.id>=receipt.first && m.author!==me)?.id
+    }
     const pattern=filter?new RegExp('('+filter.replace(/[.*+?^{}()|[\]\\$]/g,'\\$&')+')','iu'):null
     const today=new Date().toDateString()
     const next=new Map()
@@ -98,14 +122,15 @@ export function createTimeline({feed,latest,onResults,escape,avatar,btn,paintAva
       const user=users.get(m.author)
       const date=new Date(m.time*1000)
       const label=date.toDateString()===today?'Сегодня':calendar.format(date)
-      const grouped=!filter && day===label && previous?.author===m.author &&
+      const split=!filter && m.id===boundary
+      const grouped=!filter && !split && day===label && previous?.author===m.author &&
         m.time>=previous.time && m.time-previous.time<300
       const divider=day===label?'':label
       previous=m
       day=label
       const reactions=m.reactions||[]
       // Reuse unchanged nodes even when the API returns new objects or trims history.
-      const fields=[m.author,m.time,m.text,user.name,!!user.avatar,me,rights.write,filter,divider,grouped]
+      const fields=[m.author,m.time,m.text,user.name,!!user.avatar,me,rights.write,filter,divider,grouped,split]
       if(tagged) fields.push(display,rights.member.role)
       if(body.reply) fields.push(quote?.author,quote?.text)
       for(const r of reactions) fields.push(r.emoji,r.count,r.mine)
@@ -121,6 +146,7 @@ export function createTimeline({feed,latest,onResults,escape,avatar,btn,paintAva
         `<button class="author-face" data-action="member" data-id="${m.author}" aria-label="Профиль · ${escape(user.name)}">${avatar(m.author)}</button>`
       template.innerHTML=`<article data-message="${m.id}" data-user-id="${m.author}" class="message ${me===m.author?'own':''} ${grouped?'grouped':''}">
         ${divider?`<div class="day">${divider}</div>`:''}
+        ${split?'<div class="day new-line" role="separator" aria-label="Новые сообщения">Новые</div>':''}
         ${head}<div class="copy">
           ${grouped?'':`<div class="meta"><button data-action="member" data-id="${m.author}">${escape(user.name)}</button><time>${time}</time>
             ${filter?`<button class="hit-jump" data-action="showResult" data-id="${m.id}" title="Показать в чате">В чат${icon('right',14)}</button>`:''}</div>`}
@@ -159,19 +185,18 @@ export function createTimeline({feed,latest,onResults,escape,avatar,btn,paintAva
       }
     }
     lastId=channel.messages.at(-1)?.id??0
-    // При входе показываем начало непрочитанного, даже если самые ранние
-    // сообщения уже выпали из доступной истории.
-    const first=jump && !filter && unreadFrom && [...rows].find(([id])=>id>=unreadFrom)
+    // Hidden chats may fill more than a screen. Stop following when the
+    // beginning of the unread batch reaches the top of the viewport.
+    const first=receipt.unread && rows.get(boundary)
     const anchor=restore && rows.get(restore.id)
     if(anchor) {
       feed.scrollTop+=anchor.node.getBoundingClientRect().top-feed.getBoundingClientRect().top-restore.offset
-    } else if(first) {
-      feed.scrollTop+=first[1].node.getBoundingClientRect().top-feed.getBoundingClientRect().top-12
+    } else if(first && (jump || changedQuery || (changed && near && !visible))) {
+      showStart(first.node)
     } else if(changedQuery && filter) feed.scrollTop=0
     else if(jump || (!filter && (changedQuery || (changed && near)))) feed.scrollTop=feed.scrollHeight
     if(jump) feed.classList.add('arrive')
-    if(changed || jump || changedQuery) updateJump()
-    latest.classList.toggle('unread',!!unreadFrom && !latest.hidden)
+    updateJump()
     if(changed || jump || changedQuery) onResults(filter,rows,changedQuery)
   }
   return {render,clear}

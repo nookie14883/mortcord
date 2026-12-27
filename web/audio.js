@@ -15,7 +15,7 @@ export function audioControls(voice,dialog,modal,notify) {
   const mic=voice.mic
   const native=window.chrome?.webview
   let capturing=false, localDown=false, nativeDown=false, registered='', timeout, display
-  let revision=0, displayInterval=0, deviceRevision=0
+  let pendingOutput, displayInterval=0, deviceRevision=0
   const byId=id=>document.getElementById(id)
   const panel=()=>byId('micPanel')
   const zeroGain=()=>!mic.settings.calibrate && mic.settings.gain===0
@@ -179,19 +179,20 @@ export function audioControls(voice,dialog,modal,notify) {
         select.add(new Option(label || (recording?'Микрофон ':'Устройство ')+select.length,deviceId))
       }
       choose(input,mic.settings.deviceId,'Микрофон недоступен')
-      choose(output,mic.outputId,'Вывод недоступен')
+      choose(output,pendingOutput ?? mic.outputId,'Вывод недоступен')
     } catch {if(input.isConnected && request===deviceRevision) error('Не удалось получить список устройств.')}
   }
   async function outputDevice(id) {
     stopCue()
     error('')
-    const select=byId('micOutput')
+    // The device request can outlive the panel and its original select.
+    pendingOutput=id
     try {
       const change=mic.setOutput(id)
-      preview(panel())
+      draw()
       await change
-    } catch(e) {if(select.isConnected) error(e.message)}
-    finally {if(select.isConnected) draw()}
+    } catch(e) {error(e.message)}
+    finally {pendingOutput=undefined;draw()}
   }
   function cancelCapture() {
     if(!capturing) return
@@ -225,7 +226,7 @@ export function audioControls(voice,dialog,modal,notify) {
       byId('read'+id).textContent=val+(id==='Gain'?' %':' дБ')
     }
     choose(byId('micDevice'),s.deviceId,'Микрофон недоступен')
-    if(!mic.routing) choose(byId('micOutput'),mic.outputId,'Вывод недоступен')
+    choose(byId('micOutput'),pendingOutput ?? mic.outputId,'Вывод недоступен')
     byId('micCues').value=voice.sounds.volume
     byId('readCues').textContent=voice.sounds.volume+' %'
     byId('micVoices').value=voice.volume?.(0)??100
@@ -242,7 +243,9 @@ export function audioControls(voice,dialog,modal,notify) {
     test.setAttribute('aria-pressed',String(mic.testing))
     test.textContent=mic.missing?(mic.switching?'Подключение…':'Подключить'):mic.testing?'Остановить':'Проверить'
     byId('micDevice').disabled=mic.testing
+    byId('micDevice').setAttribute('aria-busy',String(!!mic.switching && !mic.testing))
     byId('micOutput').disabled=mic.testing || voice.connecting || !!mic.routing
+    byId('micOutput').setAttribute('aria-busy',String(!!mic.routing))
     byId('micOptions').disabled=mic.testing
     byId('micReset').disabled=mic.testing || !!mic.routing || voice.connecting
     byId('cuePreview').hidden=Boolean(voice.channelId || voice.connecting)
@@ -254,20 +257,26 @@ export function audioControls(voice,dialog,modal,notify) {
     const fix=byId('micFix')
     fix.hidden=!report?.gain
     if(report?.gain) fix.textContent=(report.gain>mic.settings.gain?'Усилить до ':'Убавить до ')+report.gain+' %'
-    hint.classList.toggle('invalid',!!mic.testWarning || (!mic.missing && zeroGain()))
-    hint.textContent=mic.missing?'Выберите устройство или подключите прежнее. После подключения микрофон останется выключенным.':
+    const pending=mic.routing?'Переключение звука…':mic.switching && !mic.testing?'Подключение микрофона…':''
+    hint.classList.toggle('invalid',!pending && (!!mic.testWarning || (!mic.missing && zeroGain())))
+    hint.textContent=pending || (mic.missing?'Выберите устройство или подключите прежнее. После подключения микрофон останется выключенным.':
       zeroGain()?'Увеличьте усиление выше 0 % или включите автокалибровку.':
       mic.testWarning || report?.text || (voice.channelId && voice.deafened?'Для проверки включите звук в звонке.':
       phase==='recording'?'Скажите пару слов. Запись услышите только вы.':
       phase==='playing'?'Звук только у вас. Запись не сохраняется.':
-      voice.channelId?'На время проверки передача в канал остановится.':'Проба на 3 секунды. Запись не сохраняется.')
+      voice.channelId?'На время проверки передача в канал остановится.':'Проба на 3 секунды. Запись не сохраняется.'))
   }
   async function apply(patch) {
     error('')
-    const change=++revision
-    try {await mic.configure(patch)}
-    catch(e) {if(change===revision) error(e.message)}
-    if(change===revision) {draw();sync()}
+    // The mic discards obsolete hardware requests itself. A gain or threshold
+    // edit must not hide a failed device switch or its rollback.
+    try {
+      const change=mic.configure(patch)
+      if(mic.switching && panel()) preview(panel())
+      await change
+    } catch(e) {error(e.message)}
+    draw()
+    sync()
   }
   function meter(el) {
     if(el.dataset.phase!==mic.testPhase || byId('micTest').disabled!==testBlocked() ||

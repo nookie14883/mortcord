@@ -265,11 +265,14 @@ export function readReceipts({feed,context,renderNav,storage}) {
     }
     if(changed) save()
   }
-  function reading() {
-    const {channel}=context()
-    return channels.get(channel?.id)?.unread && !blurred && document.hasFocus() && !document.hidden &&
+  function visible() {
+    return !blurred && document.hasFocus() && !document.hidden &&
       !document.querySelector('dialog[open]') && !feed.closest('main').inert && document.querySelector('#search').hidden &&
-      feed.clientHeight>0 && feed.scrollHeight-feed.scrollTop-feed.clientHeight<8
+      feed.clientHeight>0
+  }
+  function reading() {
+    return channels.get(context().channel?.id)?.unread && visible() &&
+      feed.scrollHeight-feed.scrollTop-feed.clientHeight<8
   }
   function check() {
     if(!reading()) {
@@ -292,6 +295,7 @@ export function readReceipts({feed,context,renderNav,storage}) {
     },350)
   }
   feed.addEventListener('scroll',check,{passive:true})
+  new ResizeObserver(check).observe(feed)
   window.addEventListener('focus',()=>{blurred=false;check()})
   window.addEventListener('blur',()=>{blurred=true;check()})
   window.addEventListener('visibilitychange',check)
@@ -315,5 +319,5 @@ export function readReceipts({feed,context,renderNav,storage}) {
     if(mentions) return `<span class="mention-badge" role="img" aria-label="Упоминаний: ${mentions}">@${mentions>99?'99+':mentions}</span>`
     return unread?`<span class="unread-badge" role="img" aria-label="Непрочитанных: ${unread}"></span>`:''
   }
-  return {observe,check,channel,server,badge,markRead,group:group=>total(group.map(c=>channel(c.id)))}
+  return {observe,check,visible,channel,server,badge,markRead,group:group=>total(group.map(c=>channel(c.id)))}
 }

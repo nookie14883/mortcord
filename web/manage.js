@@ -259,7 +259,7 @@ export function management({context,dialog,modal,api,refresh,notify,escape,actio
     target(id,server)
     edit().querySelector('.primary').classList.add('danger')
   }
-  // Отдельное сохранение интервала не затрагивает черновик названия и прав.
+  // «Применить» меняет только интервал. Основная кнопка сохраняет обе формы.
   function slowSettings(c) {
     const choices=[0,5,10,15,30,60,120,300,600]
     if(!choices.includes(c.slowMode)) return
@@ -272,27 +272,44 @@ export function management({context,dialog,modal,api,refresh,notify,escape,actio
       </select></label><div hidden><small>Пауза между сообщениями. Не действует на владельца и админов.</small>
       <button type="submit">Применить</button></div>
       <output role="status"></output>`
-    edit().before(form)
+    const editor=edit(), save=editor.querySelector('.primary')
+    editor.before(form)
     const select=form.elements.slowMode, button=form.querySelector('button'), status=form.querySelector('output')
     let active=c.slowMode
-    select.onchange=()=>{
-      status.textContent=''
+    function sync() {
       button.parentElement.hidden=Number(select.value)===active
+      save.textContent=button.parentElement.hidden?'Сохранить':'Сохранить всё'
     }
+    select.onchange=()=>{status.textContent='';sync()}
+    async function apply(saveChannel) {
+      if(button.disabled) throw Error('Дождитесь сохранения интервала.')
+      const interval=Number(select.value)
+      const current=context().server?.channels.find(row=>row.id===c.id)
+      if(interval!==active && current?.slowMode!==active && current?.slowMode!==interval)
+        throw Error('Интервал уже изменился. Откройте настройки канала заново.')
+      button.disabled=select.disabled=true
+      let result
+      try {
+        if(saveChannel) result=await saveChannel()
+        if(interval!==active) {
+          await api('slow_mode',c.id,interval)
+          active=interval
+          sync()
+          status.textContent=active?'Интервал сохранён':'Медленный режим выключен'
+          if(!saveChannel) await refresh()
+        }
+        return result
+      } catch(error) {
+        if(result) throw Error('Канал сохранён. Не удалось изменить интервал. '+error.message)
+        throw error
+      } finally {button.disabled=select.disabled=false}
+    }
+    editor.withInterval=apply
     form.onsubmit=async e=>{
       e.preventDefault()
       e.stopPropagation()
       if(button.disabled || button.parentElement.hidden)return
-      button.disabled=select.disabled=true
-      try {
-        await api('slow_mode',c.id,select.value)
-        active=Number(select.value)
-        button.parentElement.hidden=true
-        status.textContent=active?'Интервал сохранён':'Медленный режим выключен'
-        await refresh()
-      } catch(error) {
-        status.textContent=error.message
-      } finally {button.disabled=select.disabled=false}
+      try {await apply()} catch(error) {status.textContent=error.message}
     }
   }
   function sectionPicker(form,server) {
@@ -329,6 +346,8 @@ export function management({context,dialog,modal,api,refresh,notify,escape,actio
       finally {picker.disabled=add.disabled=input.disabled=false}
     }
   }
+  const csv=list=>list==null?'*':Array.isArray(list)?list.join(','):list
+  const channelVersion=c=>JSON.stringify([c.name,String(c.section||0),csv(c.visibleRoles)+';'+csv(c.useRoles)])
   function accessPicker(form,{roles},rights,c) {
     const box=form.querySelector('.acl')
     const privateRight=rights.allowed('private')
@@ -364,7 +383,6 @@ export function management({context,dialog,modal,api,refresh,notify,escape,actio
     // null сохраняет доступ будущим ролям, пустой список — только владельцу.
     let view=c?.visibleRoles??null, use=c?.useRoles??null
     const sees=r=>view==='@private'?r.permissions.includes('private'):!view||view.includes(r.id)
-    const csv=list=>list===null?'*':Array.isArray(list)?list.join(','):list
     const names=list=>list.length?['Владелец',...list.map(r=>r.name)].join(', '):'Только владелец'
     function sync() {
       const voice=(form.elements.kind?.value||form.dataset.kind)==='voice'
@@ -428,18 +446,19 @@ export function management({context,dialog,modal,api,refresh,notify,escape,actio
     const type=c?'':`<div class="type">${['text','voice'].map(k=>`<label>
       <input type="radio" name="kind" value="${k}" ${kind===k?'checked':''}>
       ${icon(k==='voice'?'volume':'hash',17)}${k==='text'?'Текстовый':'Голосовой'}</label>`).join('')}</div>`
-    modal(c?'Настроить канал':'Новый канал',`${type}
+    modal(c?'Настроить канал':'Новый канал',`<div class="channel-content">${type}
       <div class="channel-fields"><label>Название канала<input name="name" value="${escape(c?.name||'')}" autocomplete="off" required maxlength="48" autofocus></label>
       ${choice}</div>
       ${server.sections?`<div class="section-create" hidden><input aria-label="Название раздела" placeholder="Новый раздел" maxlength="48" autocomplete="off">
         <button type="button">Создать раздел</button></div><div class="acl"></div>`:
-      rights.allowed('private')?'<label class="privacy"><input type="checkbox" name="private">Только с правом на закрытые каналы</label>':''}`,
+      rights.allowed('private')?'<label class="privacy"><input type="checkbox" name="private">Только с правом на закрытые каналы</label>':''}</div>`,
       'channel',c?'Сохранить':'Создать канал')
     const form=edit()
     target(id,server)
     form.dataset.kind=kind
     if(c && kind==='text' && admin(rights)) slowSettings(c)
     if(server.sections) {
+      if(c) form.saved=channelVersion(c)
       sectionPicker(form,server)
       accessPicker(form,server,rights,c)
       if(access) {
@@ -477,7 +496,19 @@ export function management({context,dialog,modal,api,refresh,notify,escape,actio
     if(type==='channelDelete') return api('channel_delete',server.id,id)
     const kind=data.get('kind')||form.dataset.kind
     if(!server.sections)return api('create_channel',server.id,kind,name,data.has('private')?'1':'0')
-    return api('channel_save',server.id,id||kind,name,data.get('section')||'0',form.dataset.rules)
+    const section=data.get('section')||'0', rules=form.dataset.rules
+    const version=JSON.stringify([name,section,rules])
+    const saveChannel=async()=>{
+      // Не перезаписываем права из старой формы при смене одного интервала.
+      if(id && version===form.saved) return
+      const current=server.channels.find(row=>row.id===Number(id))
+      if(id && (!current?.canManage || channelVersion(current)!==form.saved))
+        throw Error('Настройки канала изменились. Откройте их заново.')
+      const result=await api('channel_save',server.id,id||kind,name,section,rules)
+      form.saved=version
+      return result
+    }
+    return form.withInterval?form.withInterval(saveChannel):saveChannel()
   }
   return {section,channel,removeChannel,magic,submit,close}
 }

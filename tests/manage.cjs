@@ -166,6 +166,14 @@ async function main() {
     assert.equal(await owner.inputValue('#edit select[name=section]'),id)
     await owner.setViewportSize({width:400,height:420})
     await owner.click('#edit .acl summary')
+    stage='Сохранение медленного режима одной кнопкой в небольшом окне'
+    await owner.selectOption('#slowModeForm select','15')
+    assert.equal(await owner.innerText('#edit .primary'),'Сохранить всё')
+    await owner.focus('#edit input[name=view][value=member]')
+    assert.ok(await owner.locator('#edit .primary').evaluate(el=>{
+      const box=el.getBoundingClientRect()
+      return box.bottom<=innerHeight && box.top>=0 && el.closest('dialog').scrollTop===0
+    }))
     assert.ok(await owner.locator('#dialog').evaluate(el=>el.scrollWidth<=el.clientWidth+1))
     await owner.setViewportSize({width:1440,height:890})
     if(process.argv.includes('--preview')) {
@@ -175,6 +183,14 @@ async function main() {
     }
     await save(owner,'заметки')
     const room=chat(owner,'заметки')
+    await menu(owner,room,'editChannel')
+    assert.equal(await owner.inputValue('#slowModeForm select'),'15')
+    await owner.selectOption('#slowModeForm select','0')
+    await save(owner)
+    await menu(owner,room,'editChannel')
+    assert.equal(await owner.inputValue('#slowModeForm select'),'0')
+    await owner.keyboard.press('Escape')
+    await hidden(owner.locator('#dialog'))
     const sectionOfRoom=()=>room.evaluate(el=>el.closest('.group').querySelector('.group-head').dataset.section)
     await room.click()
     assert.equal(await sectionOfRoom(),id)

@@ -211,7 +211,8 @@ time {font-variant-numeric:tabular-nums;color:var(--muted);font-size:12px}
 .empty>span {display:grid;place-items:center;width:68px;height:68px;background:var(--active);border-radius:24px;color:var(--accent);margin-bottom:5px}
 .empty b {font-size:22px;color:var(--fg);max-width:100%}
 #board {padding:10px var(--gutter) 23px;position:relative}
-#latest {position:absolute;z-index:1;bottom:calc(100% + 10px);right:max(var(--gutter),50% - 530px + var(--gutter));width:35px;height:35px;background:var(--panel);color:var(--soft);border:1px solid var(--line);box-shadow:0 4px 18px #06061626;border-radius:50%}
+#feedJumps {position:absolute;z-index:1;bottom:calc(100% + 10px);right:max(var(--gutter),50% - 530px + var(--gutter));display:flex;border-radius:20px;box-shadow:0 4px 18px #06061626}
+#latest {width:35px;height:35px;background:var(--panel);color:var(--soft);border:1px solid var(--line);border-radius:50%}
 #latest.unread,#latest:hover {background:var(--accent);color:var(--accent-ink)}
 #composer {display:flex;align-items:center;gap:10px;padding:10px 11px;border:1px solid var(--composer-border);border-radius:17px;background:var(--field);box-shadow:0 5px 16px -10px #0005}
 #composer {max-width:calc(1060px - 2 * var(--gutter));margin:auto;transition:box-shadow .18s,border-color .18s}
@@ -311,7 +312,7 @@ dialog input:not([type=checkbox],[type=radio],[type=range]):focus {background:va
   body,#servers,#sidebar,main,#people {transition:background-color .2s,color .2s,border-color .2s}
   main {background:var(--bg)}
   #app:not([hidden]) {animation:fade .18s ease-out}
-  #feed.arrive,.message.arrive,#call:not(:empty),.file-view img,#latest:not([hidden]),.invites article:first-of-type {animation:show .2s var(--ease)}
+  #feed.arrive,.message.arrive,#call:not(:empty),.file-view img,#feedJumps:has(#latest:not([hidden])),.invites article:first-of-type {animation:show .2s var(--ease)}
   #notice:not([hidden]) {animation:notice .18s var(--ease)}
   #emoji:not([hidden]),.empty>span {animation:lift .18s var(--ease)}
   #people,#dialog.changing>:not(header) {animation:members .2s var(--ease)}

@@ -37,7 +37,7 @@ const feed = $('#feed')
 const draft = $('#composer textarea')
 const search = $('#search input')
 const onResults=messageSearch(search,feed,showResult)
-const timeline=createTimeline({feed,latest:$('#latest'),onResults,escape,avatar,btn,paintAvatars,network,endpoint:()=>client.api})
+const timeline=createTimeline({feed,latest:$('#latest'),firstUnread:$('#firstUnread'),onResults,escape,avatar,btn,paintAvatars,network,endpoint:()=>client.api})
 const emojiButton=$('#composer [data-action=emoji]')
 const sendButton=$('#composer .send')
 const remaining=$('#remaining')
@@ -435,7 +435,7 @@ function renderMessages(jump=false) {
   draft.placeholder='Написать в #'+channel.name
   chat.sync()
   timeline.render({channel,users,me:state.me,rights,server,query:search.value.trim(),jump,
-    unreadFrom:mentions.channel(channel.id).first})
+    receipt:mentions.channel(channel.id),visible:mentions.visible()})
   cards.decorate()
   mentions.check()
 }
@@ -672,8 +672,12 @@ function toggleSearch() {
   }
 }
 function showResult(id) {
-  if(!$('#search').hidden) toggleSearch()
-  chat.jump(id)
+  let match
+  if(!$('#search').hidden) {
+    match=feed.querySelector(`[data-message="${id}"] .text mark`)?.textContent
+    toggleSearch()
+  }
+  chat.jump(id,match)
 }
 // Настройки пользователя и сервера.
 function avatarDialog(personal=false) {

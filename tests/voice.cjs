@@ -100,16 +100,25 @@ function observeAudio(synthetic) {
   // survive both a successful switch and a rejected one.
   const devices=media.enumerateDevices.bind(media)
   media.enumerateDevices=async()=>[...await devices(),
+    {kind:'audioinput',deviceId:'denied-input',label:'Тестовый микрофон без разрешения'},
     {kind:'audiooutput',deviceId:'phones',label:'Тестовые наушники'},
     {kind:'audiooutput',deviceId:'gone',label:'Недоступны'}]
   const nativeSink=AudioContext.prototype.setSinkId
   AudioContext.prototype.setSinkId=async function(id) {
     if(id==='gone') throw new DOMException('missing','NotFoundError')
+    if(window.delayOutput && id==='') {
+      window.delayOutput=false
+      await new Promise(resolve=>{window.releaseOutput=resolve})
+    }
     if(id!=='phones' && id!=='') return nativeSink.call(this,id)
     Object.defineProperty(this,'sinkId',{value:id,configurable:true})
   }
   const request = media.getUserMedia.bind(media)
   media.getUserMedia = async constraints => {
+    if(constraints.audio?.deviceId?.exact==='denied-input') {
+      await new Promise(resolve=>{window.releaseInput=resolve})
+      throw new DOMException('Нет доступа', 'NotAllowedError')
+    }
     if (window.denyNext) {
       window.denyNext = false
       throw new DOMException('Нет доступа', 'NotAllowedError')
@@ -475,12 +484,41 @@ async function checkOutput(page) {
   await audioPanel(page)
   assert.equal(await page.evaluate(()=>window.cues[0].sink),'phones')
   await page.evaluate(()=>{window.originalCall=call;window.originalMic=mic})
+  const input=await page.inputValue('#micDevice')
+  const gain=await page.inputValue('#micGain')
+  await page.selectOption('#micDevice','denied-input')
+  await page.waitForFunction(()=>!!window.releaseInput)
+  assert.equal(await page.getAttribute('#micDevice','aria-busy'),'true')
+  assert.ok(await page.isDisabled('#micTest'))
+  await page.fill('#micGain','85')
+  await page.evaluate(()=>releaseInput())
+  await page.locator('#micError').filter({hasText:'Нет доступа к микрофону'}).waitFor()
+  assert.equal(await page.inputValue('#micDevice'),input,'Ошибка подключения вернула прежний микрофон')
+  assert.equal(await page.getAttribute('#micDevice','aria-busy'),'false')
+  assert.equal(await page.inputValue('#micGain'),'85','Независимое изменение усиления должно сохраниться')
+  assert.ok(await page.isEnabled('#micTest'))
+  await page.fill('#micGain',gain)
   await page.selectOption('#micOutput','gone')
   await page.locator('#micError').filter({hasText:'Устройство вывода недоступно'}).waitFor()
   assert.equal(await page.inputValue('#micOutput'),'phones')
   assert.equal(await page.evaluate(()=>playbackMeter.context.sinkId),'phones')
+  // The host can complete a sink switch after a device list refresh or
+  // after the user has already closed and reopened the settings panel.
+  await page.evaluate(()=>{window.delayOutput=true})
   await page.selectOption('#micOutput','')
+  await page.waitForFunction(()=>!!window.releaseOutput)
+  await page.keyboard.press('Escape')
+  await page.locator('#micPanel').waitFor({state:'detached'})
+  await audioPanel(page)
+  await page.locator('#micOutput option[value=phones]').waitFor({state:'attached'})
+  assert.equal(await page.inputValue('#micOutput'),'')
+  assert.equal(await page.getAttribute('#micOutput','aria-busy'),'true')
+  assert.ok(await page.isDisabled('#micOutput'))
+  await page.evaluate(()=>releaseOutput())
   await page.waitForFunction(()=>playbackMeter.context.sinkId==='')
+  assert.equal(await page.getAttribute('#micOutput','aria-busy'),'false')
+  assert.ok(await page.isEnabled('#micOutput'))
+  assert.equal(await page.inputValue('#micOutput'),'')
   assert.ok(await page.evaluate(()=>call===originalCall && mic===originalMic && mic.enabled))
   await page.keyboard.press('Escape')
 }

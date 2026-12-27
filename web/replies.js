@@ -104,16 +104,43 @@ export function chatControls({context,draft,feed,escape,notify,api,refresh,syncD
     onReply()
     draft.focus()
   }
-  function jump(id) {
+  // Filtering wraps matches in <mark>. After grouping messages again,
+  // measure the word in the final layout, which can have a different width.
+  function matchRange(message,match) {
+    const body=message.querySelector('.text')
+    if(!match || !body) return
+    const walker=document.createTreeWalker(body,NodeFilter.SHOW_TEXT)
+    while(walker.nextNode()) {
+      const node=walker.currentNode, start=node.data.indexOf(match)
+      if(start<0) continue
+      const range=document.createRange()
+      range.setStart(node,start)
+      range.setEnd(node,start+match.length)
+      return range
+    }
+  }
+  function jump(id,match) {
     const message=feed.querySelector('[data-message="'+id+'"]')
     if(!message) return notify('Исходное сообщение уже недоступно.')
     feed.querySelector('.reply-target')?.classList.remove('reply-target')
     message.tabIndex=-1
     message.focus({preventScroll:true})
-    message.scrollIntoView({block:'center',behavior:matchMedia('(prefers-reduced-motion: reduce)').matches?'instant':'smooth'})
+    const behavior=matchMedia('(prefers-reduced-motion: reduce)').matches?'instant':'smooth'
+    const range=matchRange(message,match)
+    if(range && message.offsetHeight>feed.clientHeight) {
+      const line=range.getBoundingClientRect()
+      feed.scrollBy({top:line.top-feed.getBoundingClientRect().top-(feed.clientHeight-line.height)/2,behavior})
+    } else message.scrollIntoView({block:'center',behavior})
     message.classList.add('reply-target')
     clearTimeout(flash)
-    flash=setTimeout(()=>message.classList.remove('reply-target'),1800)
+    if(CSS.highlights) {
+      CSS.highlights.delete('found-word')
+      if(range) CSS.highlights.set('found-word',new Highlight(range))
+    }
+    flash=setTimeout(()=>{
+      message.classList.remove('reply-target')
+      CSS.highlights?.delete('found-word')
+    },1800)
   }
   async function send(id,value) {
     const {channel,server,state,ring,rights}=context()

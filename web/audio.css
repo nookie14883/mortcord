@@ -3,6 +3,7 @@
 #micPanel .mic-device {position:relative;min-width:0;flex:1}
 .mic-device svg {position:absolute;left:12px;top:50%;transform:translateY(-50%);pointer-events:none;color:var(--accent)}
 #micPanel .mic-device select {margin:0;width:100%;padding-left:37px;font-size:13px}
+#micPanel .mic-device select[aria-busy=true] {border-color:var(--accent);cursor:progress}
 #micPanel .mic-monitor {margin:12px 0 3px}
 #micPanel .mic-result {display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:13px}
 #micPanel #micHint {margin:0}

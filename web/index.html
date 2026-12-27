@@ -76,7 +76,10 @@
         <div id="messages"></div>
       </section>
       <footer id="board">
-        <button id="latest" type="button" title="К последним сообщениям" aria-label="К последним сообщениям" hidden></button>
+        <div id="feedJumps">
+          <button id="firstUnread" type="button" title="К первому непрочитанному сообщению" aria-controls="messages" hidden></button>
+          <button id="latest" type="button" title="К последним сообщениям" aria-label="К последним сообщениям" hidden></button>
+        </div>
         <div id="emoji" hidden></div>
         <input type="file" id="attachment" hidden>
         <form id="composer" autocomplete="off">

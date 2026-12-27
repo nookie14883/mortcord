@@ -170,6 +170,41 @@ async function scenario(browser) {
   await hidden(a.locator('#replying'))
   await a.setViewportSize({width:420,height:470})
   assert.ok(await feed.evaluate(el=>el.scrollTop<3))
+
+  stage='Поиск в конце длинного сообщения и переход после щелчка по стрелке'
+  await a.setViewportSize({width:400,height:420})
+  const phrase='Код встречи'
+  const long='Строка для проверки\n'.repeat(35)
+  await send(a,long+phrase+' 1')
+  await send(a,long+phrase+' 2')
+  await input(a).fill('Незаконченная мысль')
+  await a.keyboard.press('Control+f')
+  await a.fill('#search input',phrase)
+  const visibleHit=async index=>{
+    assert.equal(await a.innerText('#results'),index+' из 2')
+    assert.ok(await feed.evaluate(el=>{
+      const box=el.getBoundingClientRect()
+      const mark=el.querySelector('[data-hit] mark').getBoundingClientRect()
+      return mark.top>=box.top && mark.bottom<=box.bottom
+    }),'Подсвеченное совпадение должно быть в окне ленты')
+  }
+  await visibleHit(1)
+  await a.keyboard.press('ArrowDown')
+  await visibleHit(2)
+  await a.keyboard.press('ArrowUp')
+  await visibleHit(1)
+  await a.locator('#searchSteps button').last().click()
+  await visibleHit(2)
+  assert.equal(await a.locator('#search input:focus').count(),1)
+  await a.keyboard.press('Enter')
+  await hidden(a.locator('#search'))
+  await a.locator('#messages .reply-target:focus').filter({hasText:phrase+' 2'}).waitFor()
+  assert.ok(await feed.evaluate(el=>{
+    const range=CSS.highlights.get('found-word').values().next().value
+    const box=el.getBoundingClientRect(),line=range.getBoundingClientRect()
+    return range.toString()==='Код встречи' && line.top>=box.top && line.bottom<=box.bottom
+  }),'Переход в чат должен показывать найденное слово, даже если сообщение выше окна')
+  assert.equal(await input(a).inputValue(),'Незаконченная мысль')
   assert.deepEqual(errors,[])
 }
 
