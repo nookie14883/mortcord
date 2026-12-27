@@ -92,7 +92,7 @@ if (typeof registerProcessor === 'function') {
         // A persistent low rumble can sit just below the first vocal
         // harmonic. Avoid lifting it together with that harmonic.
         const low = i * sampleRate / size < 65 && floor[i] > 1e-6;
-        const target = Math.min(1, Math.max(.11, (ratio - 1.5) * (low ? .045 : .32)));
+        const target = Math.min(1, Math.max(.085, (ratio - 1.5) * (low ? .045 : .32)));
         gain[i] += (target - gain[i]) * (target > gain[i] ? 1 : .55);
         // A key can ring for several frames beyond the initial attack.
         // Keep the vocal bands and limit only new peaks above the recent
@@ -103,11 +103,17 @@ if (typeof registerProcessor === 'function') {
         } else this.reference[i] += .45 * (p - this.reference[i]);
       }
       this.impact = Math.max(0, this.impact - size / 2);
-      for (let i = 0; i < size; i++) {
-        const k = Math.min(i, size - i);
-        const g = gain[k] * .82 + .09 * (gain[k-1] ?? gain[k]) + .09 * (gain[k+1] ?? gain[k]);
-        real[i] *= g;
-        imag[i] *= g;
+      // Real input has mirrored frequency bins. Smooth each pair just once.
+      // DC and Nyquist have no imaginary component and only one neighbour.
+      const half = size/2;
+      real[0] *= gain[0] * .91 + gain[1] * .09;
+      real[half] *= gain[half] * .91 + gain[half-1] * .09;
+      for (let k = 1; k < half; k++) {
+        const g = gain[k] * .82 + .09 * (gain[k-1] + gain[k+1]);
+        real[k] *= g;
+        imag[k] *= g;
+        real[size-k] *= g;
+        imag[size-k] *= g;
       }
       this.fft(1);
       for (let i = 0; i < size; i++) {
@@ -148,7 +154,8 @@ if (typeof registerProcessor === 'function') {
           this.floor = -58;
           this.gainDb = this.measured = this.freeze = this.tail = this.ringing = 0;
           this.nextReport = 0;
-          this.confidence = this.voicedFrames = 0;
+          this.confidence = this.voicedFrames = this.fricative = 0;
+          this.quiet = false;
           this.voiced = false;
         }
         // The native hotkey reports regularly. Expire it on the audio thread
@@ -266,12 +273,23 @@ if (typeof registerProcessor === 'function') {
       }
       this.last = last;
       const power = sum / n, high = diff / n * (sampleRate / 48000) ** 2;
-      const bright = high > .09 * power;
+      const bright = high > .09 * power, raw = db(power);
+      // An unvoiced consonant can precede the first pitch period by 50–100 ms.
+      // Recognise a rise in the sibilant band above a quiet room. It still
+      // has to outlast the click detector and the usual 26 ms gate.
+      const band = high > .18 * power && high < 1.1 * power && raw > this.floor + 7;
+      if (p.noise && band && this.quiet && high > this.high * 2) {
+        this.fricative = sampleRate * .085;
+        this.quiet = false;
+      }
       if (p.noise) this.suppressClick(n, high, bright, power);
       this.ringing = Math.max(0, this.ringing - n);
+      this.fricative = this.ringing ? 0 : Math.max(0,this.fricative - n);
       const smoothing = Math.exp(-n / (sampleRate * (power > this.power ? 0.006 : 0.025)));
       this.power = power + (this.power - power) * smoothing;
-      const raw = db(power), signal = db(this.power);
+      const signal = db(this.power);
+      if (signal < this.floor + 4 && !this.fricative) this.quiet = true;
+      const consonant = band && this.fricative > 0;
       let gain = p.gain, threshold = p.threshold - p.gainDb;
       if (p.calibrate || p.noise) {
         this.measured += n;
@@ -279,7 +297,7 @@ if (typeof registerProcessor === 'function') {
           this.measured = 0;
           this.voiced = !this.ringing && raw > -65 && this.period() > 0;
           this.voicedFrames = this.voiced ? this.voicedFrames+1 : 0;
-          if (!this.voiced && !this.burst && !this.ringing) {
+          if (!this.voiced && !this.burst && !this.ringing && !consonant) {
             const floor = Math.max(-70, Math.min(-16, raw));
             this.floor += (floor - this.floor) * (floor > this.floor ? .25 : .1);
           }
@@ -310,7 +328,7 @@ if (typeof registerProcessor === 'function') {
       this.peak = Math.max(raw, this.peak - 420 * n / sampleRate);
       const limit = threshold - (this.hold ? 3 : 0);
       const evidence = p.calibrate && this.voiced ? Math.min(signal - 6, limit - 2) : limit - 2;
-      if (!this.ringing && raw >= Math.max(evidence, this.peak - 9) && (!bright || this.voiced && !this.burst)) {
+      if (!this.ringing && raw >= Math.max(evidence, this.peak - 9) && (!bright || consonant || this.voiced && !this.burst)) {
         this.candidate = Math.min(sampleRate * .034, this.candidate + n);
       } else this.candidate = Math.max(0, this.candidate - 2 * n);
       const confirmed = !p.noise || (this.candidate >= sampleRate * .026 && (this.voiced || signal >= this.floor + 8));
@@ -398,7 +416,7 @@ function normalize(current, patch) {
   return Object.freeze(next);
 }
 
-export function createMic(prefix, busy, onFailure, onSpeech = () => {}) {
+export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissing) {
   const storageKey = prefix + 'mic';
   let saved;
   try { saved = JSON.parse(localStorage.getItem(storageKey)); } catch {}
@@ -423,7 +441,7 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}) {
     const testing = !!c.phase;
     if (testing) c.output.stream.getAudioTracks()[0].enabled = false;
     const gain = settings.calibrate ? 1 : settings.gain / 100;
-    track.enabled = !c.switching && !c.resumeTimer && gain > 0
+    track.enabled = !c.missing && !c.switching && !c.resumeTimer && gain > 0
       && (testing ? c.phase === 'recording' : allowed && (settings.mode !== 'ptt' || held));
     const enabled = track.enabled && !track.muted;
     if (reset) {
@@ -489,6 +507,26 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}) {
     onFailure('Микрофон отключён. Проверьте устройство и разрешения.');
   }
 
+  function disconnected(c,raw) {
+    if (active !== c || c.raw !== raw || c.missing) return;
+    if (c.standalone || !onMissing) return fail(c);
+    // Keep the output track alive for the call, but never silently switch to
+    // a different physical device or reopen a PTT/muted microphone.
+    c.missing = true;
+    held = allowed = false;
+    clearPreview(c);
+    c.source?.disconnect();
+    c.source = null;
+    sync();
+    onMissing(true);
+  }
+
+  async function reconnect() {
+    const c = active;
+    if (!c?.missing || c.switching) return;
+    await replaceInput(c);
+  }
+
   async function replaceInput(c) {
     const id = ++c.request, prefs = settings;
     const current = () => active === c && c.request === id;
@@ -514,13 +552,15 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}) {
       source.connect(c.node);
       c.source?.disconnect();
       stopTracks(c.raw);
-      Object.assign(c, {raw, source, prefs, switching:false});
-      track.onended = () => { if (c.raw === raw) fail(c); };
+      const restored = c.missing;
+      Object.assign(c, {raw, source, prefs, switching:false, missing:false});
+      track.onended = () => disconnected(c,raw);
       track.onmute = track.onunmute = () => {
         if (c === active && c.raw === raw) sync();
       };
       if (c.standalone) record(c);
       else sync();
+      if (restored) onMissing(false);
     } catch (error) {
       stopTracks(raw);
       if (!current()) return;
@@ -545,7 +585,8 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}) {
     persist();
     const reset = ['mode','key','global','calibrate'].some(k => previous[k] !== settings[k]);
     if (reset || (!settings.calibrate && !settings.gain)) held = false;
-    if (active?.raw && changed(previous,settings)) return replaceInput(active);
+    if (active?.raw && changed(previous,settings) &&
+        (!active.missing || previous.deviceId!==settings.deviceId)) return replaceInput(active);
     if (active?.raw && !active.switching) active.prefs = settings;
     sync(reset || (!settings.calibrate && (!settings.gain || !previous.gain)));
   }
@@ -660,6 +701,7 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}) {
 
   async function test(enable) {
     if (!enable) return cancelTest();
+    if (active?.missing) throw new Error('Сначала подключите микрофон.');
     if (active?.phase) return;
     testWarning = '';
     if (!settings.calibrate && !settings.gain) throw new Error('Для проверки увеличьте усиление выше 0 %.');
@@ -687,7 +729,9 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}) {
 
   return {start, stop, allow, get context() { return active?.context; },
     get epoch() { return active?.epoch; }, mic:{
-    configure, press, test, devices,
+    configure, press, test, devices, reconnect,
+    get missing() { return !!active?.missing; },
+    get switching() { return !!active?.switching; },
     get settings() { return settings; },
     get level() { return level; },
     get calibration() { return active?.calibration ?? null; },

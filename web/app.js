@@ -300,6 +300,7 @@ function renderCall() {
       voice.route?`<span class="relay-status" role="status">${escape(voice.route)}</span>`:''}
     ${room?`<div class="transmission" id="transmission"></div><div class="controls">
     ${voice.serverMuted?`<button class="icon off" disabled title="Микрофон отключён на сервере" aria-label="Микрофон отключён на сервере">${icon('muted')}</button>`:
+      voice.mic.missing?btn('reconnectMic','muted','Переподключить микрофон','','off'):
       btn('mute',voice.muted||voice.deafened?'muted':'mic',voice.muted||voice.deafened?'Включить микрофон':'Отключить микрофон','',voice.muted||voice.deafened?'off':'')}
     ${btn('deafen','headphones',voice.deafened?'Включить звук':'Отключить звук','',voice.deafened?'off':'')}
     ${state.voice.video?share('screen','Показать экран','Остановить показ')+share('camera','Включить камеру','Выключить камеру'):''}</div>`:''}`:'')
@@ -867,6 +868,7 @@ async function action(button) {
       await voice.retryFailed()
       await refresh()
       break
+    case 'reconnectMic': audio.show();break
     case 'mute': voice.toggleMute(); break
     case 'camera':
     case 'screen':

@@ -29,9 +29,10 @@ cargo run --locked
 | Контроль размера ответов и проверка данных перед отрисовкой | [web/protocol.js](../web/protocol.js) |
 | Профиль, шифрование и вложения | [src/privacy.rs](../src/privacy.rs), [web/sealed.js](../web/sealed.js), [web/files.js](../web/files.js), [src/files.rs](../src/files.rs) |
 | Звонки и микрофон | [src/voice.rs](../src/voice.rs), [web/voice.js](../web/voice.js), [web/mic.js](../web/mic.js). [Звуки звонка](../web/sounds.js) синтезируются на устройстве |
+| Воспроизведение | [web/playback.js](../web/playback.js) сводит до семи входящих голосов после индивидуальных регуляторов, отдельно оценивает уровень каждого до ручной поправки и ограничивает общие пики. При недоступном AudioWorklet остаётся ручная громкость |
 | Аудио и видео | [web/audio.js](../web/audio.js) управляет настройками. Фильтр и калибровка работают в AudioWorklet. [web/video.js](../web/video.js) переключает источник в согласованной видеодорожке WebRTC |
 | Видео через сервер | [web/screencodec.js](../web/screencodec.js) кодирует VP8 один раз для всех зрителей на резервном маршруте. [web/screenrelay.js](../web/screenrelay.js) шифрует пакеты и ключи для каждого адресата, восстанавливает темп кадров. [src/voice/video.rs](../src/voice/video.rs) проверяет голосовые сессии, маршруты и права |
-| Резервный голос | [web/codec.js](../web/codec.js) обрабатывает Opus, [web/relay.js](../web/relay.js) шифрует пакеты для каждой пары. [src/voice/relay.rs](../src/voice/relay.rs) проверяет сессии и хранит короткие очереди в памяти |
+| Резервный голос | [web/codec.js](../web/codec.js) обрабатывает моно Opus 40 кбит/с и выравнивает очередь воспроизведения по форме волны. [web/relay.js](../web/relay.js) шифрует пакеты для каждой пары. [src/voice/relay.rs](../src/voice/relay.rs) проверяет сессии и хранит короткие очереди в памяти |
 | Обновления из GitHub | [web/updates.js](../web/updates.js), [загрузка](../src/desktop/github.rs), [проверка SHA-256](../src/desktop/update.rs), [замена EXE](../src/desktop/install.rs) |
 
 Клиент сверяет SHA-256 с данными релиза на GitHub. Отдельной подписи автора нет. В режиме отладки `cargo run --locked -- --server` журнал `data/mortcord.log` хранится открытым текстом. Этот режим занимает тот же порт, что и приложение.
@@ -54,6 +55,8 @@ cargo build --locked
 node tests/drafts.cjs
 node tests/sealed.cjs
 node tests/mic.cjs
+node tests/playback.cjs
+node tests/codec.cjs
 node tests/screencodec.cjs
 node tests/sounds.cjs
 node tests/updates.cjs

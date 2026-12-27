@@ -3,7 +3,8 @@
 const RATE = 48000, FRAME = 960, COUNT = 5, SAMPLES = FRAME * COUNT;
 const FRAME_US = 20000, HEADER = 1 + COUNT, MAX_BYTES = HEADER + COUNT * 255;
 const decoderConfig = {codec:'opus', sampleRate:RATE, numberOfChannels:1};
-const encoderConfig = {...decoderConfig, bitrate:32000, bitrateMode:'constant',
+// 5 × 100 bytes at 40 kb/s. Even a repair packet fits the original envelope.
+const encoderConfig = {...decoderConfig, bitrate:40000, bitrateMode:'constant',
   opus:{format:'opus', frameDuration:FRAME_US}};
 
 export async function codecAvailable() {
@@ -76,6 +77,7 @@ export function encodeVoice(context, processedStream, onPacket, onError, epoch =
   const [track] = processedStream.getAudioTracks();
   let closed = false, source, worklet, encoder, packet, count, offset, capturedAt, revision, timestamp = 0;
   const enabled = () => track.enabled && !track.muted && track.readyState === 'live';
+  let lastEpoch = epoch(), wasEnabled = enabled();
 
   function close() {
     if (closed) return;
@@ -118,8 +120,14 @@ export function encodeVoice(context, processedStream, onPacket, onError, epoch =
     if (closed) return;
     worklet.port.postMessage('ready');
     timestamp += COUNT * FRAME_US;
+    // A rapid mute/unmute can fit inside a single worklet block. Discard its
+    // pre-mute samples even if the track has already reopened by delivery.
+    const active = enabled(), current = epoch();
+    const interrupted = wasEnabled && lastEpoch !== current;
+    wasEnabled = active;
+    lastEpoch = current;
     // Drop stale or unfinished audio. Never flush a tail across mute/PTT.
-    if (!pcm || !enabled() || packet || context.currentTime - time > 0.2) {
+    if (!pcm || !active || interrupted || packet || context.currentTime - time > 0.2) {
       if (encoder.state === 'configured') encoder.reset();
       packet = null;
       onPacket(null);
@@ -128,7 +136,7 @@ export function encodeVoice(context, processedStream, onPacket, onError, epoch =
     try {
       if (encoder.state === 'unconfigured') encoder.configure(encoderConfig);
       capturedAt = time;
-      revision = epoch();
+      revision = current;
       packet = new Uint8Array(MAX_BYTES);
       packet[0] = 1;
       count = 0;
@@ -155,17 +163,49 @@ export function encodeVoice(context, processedStream, onPacket, onError, epoch =
   return {close};
 }
 
+// Correct drift inside a block, keeping playback at the original sample rate.
+// Find a nearby matching waveform, then overlap 5 ms to repeat or skip a few
+// milliseconds without changing pitch or cutting at an arbitrary sample.
+function adjustPlayout(samples, error) {
+  if (Math.abs(error) < .008) return samples;
+  const width = 240, mid = (SAMPLES - width) / 2;
+  const target = Math.min(408, Math.round(Math.abs(error) * RATE / 2));
+  const direction = Math.sign(error);
+  let best = Infinity, shift = 0;
+  for (let distance = Math.max(120, target - 144); distance <= target + 144; distance++) {
+    const offset = direction * distance;
+    let diff = 0, power = 1e-8;
+    for (let i = mid; i < mid + width; i += 3) {
+      const a = samples[i], b = samples[i - offset];
+      diff += (a - b) ** 2;
+      power += a * a + b * b;
+    }
+    const cost = diff / power + Math.abs(target - distance) * .00002;
+    if (cost < best) { best = cost; shift = offset; }
+  }
+  const result = new Float32Array(SAMPLES + shift);
+  result.set(samples.subarray(0, mid));
+  for (let i = 0; i < width; i++) {
+    const a = samples[mid + i], b = samples[mid + i - shift];
+    result[mid + i] = a + (b - a) * (i / width);
+  }
+  result.set(samples.subarray(mid + width - shift), mid + width);
+  return result;
+}
+
 export function decodeVoice(context, onError) {
   const node = context.createGain();
   const playing = new Set(), pending = [];
   let decoder, closed = false, timestamp = 0, end = 0;
-  let lastPacket = 0, lastTime = 0, jitter = 0;
+  let lastPacket = 0, nominal = 0, jitter = 0;
 
   function reset() {
     if (decoder && decoder.state !== 'closed') decoder.close();
     decoder = null;
     pending.length = 0;
-    end = lastPacket = lastTime = jitter = 0;
+    end = lastPacket = nominal = jitter = 0;
+    node.gain.cancelScheduledValues(0);
+    node.gain.value = 0;
     for (const source of playing) {
       source.onended = null;
       source.stop();
@@ -195,19 +235,28 @@ export function decodeVoice(context, onError) {
       data.copyTo(block.samples.subarray(block.count * FRAME), {planeIndex:0, format:'f32-planar'});
       if (++block.count !== COUNT) return;
       pending.shift();
-      const buffer = context.createBuffer(1, SAMPLES, RATE);
-      buffer.copyToChannel(block.samples, 0);
+      const now = context.currentTime;
+      const start = end > now ? end : now + (block.contiguous ? .010 : .045);
+      const samples = adjustPlayout(block.samples, block.target - (start - block.nominal));
+      const buffer = context.createBuffer(1, samples.length, RATE);
+      buffer.copyToChannel(samples, 0);
       const source = context.createBufferSource();
       source.buffer = buffer;
       source.connect(node);
       source.onended = () => { playing.delete(source); source.disconnect(); };
       playing.add(source);
-      const now = context.currentTime;
-      // Rebuild the playout cushion after an underrun. Stable links stay
-      // near 60 ms while variable delivery may use up to 140 ms.
-      const start = end > now ? end : now + Math.min(0.14, 0.06 + jitter * 2);
-      source.start(start);
+      // Only fade at a real break. The next timely block cancels the tail
+      // before it starts, avoiding a periodic dip at every packet boundary.
+      if (block.contiguous && end > now + .005) {
+        node.gain.cancelScheduledValues(end - .003);
+      } else {
+        node.gain.setValueAtTime(0, start);
+        node.gain.linearRampToValueAtTime(1, start + .003);
+      }
       end = start + buffer.duration;
+      node.gain.setValueAtTime(1, end - .003);
+      node.gain.linearRampToValueAtTime(0, end);
+      source.start(start);
     } catch { fail(); }
     finally { data.close(); }
   }
@@ -228,17 +277,19 @@ export function decodeVoice(context, onError) {
     }
     if (offset !== bytes.length) return false;
     const now = context.currentTime;
-    if (seq === lastPacket + 1 && lastPacket && now - lastTime < 0.4) {
-      jitter += (Math.abs(now - lastTime - 0.1) - jitter) / 8;
-    }
+    // Follow the earliest arrival clock with a little room for clock skew.
+    // React quickly to late bursts and drain the cushion gradually afterwards.
+    const contiguous = lastPacket > 0 && seq === lastPacket + 1 && now - nominal < .4;
+    nominal = contiguous ? Math.min(now, nominal + .1005) : now;
+    jitter = contiguous ? Math.max(now - nominal, jitter * .94) : 0;
+    const target = Math.min(.16, .045 + jitter * 1.25);
     lastPacket = seq;
-    lastTime = now;
     try {
       if (!decoder) {
         decoder = new AudioDecoder({output, error:fail});
         decoder.configure(decoderConfig);
       }
-      pending.push({timestamp, count:0, samples:new Float32Array(SAMPLES)});
+      pending.push({timestamp, count:0, contiguous, nominal, target, samples:new Float32Array(SAMPLES)});
       for (const data of frames) {
         decoder.decode(new EncodedAudioChunk({type:'key', timestamp, duration:FRAME_US, data}));
         timestamp += FRAME_US;

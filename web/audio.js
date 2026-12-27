@@ -18,7 +18,7 @@ export function audioControls(voice,dialog,modal,notify) {
   let revision=0, displayInterval=0
   const byId=id=>document.getElementById(id)
   const panel=()=>byId('micPanel')
-  const testBlocked=()=>voice.connecting || Boolean(voice.channelId && voice.deafened)
+  const testBlocked=()=>voice.connecting || !!mic.switching || Boolean(!mic.missing && voice.channelId && voice.deafened)
   let cueContext
   function stopCue() {
     cueContext?.close().catch(()=>{})
@@ -85,7 +85,7 @@ export function audioControls(voice,dialog,modal,notify) {
     if(!row) return
     const s=mic.settings
     const muted=voice.muted||voice.deafened||voice.serverMuted
-    const label=voice.serverMuted?'Микрофон отключён на сервере':mic.testing?'Проверка · звук только у вас':
+    const label=voice.serverMuted?'Микрофон отключён на сервере':mic.missing?'Нет микрофона':mic.testing?'Проверка · звук только у вас':
       muted?'Микрофон выключен':mic.transmitting?'Передача голоса':
       s.mode==='ptt'?'Удерживайте '+keyLabel(s.key):'Активация голосом'
     if(row.textContent!==label) row.textContent=label
@@ -176,6 +176,7 @@ export function audioControls(voice,dialog,modal,notify) {
       native && !backgroundKey.test(s.key)?'Для работы в фоне выберите F1–F12 или боковую кнопку мыши.':
       'Удерживайте кнопку в окне Mortcord.'
     for(const id of ['Noise','Agc','Echo','Global','Calibrate']) byId('mic'+id).checked=s[id.toLowerCase()]
+    byId('micBalance').checked=voice.balance!==false
     for(const id of ['Threshold','Gain']) {
       const val=s[id.toLowerCase()]
       byId('mic'+id).value=val
@@ -191,9 +192,10 @@ export function audioControls(voice,dialog,modal,notify) {
     const test=byId('micTest')
     const phase=mic.testPhase
     el.dataset.phase=phase
+    el.dataset.missing=String(!!mic.missing)
     test.disabled=testBlocked()
     test.setAttribute('aria-pressed',String(mic.testing))
-    test.textContent=mic.testing?'Остановить':'Проверить'
+    test.textContent=mic.missing?(mic.switching?'Подключение…':'Подключить'):mic.testing?'Остановить':'Проверить'
     byId('micDevice').disabled=mic.testing
     byId('micOptions').disabled=mic.testing
     byId('micReset').disabled=mic.testing
@@ -203,7 +205,8 @@ export function audioControls(voice,dialog,modal,notify) {
     byId('micMeter').hidden=phase==='playing'
     const hint=byId('micHint')
     hint.classList.toggle('invalid',!!mic.testWarning)
-    hint.textContent=mic.testWarning || (voice.channelId && voice.deafened?'Для проверки включите звук в звонке.':
+    hint.textContent=mic.missing?'Выберите устройство или подключите прежнее. После подключения микрофон останется выключенным.':
+      mic.testWarning || (voice.channelId && voice.deafened?'Для проверки включите звук в звонке.':
       phase==='recording'?'Скажите пару слов. Запись услышите только вы.':
       phase==='playing'?'Звук только у вас. Запись не сохраняется.':
       voice.channelId?'На время проверки передача в канал остановится.':'Проба на 3 секунды. Запись не сохраняется.')
@@ -216,7 +219,8 @@ export function audioControls(voice,dialog,modal,notify) {
     if(change===revision) {draw();sync()}
   }
   function meter(el) {
-    if(el.dataset.phase!==mic.testPhase || byId('micTest').disabled!==testBlocked()) preview(el)
+    if(el.dataset.phase!==mic.testPhase || byId('micTest').disabled!==testBlocked() ||
+      el.dataset.missing!==String(!!mic.missing)) preview(el)
     const hint=byId('autoHint'), ptt=mic.settings.mode==='ptt'
     const auto=mic.settings.calibrate && mic.calibration
     const summary=auto?
@@ -239,7 +243,7 @@ export function audioControls(voice,dialog,modal,notify) {
     }
     const label=phase==='starting'?'Подключение…':phase==='recording'?'Запись · '+left+' с':
       phase==='playing'?'Прослушивание':!voice.channelId?'Микрофон не активен':
-      voice.serverMuted?'Микрофон отключён на сервере':
+      mic.missing?'Устройство отключено':voice.serverMuted?'Микрофон отключён на сервере':
       voice.deafened||voice.muted?'Микрофон выключен':mic.transmitting?'Передача голоса':
       mic.settings.mode==='ptt'?'Рация на паузе':'Ожидание голоса'
     const status=byId('micStatus'), level=byId('micLevel')
@@ -284,6 +288,7 @@ export function audioControls(voice,dialog,modal,notify) {
         ${toggle('Noise','Подавление шума<small>Гул, фон и клавиатура</small>')}
         ${toggle('Echo','Подавление эха')}
       </div>
+      ${toggle('Balance','Выровнять голоса<small>Меньше перепадов громкости между собеседниками</small>')}
       <div class="cue-volume">${range('Cues','Звуки звонка',0,100)}
         <button type="button" class="secondary" id="cuePreview" title="Послушать звук входа" aria-label="Послушать звук входа">${icon('volume',18)}</button>
       </div>
@@ -301,6 +306,7 @@ export function audioControls(voice,dialog,modal,notify) {
       if(button.id==='cuePreview') await listen()
       if(button.id==='micReset') {
         stopCue()
+        voice.setBalance?.(true)
         voice.sounds.setVolume()
         await apply({mode:'voice',gain:100,threshold:-45,key:'F8',noise:true,echo:true,agc:false,calibrate:false,deviceId:'',global:false})
       }
@@ -308,7 +314,7 @@ export function audioControls(voice,dialog,modal,notify) {
         stopCue()
         error('')
         try {
-          const change=mic.test(!mic.testing)
+          const change=mic.missing?mic.reconnect():mic.test(!mic.testing)
           draw()
           await change
           if(!el.isConnected || !dialog.open) return
@@ -320,6 +326,10 @@ export function audioControls(voice,dialog,modal,notify) {
     el.addEventListener('input',e=>{
       const t=e.target
       if(!t.matches('input,select')) return
+      if(t.id==='micBalance') {
+        voice.setBalance?.(t.checked)
+        return
+      }
       if(t.id==='micCues') {
         stopCue()
         voice.sounds.setVolume(t.valueAsNumber)

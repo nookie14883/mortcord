@@ -45,6 +45,7 @@ function observeAudio(synthetic) {
   window.descriptions = 0
   const connect=AudioNode.prototype.connect
   AudioNode.prototype.connect=function(node,...args){
+    if(this instanceof AudioWorkletNode && node===this.context.destination && this.numberOfInputs===7) window.hasMix=true
     if(this instanceof MediaStreamAudioSourceNode && node instanceof GainNode) {
       const meter=window.playbackMeter=this.context.createAnalyser()
       meter.fftSize=2048
@@ -200,6 +201,12 @@ async function checkListenerVolume(owner,peer) {
 
 async function checkMicSetup(page) {
   await audioPanel(page)
+  assert.ok(await page.isChecked('#micBalance'))
+  await page.uncheck('#micBalance')
+  await page.keyboard.press('Escape')
+  await audioPanel(page)
+  assert.equal(await page.isChecked('#micBalance'),false)
+  await page.check('#micBalance')
   assert.equal(await page.evaluate(()=>!!window.mic),false)
   await page.click('#micTest')
   await page.locator('#micTest[aria-pressed=true]').waitFor()
@@ -389,6 +396,46 @@ async function checkCueVolume(page) {
 }
 
 // Только разбор настроек. Синтетические адреса не передаются в RTCPeerConnection.
+async function checkBuffer(page) {
+  const steps=await page.evaluate(async () => {
+    const {tuneBuffer}=await import('/voice.js')
+    const peer={stable:0}, receiver={jitterBufferTarget:null}
+    return [1,41,23,37,29,25,22,10,9,8].map(j=>{
+      tuneBuffer(peer,receiver,j,0)
+      return receiver.jitterBufferTarget
+    })
+  })
+  assert.deepEqual(steps,[null,100,100,100,100,100,55,55,55,null])
+}
+
+async function checkDisconnectedMic(owner,peer) {
+  await peer.evaluate(()=>{
+    window.beforeUnplug=window.call
+    window.previousInput=window.mic
+    mic.stop()
+    mic.dispatchEvent(new Event('ended'))
+  })
+  await peer.locator('#call [data-action=reconnectMic]').waitFor()
+  await status(owner,'Борис','mic')
+  await silent(owner,'Микрофон не закрылся после потери устройства')
+  await waitForAudio(peer)
+  await click(peer,'reconnectMic')
+  await peer.locator('#micTest').filter({hasText:'Подключить'}).waitFor()
+  assert.ok(await peer.evaluate(()=>previousInput===mic && call===beforeUnplug))
+  await peer.evaluate(()=>{window.denyNext=true})
+  await peer.click('#micTest')
+  await peer.locator('#micError').filter({hasText:'Нет доступа'}).waitFor()
+  await peer.click('#micTest')
+  await peer.waitForFunction(()=>mic!==previousInput && mic.readyState==='live' && !mic.enabled)
+  await peer.keyboard.press('Escape')
+  await silent(owner,'Микрофон открылся без явного включения')
+  await click(peer,'mute')
+  await audible(owner,'Не восстановился голос после переподключения')
+  await status(owner,'Борис','on')
+  assert.ok(await peer.evaluate(()=>call===beforeUnplug && call.connectionState==='connected'))
+  await checkCues(peer,'unmute')
+}
+
 async function checkIceOptions(page) {
   const result = await page.evaluate(async () => {
     const {iceOptions} = await import('/voice.js')
@@ -479,6 +526,7 @@ async function main() {
     const first = await profile(false)
     const owner = await open(first,'Алиса')
     await checkIceOptions(owner)
+    await checkBuffer(owner)
     await click(owner, 'create')
     await enter(owner, 'Студия')
     await owner.locator('.topic').waitFor()
@@ -506,6 +554,7 @@ async function main() {
     await owner.evaluate(()=>{window.dropSignal=true})
     await room(peer, 'Лобби').click()
     await Promise.all([owner, peer].map(waitForAudio))
+    for (const page of [owner,peer]) assert.equal(await page.evaluate(()=>window.hasMix),true)
     assert.equal(await owner.evaluate(()=>descriptions),2,'Одна повторная доставка предложения')
     assert.equal(await peer.evaluate(()=>descriptions),1)
     await owner.evaluate(()=>{
@@ -611,6 +660,7 @@ async function main() {
     await click(peer,'mute')
     await checkCues(peer,'unmute')
     await audible(owner,'Не удалось включить микрофон после снятия ограничений')
+    await checkDisconnectedMic(owner,peer)
     await owner.locator('#people .member').filter({hasText:'Борис'}).click()
     await owner.selectOption('select[name=role]', 'guest')
     await owner.click('#edit .primary')

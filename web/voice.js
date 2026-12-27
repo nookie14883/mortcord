@@ -3,6 +3,7 @@ import {createSounds} from './sounds.js';
 import {voiceKeys, createRelay, temporary} from './relay.js';
 import {createVideo, videoCodecs} from './video.js';
 import {createScreenRelay, screenCodecAvailable} from './screenrelay.js';
+import {playback} from './playback.js';
 
 const MAX_SDP = 16 * 1024;
 const MAX_ROOM = 8;
@@ -99,9 +100,28 @@ function preferOpus(sdp) {
   }).join('\r\n');
 }
 
+// Raise the jitter buffer floor immediately. A single quieter interval is
+// not sufficient evidence to shorten it again on a fluctuating connection.
+export function tuneBuffer(peer,receiver,jitter,loss) {
+  const desired = jitter>=35 || loss>=6 ? 100 : jitter>=15 || loss>=2 ? 55 : 0;
+  const current = receiver.jitterBufferTarget || 0;
+  if (desired < current && ++peer.stable < 3) return;
+  peer.stable = 0;
+  if (desired === current) return;
+  receiver.jitterBufferTarget = desired < current && current > 55 ? 55 : desired || null;
+}
+
 // Optional config object or async provider, evaluated once per explicit join.
 export function createVoice(api, onChange, onError, config = {}, storagePrefix = 'mortcord.', exchange, exchangeVideo) {
   const peers = new Map();
+  const balanceKey = storagePrefix + 'balance';
+  let mixer, balance = true;
+  try { balance = localStorage.getItem(balanceKey) !== 'off'; } catch {}
+  function setBalance(value) {
+    balance = value === true;
+    mixer?.balance(balance);
+    try { localStorage.setItem(balanceKey, balance ? 'on' : 'off'); } catch {}
+  }
   const volumes = new Map();
   const volumeKey = id => storagePrefix + 'listen.' + id;
   function volume(id) {
@@ -132,6 +152,8 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
     gain.cancelScheduledValues(now);
     if (smooth && value > 0) gain.setTargetAtTime(value, now, .008);
     else gain.setValueAtTime(value, now);
+    mixer?.volume(peer.output,value);
+    return value;
   }
   const speakers = new Set();
   const samples = new Float32Array(2048);
@@ -143,7 +165,12 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
   const capture = createMic(storagePrefix, () => voice.connecting || voice.channelId !== null, message => {
     leave();
     onError(message);
-  }, localSpeech);
+  }, localSpeech, missing => {
+    if (!missing) return onChange();
+    voice.muted = true;
+    syncAudio();
+    onError('Микрофон отключён. В настройках звука можно подключить его снова.');
+  });
   const voice = {
     sounds,
     video: createVideo(peers, () => ({selfId, enabled:!!codecs && !!report, muted:voice.serverMuted, videoRelay}),
@@ -152,6 +179,8 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
     channelId: null, connecting: false, muted: false, deafened: false, serverMuted: false,
     get session() { return session ?? null; },
     get status() { return voice.deafened ? 'deaf' : voice.muted ? 'mic' : 'on'; },
+    get balance() { return balance; },
+    setBalance,
     get quality() {
       const reports = [...peers.values()].map(peer => peer.quality).filter(Boolean);
       if (!reports.length) return null;
@@ -174,6 +203,7 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
     join, leave, update, retryFailed, volume, setVolume,
     toggleMute() {
       if (voice.serverMuted) return;
+      if (voice.mic.missing) return onError('Подключите микрофон в настройках звука.');
       voice.muted = !(voice.muted || voice.deafened);
       voice.deafened = false;
       syncAudio();
@@ -266,14 +296,7 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
           peer.quality = {jitterMs, lossPercent};
           onChange();
         }
-        if ('jitterBufferTarget' in receiver) {
-          const target = jitterMs >= 35 || lossPercent >= 6 ? 100 : jitterMs >= 15 || lossPercent >= 2 ? 55 : null;
-          if (target) peer.stable = 0;
-          else peer.stable = (peer.stable ?? 0) + 1;
-          if ((target || peer.stable >= 3) && receiver.jitterBufferTarget !== target) {
-            receiver.jitterBufferTarget = target;
-          }
-        }
+        if ('jitterBufferTarget' in receiver) tuneBuffer(peer,receiver,jitterMs,lossPercent);
         break;
       }
     } catch { /* Missing statistics or delay controls must not break a call. */ }
@@ -354,7 +377,8 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
     peer.finishIce?.();
     peer.source?.disconnect();
     peer.meter?.disconnect();
-    peer.output?.disconnect();
+    if (mixer) mixer.release(peer.output);
+    else peer.output?.disconnect();
     peer.output = null;
     peer.meter = peer.source = peer.track = null;
     peer.receiver = peer.quality = null;
@@ -386,6 +410,8 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
     videoRelay?.close();
     videoRelay = null;
     for (const id of peers.keys()) closePeer(id);
+    mixer?.close();
+    mixer = null;
     relay?.close();
     relay = null;
     capture.context?.removeEventListener('statechange', resumeAudio);
@@ -440,6 +466,9 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
       if (!keys && !window.RTCPeerConnection) throw new Error('Для звонков обновите WebView2.');
       const processed = await capture.start();
       if (attempt !== generation || !processed) return;
+      const output = await playback(capture.context,balance).catch(() => null);
+      if (attempt !== generation) return output?.close();
+      mixer = output;
       stream = processed;
       watchdog();
       codecs = keys && videoEnabled === true ? videoCodecs() : null;
@@ -540,12 +569,15 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
   function watchAudio(peer, source) {
     peer.source?.disconnect();
     peer.meter?.disconnect();
-    peer.output?.disconnect();
+    if (mixer) mixer.release(peer.output);
+    else peer.output?.disconnect();
     peer.source = source;
     // Both transports share one local playback path. The speech meter sees the original level.
     peer.output = capture.context.createGain();
-    adjustGain(peer);
-    source.connect(peer.output).connect(capture.context.destination);
+    const level = adjustGain(peer);
+    source.connect(peer.output);
+    if (mixer) mixer.connect(peer.output,level);
+    else peer.output.connect(capture.context.destination);
     peer.meter = capture.context.createAnalyser();
     peer.meter.fftSize = samples.length;
     source.connect(peer.meter);
@@ -607,7 +639,7 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
   }
 
   function connect(member, video = !!codecs && member.v5 === true) {
-    const peer = {id:member.id, session:member.session, serverMuted:member.muted !== false,
+    const peer = {id:member.id, session:member.session, stable:0, serverMuted:member.muted !== false,
       key:relay && member.key, v4:member.v4 === true, v5:video, v6:member.v6 === true, videoKind:member.video};
     peers.set(peer.id, peer);
     if (peer.key && member.relay) return fallback(peer, true);

@@ -4,7 +4,7 @@
 
 [![Скачать Mortcord для Windows x64](designs/windows.svg)](https://github.com/nookie14883/mortcord/releases/latest/download/Mortcord-Windows-x64.zip)
 
-[Что нового в 0.14.0](https://github.com/nookie14883/mortcord/releases/tag/v0.14.0) · [Помощь](docs/GUIDE.md) · [Новости](https://t.me/VKUP_AUTO) · [Все версии](https://github.com/nookie14883/mortcord/releases)
+[Что нового в 0.15.0](https://github.com/nookie14883/mortcord/releases/tag/v0.15.0) · [Помощь](docs/GUIDE.md) · [Новости](https://t.me/VKUP_AUTO) · [Все версии](https://github.com/nookie14883/mortcord/releases)
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="designs/white.png">
@@ -15,7 +15,7 @@
 
 1. Распакуйте ZIP и откройте `Mortcord.exe`. Нужны Windows 10/11 x64 и Microsoft Edge WebView2 Runtime.
 2. Создайте сервер или вставьте приглашение. Нажмите на голосовой канал, чтобы начать разговор.
-3. Нажмите волну рядом с ником и проверьте микрофон. Автонастройка подберёт усиление и порог. Для рации удерживайте F8.
+3. Нажмите волну рядом с ником и проверьте микрофон. Автонастройка подберёт усиление и порог. Для рации удерживайте F8. Громкость голосов выравнивается автоматически, а правым кликом можно настроить каждого собеседника.
 4. Нажмите монитор рядом с трубкой и выберите экран или окно. С версии 0.14.0 показ и камера работают и через сервер. Обновиться нужно обоим собеседникам.
 
 Нажмите **Ctrl+J**, чтобы найти чат на любом из своих серверов. Mortcord запоминает последний канал каждого сервера и сохраняет черновики в защищённом хранилище Windows. Если вы перешли на другой сервер во время разговора, нажмите название звонка, чтобы вернуться.
@@ -39,7 +39,7 @@
 <details>
 <summary>Устройство проекта</summary>
 
-Движок и журнал находятся в [src/engine.rs](src/engine.rs) и [src/engine/](src/engine/), служба в [src/beta.rs](src/beta.rs), окно Windows в [src/desktop/](src/desktop/). Клиент [web/](web/) встроен в EXE. WebRTC передаёт голос и видео, AudioWorklet обрабатывает микрофон локально.
+Движок и журнал находятся в [src/engine.rs](src/engine.rs) и [src/engine/](src/engine/), служба в [src/beta.rs](src/beta.rs), окно Windows в [src/desktop/](src/desktop/). Клиент [web/](web/) встроен в EXE. WebRTC передаёт голос и видео. Микрофон и [входящие голоса](web/playback.js) обрабатываются локально в отдельных AudioWorklet.
 
 Для локального запуска через `cargo run --locked` нужны Rust 1.89+, MSVC, Windows SDK, WebView2 и DLL загрузчика из ZIP. [Компоненты, зависимости и тесты](docs/DEVELOPMENT.md) · [Служба Windows](docs/SERVER.md)
 

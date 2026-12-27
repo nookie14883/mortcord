@@ -197,6 +197,34 @@ async function checkFilter(browser,rate) {
     })
     const adjusted=await render(change,true,true)
     const loudRoom=await render(fan.map(x=>8*x),true,true)
+    // Условные «ш» и «с» до появления основного тона. Полосовой шум
+    // с плавным фронтом, затем гласная. Считаем долю исходного сигнала
+    // в первых 65 мс, чтобы громкий фон не выдавать за сохранённую речь.
+    async function initial(hz,level,calibrate) {
+      const input=clean.slice(), consonant=new Float32Array(length)
+      const pole=.91, a=2*pole*Math.cos(2*Math.PI*hz/rate)
+      let prev=0, prev2=0, last=0, last2=0
+      for (let i=0;i<length;i++) {
+        const t=i/rate, x=random()
+        const y=.09*(x-last2)+a*prev-pole*pole*prev2
+        last2=last; last=x; prev2=prev; prev=y
+        const envelope=Math.max(0,Math.min(1,(t-.61)/.012,(.704-t)/.012))
+        consonant[i]=level*envelope*y
+        input[i]+=consonant[i]+fan[i]*.2+(t<.42?keys[i]:0)
+      }
+      const voice=await render(input,true,calibrate)
+      let cross=0, energy=0, ref=0
+      for (let i=Math.round(rate*.655);i<rate*.72;i++) {
+        const expected=consonant[i-Math.round(.04*rate)]
+        cross+=expected*voice[i]
+        energy+=voice[i]**2
+        ref+=expected**2
+      }
+      return {gain:cross/ref,match:cross/Math.sqrt(energy*ref||1)}
+    }
+    const sh=await initial(3800,.05,false), hiss=await initial(6100,.026,true)
+    const below=await initial(3800,.009,false)
+    const steady=await render(fan.map(x=>x*.4+random()*.035),true,true)
     // Убедиться, что восстановлена именно фраза, а не только усилен шум.
     let cross=0, signal=0, target=0
     for (let i=Math.round(rate*1.9); i<rate*2.8; i++) {
@@ -221,6 +249,8 @@ async function checkFilter(browser,rate) {
       typingVoice:rms(talk,.8,2,speech), newRoom:rms(adjusted,.75,1),
       afterLoud:rms(adjusted,1.9,2.15), settled:rms(adjusted,2.5,2.8),
       loudRoom:rms(loudRoom,.8,2.9), similarity:cross/Math.sqrt(signal*target||1),
+      sh:sh.gain, shMatch:sh.match, hiss:hiss.gain, hissMatch:hiss.match,
+      below:below.gain, steady:rms(steady,0,2.9),
     }
   },rate)
   console.log('RMS',rate,Object.fromEntries(Object.entries(result).map(([k,v])=>[k,+v.toFixed(5)])))
@@ -237,6 +267,10 @@ async function checkFilter(browser,rate) {
   assert.ok(result.typingVoice<result.keys*.38,'Резонанс клавиатуры во время разговора')
   assert.ok(result.newRoom<.001 && result.loudRoom<.001,'Изменившийся фон открывает передачу')
   assert.ok(result.afterLoud>.008 && result.settled>.016 && result.similarity>.8,'После громкой фразы пропала тихая речь')
+  assert.ok(result.shMatch>.93 && result.hissMatch>.93,'Обрезано начало шипящей или свистящей согласной')
+  assert.ok([result.sh,result.hiss].every(g=>g>.9 && g<1.1),'Искажение уровня начальной согласной')
+  assert.ok(result.below===0 && result.steady<.00005,'Обойдён ручной порог или постоянный шум открыл передачу')
+  assert.ok(result.held<result.fan*.1,'Фон в рации ослаблен менее чем на 20 дБ')
   await page.close()
 }
 
