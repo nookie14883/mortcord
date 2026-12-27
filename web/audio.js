@@ -342,8 +342,9 @@ export function audioControls(voice,dialog,modal,notify) {
     const hint=byId('micHint')
     const report=!mic.testing && !mic.missing && mic.testReport
     const fix=byId('micFix')
-    fix.hidden=!report?.gain
+    fix.hidden=!report?.gain && !report?.threshold
     if(report?.gain) fix.textContent=(report.gain>mic.settings.gain?'Усилить до ':'Убавить до ')+report.gain+' %'
+    else if(report?.threshold) fix.textContent='Снизить порог до '+report.threshold+' дБ'
     const pending=mic.routing?'Переключение звука…':mic.switching && !mic.testing?'Подключение микрофона…':''
     hint.classList.toggle('invalid',!pending && (!!mic.testWarning || (!mic.missing && zeroGain())))
     hint.textContent=pending || (mic.missing?'Выберите устройство или подключите прежнее. После подключения микрофон останется выключенным.':
@@ -475,7 +476,11 @@ export function audioControls(voice,dialog,modal,notify) {
       cancelCapture()
       if(button.dataset.mode) await apply({mode:button.dataset.mode})
       if(button.id==='cuePreview') await listen()
-      if(button.id==='micFix' && mic.testReport?.gain) await apply({gain:mic.testReport.gain})
+      if(button.id==='micFix') {
+        const fix=mic.testReport
+        if(fix?.gain) await apply({gain:fix.gain})
+        else if(fix?.threshold) await apply({threshold:fix.threshold})
+      }
       if(button.id==='micReset') {
         stopCue()
         voice.setBalance?.(true)

@@ -35,7 +35,7 @@ async function checkMeter(browser) {
     window.db=-100
     const mic={
       settings:{mode:'voice',key:'F8',gain:100,threshold:-45},speaking:false,devices:async()=>[],press(){},
-      async configure(patch) {Object.assign(this.settings,patch)},
+      async configure(patch) {this.testReport=null;Object.assign(this.settings,patch)},
       get level(){counts.level++;return db},
       get transmitting(){counts.status++;return true},
       testPhase:'',get testing(){return !!this.testPhase},testProgress:0,
@@ -139,8 +139,32 @@ async function checkMeter(browser) {
   await page.evaluate(()=>{voice.mic.testPhase='playing';voice.mic.testProgress=0.5})
   await page.clock.runFor(50)
   assert.equal(await page.locator('#micProgress').evaluate(el=>el.value),0.5)
-  await page.evaluate(()=>{voice.mic.testPhase='';window.db=-100})
+  const ignored=await page.evaluate(async()=>{
+    const {checkSilence}=await import('/mic.js')
+    const phrase=Array.from({length:86},(_,i)=>i>=20 && i<52?-34:-54)
+    const manual={mode:'voice',threshold:-20}
+    Object.assign(voice.mic.settings,manual)
+    voice.mic.testReport=checkSilence(phrase,manual)
+    voice.mic.testPhase=''
+    window.db=-100
+    const flat=value=>phrase.map(()=>value)
+    return [
+      checkSilence(flat(-100),manual),checkSilence(flat(-35),manual),
+      checkSilence(phrase.map((v,i)=>i===17?-22:-65),manual),
+      checkSilence(phrase.map((v,i)=>i%4?-65:-30),manual),
+      checkSilence(phrase.map(v=>Math.max(v,-41)),manual),
+      checkSilence(phrase,{...manual,calibrate:true}),
+      checkSilence(phrase,{...manual,mode:'ptt'})
+    ].every(r=>!r.threshold && !r.text.includes('порог'))
+  })
+  assert.ok(ignored,'Не предлагать снижение порога для шума, щелчков, рации или автокалибровки')
   await page.clock.runFor(50)
+  assert.equal(await page.textContent('#micFix'),'Снизить порог до -40 дБ')
+  assert.equal(await page.evaluate(()=>voice.mic.settings.threshold),-20)
+  await click('#micFix')
+  assert.equal(await page.inputValue('#micThreshold'),'-40')
+  assert.equal(await page.inputValue('#micGain'),'100')
+  assert.ok(await page.isHidden('#micFix'))
   assert.deepEqual(await measure(),idle)
   console.log('OK: на 200 Гц за секунду при постоянном уровне',stable.level,'чтений, 0 записей. В простое и фоне нет опроса')
   await page.evaluate(()=>{
@@ -250,14 +274,20 @@ async function checkFilter(browser,rate) {
     // Условные «ш» и «с» до появления основного тона. Полосовой шум
     // с плавным фронтом, затем гласная. Считаем долю исходного сигнала
     // в первых 65 мс, чтобы громкий фон не выдавать за сохранённую речь.
+    function bandNoise(hz,pole) {
+      const a=2*pole*Math.cos(2*Math.PI*hz/rate)
+      let prev=0, prev2=0, last=0, last2=0
+      return () => {
+        const x=random(), y=.09*(x-last2)+a*prev-pole*pole*prev2
+        last2=last; last=x; prev2=prev; prev=y
+        return y
+      }
+    }
     async function initial(hz,level,calibrate,afterLoud=false) {
       const input=clean.slice(), consonant=new Float32Array(length)
-      const pole=.91, a=2*pole*Math.cos(2*Math.PI*hz/rate)
-      let prev=0, prev2=0, last=0, last2=0
+      const noise=bandNoise(hz,.91)
       for (let i=0;i<length;i++) {
-        const t=i/rate, x=random()
-        const y=.09*(x-last2)+a*prev-pole*pole*prev2
-        last2=last; last=x; prev2=prev; prev=y
+        const t=i/rate, y=noise()
         const envelope=Math.max(0,Math.min(1,(t-.61)/.012,(.704-t)/.012))
         consonant[i]=level*envelope*y
         const lead=afterLoud ? (t>.05 && t<.24 ? .5*sine(171*t) : 0) : (t<.42?keys[i]:0)
@@ -334,6 +364,42 @@ async function checkFilter(browser,rate) {
     }
     const answer=await reply(.012,.5), direct=await reply(.012,0), repeat=await reply(.46,.5)
     const softStart=await initial(6100,.026,true,true)
+    // У низкого голоса между короткими импульсами есть провалы энергии.
+    // Проверяем амплитуду исходной волны в начале и в середине гласной.
+    const pulses=clean.map((_,i)=>{
+      const t=i/rate, phase=t*(88+2*t)
+      if (t<.7 || t>=2) return 0
+      let sample=0
+      for (let k=1;k<=12;k++) sample+=.012*sine(k*phase)
+      return sample
+    })
+    const lowVoice=await render(pulses,true)
+    function pulseGain(start,end) {
+      let cross=0,ref=0
+      for(let i=Math.round(rate*start);i<rate*end;i++) {
+        cross+=lowVoice[i+Math.round(.04*rate)]*pulses[i]
+        ref+=pulses[i]**2
+      }
+      return cross/ref
+    }
+    // При быстром наборе слабый хвост предыдущей клавиши может дать
+    // ложное совпадение периода прямо перед следующим нажатием.
+    const rapid=new Float32Array(length)
+    for(let k=0;k<28;k++) {
+      const start=Math.round((.15+k*.089)*rate)
+      for(let j=0;j<rate*.085;j++) {
+        const t=j/rate
+        rapid[start+j]+=.07*sine(530*t)*Math.exp(-85*t)+.03*sine(1750*t)*Math.exp(-155*t)+
+          .1*random()*Math.exp(-375*t)+(t>.049?.058*random()*Math.exp(-350*(t-.049)):0)
+      }
+    }
+    const rapidKeys=await render(rapid,true,true)
+    const startSh=await initial(2700,.064,true)
+    // У длительного шипения после тишины то же начало, что у «ш».
+    // Если гласной нет, оно не должно продлевать передачу.
+    const hissNoise=bandNoise(2700,.98)
+    const air=clean.map((_,i)=>.057*hissNoise()*Math.max(0,Math.min(1,(i/rate-.51)/.015)))
+    const newHiss=await render(air,true,true)
     let sin=0,cos=0
     for(let i=rate;i<2*rate;i++) {
       const phase=84*(i/rate-.04)
@@ -378,10 +444,17 @@ async function checkFilter(browser,rate) {
       answer:answer.first, answerEnd:answer.late, answerMatch:answer.match, answerGap:answer.gap,
       direct:direct.first, repeat:repeat.first, repeatEnd:repeat.late,
       softStart:softStart.gain, softMatch:softStart.match,
+      lowStart:pulseGain(.7,.81),lowBody:pulseGain(.81,2),
+      rapidKeys:rms(rapidKeys,0,2.95),startSh:startSh.gain,matchSh:startSh.match,
+      newHiss:rms(newHiss,.83,2.95),
     }
   },rate)
   console.log('RMS',rate,Object.fromEntries(Object.entries(result).map(([k,v])=>[k,+v.toFixed(5)])))
   assert.ok(result.clicks>.005 && result.residual<.00001,'Щелчки открыли микрофон')
+  assert.ok(result.lowStart>.8 && result.lowBody>.94,'Паузы между импульсами низкого голоса закрыли микрофон')
+  assert.ok(result.rapidKeys<.00005,'Хвост предыдущего нажатия пропускает клавиши')
+  assert.ok(result.startSh>.7 && result.matchSh>.86,'Теряется низкая шипящая в начале фразы')
+  assert.ok(result.newHiss<.00005,'Резкое появление шипящего фона удерживает передачу')
   assert.ok(result.onset>.02 && result.speech>.05,'Потеряно начало фразы или голос')
   assert.ok(result.reduced<result.mixed*.15,'Щелчки поверх речи почти не ослаблены')
   assert.ok(result.paused<.00005 && result.held<result.fan*.2,'Постоянный фон в паузе или на рации')
@@ -488,6 +561,20 @@ async function main() {
     await wait(() => !mic.transmitting && !mic.speaking && amplitude() < 0.001)
     await page.evaluate(() => mic.test(true))
     await wait(() => !mic.testing && !!mic.testWarning)
+    assert.ok(await page.evaluate(()=>!mic.testReport),'Постоянный тон не должен менять порог')
+    await page.evaluate(()=>{
+      const now=context.currentTime
+      for (const [at,value] of [[0,.002],[.6,.1],[1.35,.002],[2.25,.1]]) {
+        gain.gain.setValueAtTime(value,now+at)
+      }
+      return mic.test(true)
+    })
+    await wait(()=>!mic.testing && !!mic.testReport?.threshold)
+    assert.ok(await page.evaluate(()=>{
+      gain.gain.cancelScheduledValues(0)
+      gain.gain.value=.1
+      return mic.settings.threshold===-15 && mic.testReport.threshold>=-32 && mic.testReport.threshold<=-26
+    }))
     assert.equal(await page.evaluate(() => playbacks.length),1)
     await page.evaluate(() => mic.configure({mode:'ptt',gain:200,key:'KeyZ'}))
     await wait(() => !raw.enabled && !sent.enabled)

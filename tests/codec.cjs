@@ -9,6 +9,7 @@ async function exercise() {
   if (!await codecAvailable()) throw Error('Нужны AudioWorklet и Opus WebCodecs')
   const count = 120, hz = 437
   const check = (v,reason) => { if (!v) throw Error(reason) }
+  const conversion=[]
 
   // Вместо входного устройства подаём ровно те блоки, которые даёт AudioWorklet.
   // Opus, упаковка, декодирование и воспроизведение остаются настоящими.
@@ -40,24 +41,56 @@ async function exercise() {
         if (i>=count) check(bytes===null,'Передача после выключения микрофона')
         else packets.push(bytes)
       }
-      if (probe) {
-        // Первая половина блока после включения микрофона тиха. Проверяем
-        // вход Opus до сжатия, чтобы обнаружить даже очень короткий хвост.
-        const native = AudioEncoder.prototype.encode
-        const edge = new Float32Array(48)
-        AudioEncoder.prototype.encode = function(data) {
-          data.copyTo(edge,{planeIndex:0,frameCount:edge.length,format:'f32'})
-          return native.call(this,data)
-        }
-        try {
-          const pcm = new Float32Array(rate/10)
-          pcm[rate/20]=.25
-          track.enabled=true
-          const resumed = new Promise(resolve=>{next=resolve})
-          port.onmessage({data:{pcm,time:ctx.currentTime=(count+3)/10}})
-          check(await resumed && edge.every(x=>x===0),'После mute в фильтре остался старый звук')
-        } finally { AudioEncoder.prototype.encode=native }
+      // Контроль на входе Opus отделяет качество пересчёта от потерь сжатия.
+      const native=AudioEncoder.prototype.encode, raw=new Float32Array(4800)
+      AudioEncoder.prototype.encode=function(data) {
+        data.copyTo(raw,{planeIndex:0,format:'f32'})
+        return native.call(this,data)
       }
+      async function send(pcm,steps=1) {
+        const result=new Promise(resolve=>{next=resolve})
+        ctx.currentTime+=steps/10
+        port.onmessage({data:{pcm,time:ctx.currentTime}})
+        check(Boolean(await result)===Boolean(pcm),'Неверное число пакетов после паузы')
+      }
+      try {
+        track.enabled=true
+        const impulse=new Float32Array(rate/10)
+        impulse[rate/20]=.25
+        await send(impulse)
+        check(raw.subarray(0,48).every(x=>x===0),'После mute в фильтре остался старый звук')
+        const delay=raw.indexOf(Math.max(...raw))-2400
+        check(delay>=0 && delay<=14,'Фильтр добавил более 0,3 мс задержки')
+        if(!probe) {
+          // Целое число периодов в каждом блоке. На стыке и внутри блока
+          // волна должна быть одинаковой, в том числе в первых 24 отсчётах.
+          const tone=Float32Array.from(impulse,(_,i)=>{
+            const phase=2*Math.PI*i/rate
+            return .15*Math.sin(1000*phase)+.28*Math.sin(8000*phase)+.14*Math.sin(12000*phase)
+          })
+          await send(tone)
+          await send(tone)
+          if(rate===48000) check(raw.every((x,i)=>x===tone[i]),'Прямой путь 48 кГц изменил отсчёты')
+          function level(freq) {
+            let re=0, im=0
+            for(let i=0;i<raw.length;i++) {
+              const phase=2*Math.PI*freq*i/48000
+              re+=raw[i]*Math.cos(phase)
+              im+=raw[i]*Math.sin(phase)
+            }
+            return Math.hypot(re,im)*2/raw.length
+          }
+          const spur=20*Math.log10(level(11900)/level(8000))
+          const seam=Math.max(...raw.subarray(0,48).map((x,i)=>Math.abs(x-raw[i+480])))
+          conversion.push({rate,delay,seam,k1:level(1000),k8:level(8000),k12:level(12000),spur})
+          await send(impulse,2)
+          check(raw.subarray(0,48).every(x=>x===0),'Через пропущенный блок прошёл хвост фильтра')
+          await send(tone)
+          await send(null)
+          await send(impulse)
+          check(raw.subarray(0,48).every(x=>x===0),'После тишины остался старый звук')
+        }
+      } finally { AudioEncoder.prototype.encode=native }
     } finally { encoder.close(); window.AudioWorkletNode=original }
     return packets
   }
@@ -206,7 +239,7 @@ async function exercise() {
     const packets=await encode(rate,true)
     spectra.push({rate,...await render(48000,packets,false,false,true)})
   }
-  return {rows,spectra}
+  return {rows,spectra,conversion}
 }
 
 async function main() {
@@ -232,10 +265,16 @@ async function main() {
     const timeout = new Promise((_,reject)=>{
       timer=setTimeout(()=>reject(Error('Таймаут декодирования голоса')),30000)
     })
-    const {rows,spectra} = await Promise.race([page.evaluate(exercise),timeout]).finally(()=>clearTimeout(timer))
+    const {rows,spectra,conversion} = await Promise.race([page.evaluate(exercise),timeout]).finally(()=>clearTimeout(timer))
     console.table(rows)
     console.table(spectra)
+    console.table(conversion)
     assert.deepEqual(errors,[])
+    for (const {rate,seam,k1,k8,k12,spur} of conversion) {
+      assert.ok(seam<1e-5,rate+' Гц, разрыв на стыке блоков')
+      assert.ok(Math.abs(k1-.15)<.001 && Math.abs(k8-.28)<.001 && Math.abs(k12-.14)<.001,rate+' Гц, искажение уровня')
+      assert.ok(spur < -60,rate+' Гц, ложная составляющая на 11,9 кГц')
+    }
     for (const {rate,tone,dBc} of spectra) {
       assert.ok(Math.abs(tone-.28)<.03,rate+' Гц, уровень контрольного тона')
       assert.ok(dBc < -50, rate+' Гц, ложная составляющая на 8 кГц')

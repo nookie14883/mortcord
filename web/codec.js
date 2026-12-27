@@ -54,24 +54,12 @@ if (typeof registerProcessor === 'function') {
   });
 }
 
-// Keep complete 100 ms blocks even at 44.1 kHz. A streaming resampler inside
-// AudioEncoder would hold back the final frame until another block arrives.
-function at48k(pcm) {
-  if (pcm.length === SAMPLES) return pcm;
-  const result = new Float32Array(SAMPLES);
-  for (let i = 0; i < SAMPLES; i++) {
-    const x = i * pcm.length / SAMPLES, j = Math.floor(x);
-    result[i] = pcm[j] + ((pcm[j + 1] ?? pcm[j]) - pcm[j]) * (x - j);
-  }
-  return result;
-}
-
-// Downsampling by simply picking samples folds ultrasonic input into speech.
-// A causal windowed-sinc filter needs only ~0.5 ms of history, never a future
-// packet. Cache the fractional phases used by the device (one at 96 kHz).
-function downsampler(size) {
-  const ratio = size / SAMPLES, radius = Math.ceil(12 * ratio);
-  const cutoff = .85 / ratio, phases = [];
+// Keep each 100 ms block complete without waiting for a future packet.
+// Band-limit against the lower of the two rates. This also suppresses
+// spectral images when converting 44.1 to 48 kHz (160 fractional phases).
+function resampler(size) {
+  const scale = Math.max(1, size / SAMPLES), radius = Math.ceil(12 * scale);
+  const cutoff = .85 / scale, phases = [];
   const input = new Float32Array(size + 2 * radius);
   function kernel(phase) {
     const weights = new Float32Array(2 * radius + 1);
@@ -84,7 +72,7 @@ function downsampler(size) {
     for (let k = 0; k < weights.length; k++) weights[k] /= sum;
     return weights;
   }
-  return pcm => {
+  function convert(pcm) {
     input.set(pcm, 2 * radius);
     const result = new Float32Array(SAMPLES);
     for (let i = 0; i < SAMPLES; i++) {
@@ -98,7 +86,9 @@ function downsampler(size) {
     input.copyWithin(0, size);
     input.fill(0, 2 * radius);
     return result;
-  };
+  }
+  // Keep the coefficient cache across pauses, never the preceding audio.
+  return {size, convert, clear:() => input.fill(0)};
 }
 
 // Opus TOC: single frame, mono, exactly 20 ms (SILK, hybrid or CELT).
@@ -112,7 +102,7 @@ export function encodeVoice(context, processedStream, onPacket, onError, epoch =
   const [track] = processedStream.getAudioTracks();
   let closed = false, source, worklet, encoder, packet, count, offset, capturedAt, revision, timestamp = 0;
   const enabled = () => track.enabled && !track.muted && track.readyState === 'live';
-  let lastEpoch = epoch(), wasEnabled = enabled(), downsample;
+  let lastEpoch = epoch(), wasEnabled = enabled(), filter;
 
   function close() {
     if (closed) return;
@@ -125,7 +115,7 @@ export function encodeVoice(context, processedStream, onPacket, onError, epoch =
     }
     source?.disconnect();
     if (encoder && encoder.state !== 'closed') encoder.close();
-    downsample = null;
+    filter = null;
     packet = null;
   }
 
@@ -149,7 +139,7 @@ export function encodeVoice(context, processedStream, onPacket, onError, epoch =
       packet = null;
       if (!bytes) {
         encoder.reset();
-        downsample = null;
+        filter?.clear();
       }
       onPacket(bytes);
     }
@@ -168,16 +158,16 @@ export function encodeVoice(context, processedStream, onPacket, onError, epoch =
     // Drop stale or unfinished audio. Never flush a tail across mute/PTT.
     if (!pcm || !active || interrupted || packet || context.currentTime - time > 0.2) {
       if (encoder.state === 'configured') encoder.reset();
-      downsample = null;
+      filter?.clear();
       packet = null;
       onPacket(null);
       return;
     }
     try {
       if (encoder.state === 'unconfigured') encoder.configure(encoderConfig);
-      if (pcm.length > SAMPLES && (!downsample || time - capturedAt > .15)) {
-        downsample = downsampler(pcm.length);
-      }
+      if (pcm.length === SAMPLES) filter = null;
+      else if (filter?.size !== pcm.length) filter = resampler(pcm.length);
+      else if (time - capturedAt > .15) filter.clear();
       capturedAt = time;
       revision = current;
       packet = new Uint8Array(MAX_BYTES);
@@ -185,7 +175,7 @@ export function encodeVoice(context, processedStream, onPacket, onError, epoch =
       count = 0;
       offset = HEADER;
       const data = new AudioData({format:'f32', sampleRate:RATE, numberOfFrames:SAMPLES,
-        numberOfChannels:1, timestamp, data:downsample ? downsample(pcm) : at48k(pcm)});
+        numberOfChannels:1, timestamp, data:filter ? filter.convert(pcm) : pcm});
       try { encoder.encode(data); } finally { data.close(); }
     } catch { fail(); }
   }
@@ -209,10 +199,13 @@ export function encodeVoice(context, processedStream, onPacket, onError, epoch =
 // Correct drift inside a block, keeping playback at the original sample rate.
 // Find a nearby matching waveform, then overlap 5 ms to repeat or skip a few
 // milliseconds without changing pitch or cutting at an arbitrary sample.
-function adjustPlayout(samples, error) {
+function adjustPlayout(samples, error, missed) {
   if (Math.abs(error) < .008) return samples;
   const width = 240, mid = (SAMPLES - width) / 2;
-  const target = Math.min(408, Math.round(Math.abs(error) * RATE / 2));
+  // After one lost packet allow up to 4 ms more correction to refill the
+  // buffer, avoiding a second underrun on the next slightly late packet.
+  const limit = missed && error > 0 ? 600 : 408;
+  const target = Math.min(limit, Math.round(Math.abs(error) * RATE / 2));
   const direction = Math.sign(error);
   let best = Infinity, shift = 0;
   for (let distance = Math.max(120, target - 144); distance <= target + 144; distance++) {
@@ -280,7 +273,8 @@ export function decodeVoice(context, onError) {
       pending.shift();
       const now = context.currentTime;
       const start = end > now ? end : now + (block.resume ? .010 : .045);
-      const samples = adjustPlayout(block.samples, block.target - (start - block.nominal));
+      const missed = block.resume && !block.contiguous;
+      const samples = adjustPlayout(block.samples, block.target - (start - block.nominal), missed);
       const buffer = context.createBuffer(1, samples.length, RATE);
       buffer.copyToChannel(samples, 0);
       const source = context.createBufferSource();

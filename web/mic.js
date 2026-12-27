@@ -237,7 +237,9 @@ if (typeof registerProcessor === 'function') {
           this.floor = -58;
           this.gainDb = this.measured = this.freeze = this.tail = this.ringing = 0;
           this.nextReport = 0;
-          this.confidence = this.voicedFrames = this.fricative = 0;
+          this.confidence = this.voicedFrames = this.fricative = this.protect = 0;
+          this.trebleFloor = -30;
+          this.hiss = 0;
           this.quiet = false;
           this.voiced = false;
           this.afterLoud = false;
@@ -329,16 +331,19 @@ if (typeof registerProcessor === 'function') {
       }
       // Protect ongoing speech. Only duck the resonating tail when there
       // was no comparable signal before the impact and it is already fading.
-      const period = this.period(duration + fade);
-      // On voiced speech a confirmed strike must not mask a quieter key-up.
-      if (period) this.high = Math.min(this.high, Math.max(this.beforeClick, high));
       let previous = 0;
       for (let i=1; i<=5*fade; i++) previous += delay[(start+size-i)%size] ** 2;
       previous /= 5 * fade;
-      // Quiet consonants can lack a stable pitch. During a phrase, duck the
-      // entire tail only if the pre-impact signal really was below −50 dBFS.
-      const isolated = decaying && !period && previous < this.strike * .05 &&
-        (!this.hold || previous < 1e-5);
+      // The faint, periodic decay of a previous key can still correlate
+      // strongly below −70 dBFS. Don't reconstruct a vowel from that tail.
+      const period = previous > 1e-7 || this.hold ? this.period(duration + fade) : 0;
+      // Allow for a running fan in the gap after a word. Never use a loud
+      // room estimate to mask a consonant or the following voiced segment.
+      const gap = !this.voiced && !this.hiss && previous < 6e-5 && db(previous) < this.floor + 3;
+      const isolated = decaying && !period && previous < this.strike * (gap ? .1 : .05) &&
+        (!this.hold || gap || previous < 1e-5);
+      // A confirmed strike must not mask the quieter key-up a moment later.
+      if (period || isolated) this.high = Math.min(this.high, Math.max(this.beforeClick, high));
       if (isolated || period) {
         this.filter.impact = sampleRate * (period ? .057 : .048);
         this.peak = db(previous);
@@ -399,7 +404,7 @@ if (typeof registerProcessor === 'function') {
       // An unvoiced consonant can precede the first pitch period by 50–100 ms.
       // Recognise a rise in the sibilant band above a quiet room. It still
       // has to outlast the click detector and the usual 26 ms gate.
-      const band = high > .18 * power && high < 1.1 * power && raw > this.floor + 7;
+      const band = bright && high < 1.1 * power && raw > this.floor + 7;
       if (p.noise && band && this.quiet && high > this.high * 2) {
         this.fricative = sampleRate * .085;
         this.quiet = false;
@@ -411,7 +416,26 @@ if (typeof registerProcessor === 'function') {
       this.power = power + (this.power - power) * smoothing;
       const signal = db(this.power);
       if (signal < this.floor + 4 && !this.fricative) this.quiet = true;
-      const consonant = band && this.fricative > 0;
+      // Typing can keep the broad-band envelope above the "quiet" line.
+      // A sustained increase in the sibilant band still marks an onset.
+      // The reference follows the dips between keystrokes, not their peaks.
+      const treble = db(high);
+      const sibilant = this.hiss ? high > .065 * power : bright;
+      const rising = p.noise && !this.ringing && sibilant && high < 1.15 * power &&
+        raw > this.floor + 3 && treble > this.trebleFloor + 8;
+      this.hiss = Math.max(0, Math.min(sampleRate*.095, this.hiss + (rising ? n : -2*n)));
+      const sustained = rising && this.hiss >= sampleRate*.024 && this.hiss < sampleRate*.095;
+      if (!this.burst && !this.voiced && !this.protect) {
+        // A long hiss without a vowel is a new room sound. Learn its
+        // level once so small fluctuations can't restart the onset timer.
+        if (this.hiss >= sampleRate*.095) this.trebleFloor = treble;
+        else {
+          const change = Math.max(-76, treble) - this.trebleFloor;
+          this.trebleFloor += Math.min(28*n/sampleRate,change*.12);
+        }
+      }
+      const consonant = (band && this.fricative > 0) || (rising && this.hiss < sampleRate*.095);
+      this.protect = Math.max(0, this.protect - n);
       let gain = p.gain, threshold = p.threshold - p.gainDb;
       if (p.calibrate || p.noise) {
         this.measured += n;
@@ -419,18 +443,21 @@ if (typeof registerProcessor === 'function') {
           this.measured = 0;
           this.voiced = !this.ringing && raw > -65 && this.period() > 0;
           this.voicedFrames = this.voiced ? this.voicedFrames+1 : 0;
+          if (this.voiced && this.motion > 0 && signal > this.floor + 5) this.protect = sampleRate * .135;
           if (!this.voiced && !this.burst && !this.ringing && !consonant) {
             const floor = Math.max(-70, Math.min(-16, raw));
-            this.floor += (floor - this.floor) * (floor > this.floor ? .25 : .1);
+            const rise = this.protect ? .015 : .25;
+            this.floor += (floor - this.floor) * (floor > this.floor ? rise : .1);
           }
         }
       }
-      this.freeze = this.voiced || this.burst || this.ringing || signal > this.floor + 8
+      this.freeze = this.voiced || this.protect || this.burst || this.ringing || consonant || signal > this.floor + 8
         ? sampleRate * .08 : Math.max(0,this.freeze - n);
       if (p.calibrate) {
         // Measure the gate before gain. Amplifying a quiet speaker must
         // not recursively amplify background noise or keep the gate open.
         threshold = Math.min(-23, Math.max(-59, this.floor + 9));
+        if (sustained) threshold = Math.max(-59, threshold - 3);
         // A quieter speaker can enter before the room estimate settles.
         // Two matching pitch windows let us lower the gate, within bounds.
         if (this.voicedFrames >= 2 && this.confidence > .72) {
@@ -467,9 +494,19 @@ if (typeof registerProcessor === 'function') {
       if (!this.ringing && raw >= Math.max(evidence, this.peak - 9) && (!bright || consonant || this.voiced && !this.burst)) {
         this.candidate = Math.min(sampleRate * .034, this.candidate + n);
       } else this.candidate = Math.max(0, this.candidate - 2 * n);
-      const confirmed = !p.noise || (this.motion > 0 && this.candidate >= sampleRate * .026 && (this.voiced || signal >= this.floor + 8));
-      if (signal >= limit && confirmed) this.hold = sampleRate * 0.24;
-      else this.hold = Math.max(0, this.hold - n);
+      // Low voices often fall well below the peak between pitch pulses.
+      // Two independent pitch windows can confirm a phrase through those gaps.
+      const pitched = this.voicedFrames >= 2 && this.confidence > .72 && !this.ringing &&
+        !this.burst && raw > signal - 9;
+      const confirmed = !p.noise || (this.motion > 0 && (pitched || sustained ||
+        (this.candidate >= sampleRate * .026 && (this.voiced || signal >= this.floor + 8))));
+      this.hold = Math.max(0, this.hold - n);
+      if (signal >= limit && confirmed) {
+        // Keep enough time for a vowel after "sh", but don't prolong a
+        // noise-only onset by the full hangover of an established phrase.
+        const onset = (consonant || this.hiss > 0) && !this.voiced && !this.protect;
+        this.hold = Math.max(this.hold, sampleRate * (onset ? .09 : .24));
+      }
       const gate = !p.automatic || this.hold > 0;
       const open = !p.testing && gate;
       const target = gate ? gain : 0;
@@ -662,6 +699,7 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
     // the audio thread. Reset history before accepting any new microphone data.
     c.output.stream.getAudioTracks()[0].enabled = enabled && !testing;
     const clip = enabled && testing ? new Float32Array(c.context.sampleRate * TEST_SECONDS) : null;
+    if (c.phase === 'recording') c.testLevels = [];
     c.node.port.postMessage({
       enabled, reset, epoch:c.epoch, testing, clip, automatic:settings.mode === 'voice',
       native:held && settings.global && !document.hasFocus(),
@@ -720,6 +758,8 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
     // Keep the output track alive for the call, but never silently switch to
     // a different physical device or reopen a PTT/muted microphone.
     c.missing = true;
+    report = null;
+    testWarning = '';
     held = allowed = false;
     clearPreview(c);
     c.source?.disconnect();
@@ -829,6 +869,7 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
         if (data.clip) return playTest(c, data.clip, data.hot);
         if (data.calibration) c.calibration = data.calibration;
         level = data.level;
+        if (c.phase === 'recording' && Number.isFinite(level)) c.testLevels.push(level);
         transmitting = data.open;
         speech(data.speaking);
       };
@@ -850,6 +891,7 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
     clearTimeout(c.watchdog);
     clearTimeout(c.resumeTimer);
     c.resumeTimer = null;
+    c.testLevels = null;
     c.phase = '';
     if (c.player) {
       c.player.onended = null;
@@ -894,7 +936,9 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
     sync();
     if (c.standalone) stopTracks(c.raw);
     if (!clip.some(value => Math.abs(value) > 0.0003)) {
-      testWarning = 'Не слышно голоса. Проверьте усиление и порог.';
+      const result = checkSilence(c.testLevels,settings);
+      if (result.threshold) report = result;
+      else testWarning = result.text;
       return cancelTest();
     }
     try {
@@ -974,4 +1018,23 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
       return Math.min(1, (active.context.currentTime - active.started) / TEST_SECONDS);
     },
   }};
+}
+
+// Only inspect the existing pre-gate meter readings from this private test.
+export function checkSilence(levels, settings) {
+  const retry = {text:'Голос не слышен. Проверьте микрофон и говорите ближе.'};
+  if (settings.calibrate || settings.mode !== 'voice' || levels.length < 45) return retry;
+  const sorted = [...levels].sort((a,b)=>a-b);
+  const noise = sorted[Math.floor(.3 * sorted.length)];
+  const strong = sorted[Math.floor(.85 * sorted.length)];
+  // Keep the new gate clear of the estimated ambient level. A click or
+  // scattered bursts should not qualify as sustained sound (~200 ms).
+  if (strong < -48 || strong < noise + 15 || sorted.at(-1) >= settings.threshold) return retry;
+  const threshold = Math.max(-52, Math.ceil(strong - 6));
+  let run = 0;
+  for (const level of levels) {
+    run = level >= threshold ? run + 1 : 0;
+    if (run >= 6) return {text:'Сигнал ниже порога.',threshold};
+  }
+  return retry;
 }
