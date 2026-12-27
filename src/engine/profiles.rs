@@ -1,4 +1,5 @@
 use super::*;
+use std::borrow::Cow;
 
 // 46 КиБ после декодирования. Вместе с префиксом и 180 символами UTF-8
 // команда profile_save помещается в сетевой лимит 65 536 байт.
@@ -125,7 +126,7 @@ fn palette(flag: u8) -> usize {
     if flag & 0x80 == 0 { 0 } else { 6 << (flag & 7) }
 }
 
-fn gif(data: &[u8]) -> Option<()> {
+fn gif(data: &[u8]) -> Option<Vec<u8>> {
     if !matches!(data.get(..6)?, b"GIF87a" | b"GIF89a") {
         return None;
     }
@@ -137,10 +138,16 @@ fn gif(data: &[u8]) -> Option<()> {
     }
     let table = palette(header[4]);
     let mut rest = data.get(13 + table..)?;
+    let mut clean = Vec::with_capacity(data.len());
+    clean.extend_from_slice(&data[..13 + table]);
     let mut frames = 0;
     loop {
+        let start = rest;
         match rest {
-            [0x3b] => return (frames != 0).then_some(()),
+            [0x3b] => {
+                clean.push(0x3b);
+                return (frames != 0).then_some(clean);
+            }
             [0x21, _, tail @ ..] => rest = tail,
             [0x2c, x1, x2, y1, y2, w1, w2, h1, h2, flags, tail @ ..] => {
                 let x = u16::from_le_bytes([*x1, *x2]);
@@ -177,22 +184,45 @@ fn gif(data: &[u8]) -> Option<()> {
                 break;
             }
         }
+        // Сохраняем кадры, управление кадрами и счётчик цикла. При чтении
+        // прежнего журнала применяем те же правила без изменений на диске.
+        let block = &start[..start.len() - rest.len()];
+        match block {
+            [0x2c, ..] | [0x21, 0xf9, 4, _, _, _, _, 0] => clean.extend_from_slice(block),
+            [0x21, 0xff, 11, ..]
+                if block.len() >= 19
+                    && matches!(&block[3..14], b"NETSCAPE2.0" | b"ANIMEXTS1.0")
+                    && block[14..16] == [3, 1] =>
+            {
+                clean.extend_from_slice(&block[..18]);
+                clean.push(0);
+            }
+            _ => {}
+        }
     }
 }
 
-fn validate_banner(data: &str) -> Result<(), &'static str> {
-    let valid = data.is_empty()
-        || data
-            .strip_prefix(JPEG)
-            .and_then(decode)
-            .is_some_and(|b| jpeg(&b).is_some())
-        || data
-            .strip_prefix(GIF)
-            .and_then(decode)
-            .is_some_and(|b| gif(&b).is_some());
-    valid
-        .then_some(())
-        .ok_or("Выберите JPEG или GIF до 46 КиБ и 1920 × 1080 пикселей")
+fn gif_url(bytes: &[u8]) -> String {
+    let encoded = crate::files::encode_base64url(bytes)
+        .replace('-', "+")
+        .replace('_', "/");
+    let padding = "=".repeat(encoded.len().next_multiple_of(4) - encoded.len());
+    format!("{GIF}{encoded}{padding}")
+}
+
+fn validate_banner(data: &str) -> Result<Cow<'_, str>, &'static str> {
+    const BAD: &str = "Выберите JPEG или GIF до 46 КиБ и 1920 × 1080 пикселей";
+    if let Some(payload) = data.strip_prefix(GIF) {
+        let bytes = decode(payload).ok_or(BAD)?;
+        let clean = gif(&bytes).ok_or(BAD)?;
+        if clean.len() != bytes.len() {
+            return Ok(Cow::Owned(gif_url(&clean)));
+        }
+    } else if !data.is_empty() {
+        let bytes = data.strip_prefix(JPEG).and_then(decode).ok_or(BAD)?;
+        jpeg(&bytes).ok_or(BAD)?;
+    }
+    Ok(Cow::Borrowed(data))
 }
 
 impl Engine {
@@ -206,11 +236,14 @@ impl Engine {
         if bio.chars().count() > 180 || bio.chars().any(|c| c.is_control() && c != '\n') {
             return Err("Описание профиля должно содержать до 180 символов".into());
         }
+        let banner = validate_banner(banner)?;
         if user.bio != bio || user.banner.data != banner {
-            validate_banner(banner)?;
-            self.journal.append(e)?;
+            self.journal.append(&Entry {
+                args: &[bio, &banner],
+                ..*e
+            })?;
             user.bio = bio.into();
-            user.banner.set(banner);
+            user.banner.set(&banner);
         }
         Ok(())
     }
@@ -226,10 +259,13 @@ impl Engine {
             .iter_mut()
             .find(|s| s.id == server && s.has(e.actor, P::Avatar))
             .ok_or(DENIED)?;
+        let banner = validate_banner(banner)?;
         if server.banner.data != banner {
-            validate_banner(banner)?;
-            self.journal.append(e)?;
-            server.banner.set(banner);
+            self.journal.append(&Entry {
+                args: &[e.args[0], &banner],
+                ..*e
+            })?;
+            server.banner.set(&banner);
         }
         Ok(())
     }
@@ -312,6 +348,58 @@ mod tests {
     }
 
     #[test]
+    fn old_gif_comments_are_hidden_on_replay_and_new_records_are_clean() {
+        let original = decode(&TINY[GIF.len()..]).unwrap();
+        let frame_control = [33, 249, 4, 9, 8, 0, 0, 0];
+        let repeat = b"\x21\xff\x0bNETSCAPE2.0\x03\x01\x04\x00\x00";
+        let make = |extra: &[u8]| {
+            gif_url(
+                &[
+                    &original[..19],
+                    repeat,
+                    extra,
+                    &frame_control,
+                    &original[19..],
+                ]
+                .concat(),
+            )
+        };
+        let clean = make(&[]);
+        let private = make(b"\x21\xfe\x06author\x00\x21\xff\x0bXMP DataXMP\x03abc\x00");
+        assert_eq!(validate_banner(&private).unwrap(), clean);
+        assert_eq!(validate_banner(&clean).unwrap(), clean);
+        let path = temp_journal("gif-history");
+        {
+            let mut e = Engine::open(&path).unwrap();
+            e.execute(A, "start", &["Лена"]).unwrap();
+            e.execute(A, "create_server", &["Тест"]).unwrap();
+            e.execute(A, "server_banner", &["2", &private]).unwrap();
+            drop(e);
+            let saved = std::fs::read_to_string(&path).unwrap();
+            assert!(saved.contains(&clean) && !saved.contains(&private));
+            let mut e = Engine::open(&path).unwrap();
+            e.journal
+                .append(&Entry {
+                    actor: 7,
+                    time: 123,
+                    op: "profile_save",
+                    args: &["", &private],
+                })
+                .unwrap();
+        }
+        let before = std::fs::read(&path).unwrap();
+        {
+            let mut e = Engine::open(&path).unwrap();
+            for args in [["user", "7"], ["server", "2"]] {
+                let banner = e.execute(A, "banner_get", &args).unwrap();
+                assert!(banner.contains(&clean) && !banner.contains(&private));
+            }
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn banners_are_lazy_authorized_and_restored_without_presence() {
         let path = temp_journal("profiles");
         // 1 × 1 GIF с блоками комментария до предельного размера.
@@ -340,7 +428,7 @@ mod tests {
             assert!(
                 e.execute(B, "banner_get", &["user", "7"])
                     .unwrap()
-                    .contains(&image)
+                    .contains(TINY)
             );
             assert!(
                 e.execute(B, "banner_get", &["server", "2"])
@@ -353,6 +441,7 @@ mod tests {
             }
         }
         let log = std::fs::read_to_string(&path).unwrap();
+        assert!(log.contains(TINY) && !log.contains(&image));
         assert!(!log.contains("presence") && !log.contains("banner_get"));
         {
             let mut e = Engine::open_beta(&path, A).unwrap();
@@ -361,7 +450,7 @@ mod tests {
             assert!(
                 e.execute(B, "banner_get", &["user", "7"])
                     .unwrap()
-                    .contains(&image)
+                    .contains(TINY)
             );
             assert!(
                 e.execute(B, "banner_get", &["server", "2"])

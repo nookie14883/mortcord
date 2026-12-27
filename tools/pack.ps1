@@ -2,8 +2,13 @@
 param([switch]$TestPaths)
 $ErrorActionPreference = 'Stop'
 
-function Test-LocalBuildPath([byte[]]$Bytes, [string[]]$Directories) {
+function Test-UnsafeReleaseContent([byte[]]$Bytes, [string[]]$Directories) {
     if ($Bytes.Length -lt 2) { return $false }
+    # Mortcord accepts the invitation payload with or without a URL prefix.
+    # IsMatch does not capture sensitive text in PowerShell's automatic $Matches.
+    $secret = '(?i)(?<![0-9a-f])[0-9a-f]{32}\.[0-9a-f]{64}|' +
+              '-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----|' +
+              'gh[pousr]_[a-z0-9]{36}|github_pat_[a-z0-9_]{64}'
     $paths = foreach ($dir in $Directories) {
         if ($dir) { $dir.Replace('\','/').Replace('//','/').TrimEnd('/') }
     }
@@ -11,6 +16,7 @@ function Test-LocalBuildPath([byte[]]$Bytes, [string[]]$Directories) {
     foreach ($offset in -1,0,1) {
         $text = if ($offset -lt 0) { [Text.Encoding]::UTF8.GetString($Bytes) }
                 else { [Text.Encoding]::Unicode.GetString($Bytes,$offset,$Bytes.Length-$offset) }
+        if ([regex]::IsMatch($text,$secret)) { return $true }
         $text = $text.Replace('\','/')
         if ($text -match '(?:[a-z]:/|(?<![a-z0-9_.-])/)[^\x00-\x1f]{1,2048}\.pdb\b') { return $true }
         $text = $text.Replace('//','/')
@@ -22,18 +28,24 @@ function Test-LocalBuildPath([byte[]]$Bytes, [string[]]$Directories) {
 }
 if ($TestPaths) {
     $dirs = 'D:\work\demo','C:\Profiles\Tester','D:\cargo','E:\rustup'
+    $invite = ('a'*32) + '.' + ('b'*64)
     $samples = 'd:/WORK/demo/src/main.rs','C:\\Profiles\\Tester\\file','D:\cargo\registry','E:/rustup/bin',
                'F:\symbols\app.PDB','//server/symbols/app.pdb'
+    $samples += $invite,("mortcord://join/#$invite"),("https://example.invalid/#join/$invite"),
+               ('-----BEGIN '+'PRIVATE KEY-----'),('-----BEGIN '+'OPENSSH PRIVATE KEY-----'),
+               ('ghp_'+('x'*36)),('ghs_'+('Y'*36)),('github_pat_'+('a'*22)+'_'+('B'*59))
+    $safe = 'src/main.rs mortcord.pdb -----BEGIN PUBLIC KEY----- ghp_example github_pat_example ' +
+            'mortcord://join/#' + ('a'*32) + ' SHA256 ' + ('b'*64) + ' #join/<code>.<key>'
     foreach ($encoding in [Text.Encoding]::UTF8,[Text.Encoding]::Unicode) {
-        if (Test-LocalBuildPath ($encoding.GetBytes('src/main.rs mortcord.pdb')) $dirs) { throw 'Unexpected path match' }
+        if (Test-UnsafeReleaseContent ($encoding.GetBytes($safe)) $dirs) { throw 'Unexpected release check match' }
         foreach ($sample in $samples) {
             $bytes = $encoding.GetBytes($sample)
-            if (!(Test-LocalBuildPath $bytes $dirs) -or !(Test-LocalBuildPath (@(1)+$bytes) $dirs)) {
-                throw 'Expected a local path match'
+            if (!(Test-UnsafeReleaseContent $bytes $dirs) -or !(Test-UnsafeReleaseContent (@(1)+$bytes) $dirs)) {
+                throw 'Expected an unsafe release sample to be blocked'
             }
         }
     }
-    Write-Output 'OK: release path checks'
+    Write-Output 'OK: release path and secret checks'
     return
 }
 
@@ -73,11 +85,20 @@ if (!$manifest.Contains(('version = "{0}"' -f $version)) -or
     throw 'Version mismatch. Check Cargo.toml, TESTING.txt and the release build.'
 }
 $dirs = @($root,$env:USERPROFILE,$env:CARGO_HOME,$env:RUSTUP_HOME)
-foreach ($item in $files.Values) {
+$checks = @($files.Values)
+$notes = "dist\release-$version.md"
+if (Test-Path -LiteralPath 'dist') {
+    if ((Get-Item -LiteralPath 'dist' -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Invalid dist directory' }
+    if (Test-Path -LiteralPath $notes) {
+        if ((Get-Item -LiteralPath $notes -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Invalid release notes' }
+        $checks += $notes
+    }
+}
+foreach ($item in $checks) {
     if ($item.StartsWith('target\webview-sdk\')) { continue } # exact SDK hashes verified above
     $bytes = [IO.File]::ReadAllBytes((Join-Path $root $item))
-    if (Test-LocalBuildPath $bytes $dirs) {
-        throw "Local build path in $item. Check the release files before packaging."
+    if (Test-UnsafeReleaseContent $bytes $dirs) {
+        throw "Local build path or possible secret in $item. Check the release files before packaging."
     }
 }
 $binary = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($exe))

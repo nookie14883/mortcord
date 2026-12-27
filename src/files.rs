@@ -66,7 +66,7 @@ fn decode(value: &str, expected: usize) -> Result<Vec<u8>, &'static str> {
     Ok(bytes)
 }
 
-fn encode(bytes: &[u8]) -> String {
+pub(crate) fn encode_base64url(bytes: &[u8]) -> String {
     let mut out = String::with_capacity((8 * bytes.len()).div_ceil(6));
     let (mut bits, mut count) = (0usize, 0);
     for &byte in bytes {
@@ -83,7 +83,7 @@ fn encode(bytes: &[u8]) -> String {
     out
 }
 
-fn linked(meta: &fs::Metadata) -> bool {
+pub(crate) fn linked(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -537,7 +537,7 @@ impl Store {
                 file.seek(SeekFrom::Start((HEADER + offset) as u64))
                     .map_err(|_| MISSING)?;
                 file.read_exact(&mut chunk).map_err(|_| MISSING)?;
-                Ok(format!(r#"{{"chunk":"{}"}}"#, encode(&chunk)))
+                Ok(format!(r#"{{"chunk":"{}"}}"#, encode_base64url(&chunk)))
             }
             _ => Err(BAD),
         }
@@ -546,6 +546,7 @@ impl Store {
 
 #[cfg(test)]
 mod tests {
+    use super::encode_base64url as encode;
     use super::*;
 
     const ID: &str = "0123456789abcdef0123456789abcdef";

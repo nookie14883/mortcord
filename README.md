@@ -4,7 +4,7 @@
 
 [![Скачать Mortcord для Windows x64](designs/windows.svg)](https://github.com/nookie14883/mortcord/releases/latest/download/Mortcord-Windows-x64.zip)
 
-[Что нового в 0.28.1](https://github.com/nookie14883/mortcord/releases/tag/v0.28.1) · [Помощь](docs/GUIDE.md) · [Новости](https://t.me/VKUP_AUTO) · [Все версии](https://github.com/nookie14883/mortcord/releases)
+[Что нового в 0.28.2](https://github.com/nookie14883/mortcord/releases/tag/v0.28.2) · [Помощь](docs/GUIDE.md) · [Новости](https://t.me/VKUP_AUTO) · [Все версии](https://github.com/nookie14883/mortcord/releases)
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="designs/white.png">
@@ -50,6 +50,8 @@
 <summary>Устройство проекта</summary>
 
 Движок и журнал находятся в [src/engine.rs](src/engine.rs) и [src/engine/](src/engine/), служба в [src/beta.rs](src/beta.rs), окно Windows в [src/desktop/](src/desktop/). Клиент [web/](web/) встроен в EXE. WebRTC передаёт голос и видео. Микрофон и [входящие голоса](web/playback.js) обрабатываются локально в отдельных AudioWorklet.
+
+Перед запуском API [служба проверяет права Windows](src/service/access.rs) на программу, конфигурацию и хранилище. [Требования к установке и резервным копиям](docs/SERVER.md#обслуживание).
 
 Для локального запуска через `cargo run --locked` нужны Rust 1.89+, MSVC, Windows SDK, WebView2 и DLL загрузчика из ZIP. [Компоненты, зависимости и тесты](docs/DEVELOPMENT.md) · [Служба Windows](docs/SERVER.md)
 

@@ -20,8 +20,8 @@ const submit=async p=>{
   await hidden(p.locator('#dialog'))
 }
 
-// Два кадра с луной и звёздами. Комментарий переводит файл за порог сжатия 46 КиБ.
-function moon() {
+// Два кадра с луной и звёздами. Вариант large превышает порог сжатия 46 КиБ.
+function moon(mode='large') {
   const w=96,h=32
   const out=[...Buffer.from('GIF89a'),w,0,h,0,129,0,0,
     ...Buffer.from('413771f498921f183effe7be','hex')]
@@ -29,10 +29,21 @@ function moon() {
     for(let i=0;i<data.length;i+=255) out.push(Math.min(255,data.length-i),...data.subarray(i,i+255))
     out.push(0)
   }
-  out.push(33,255,11,...Buffer.from('NETSCAPE2.0'),3,1,0,0,0,33,254)
-  blocks(Buffer.alloc(48*1024,65))
+  const marker=Buffer.from('private-test-marker')
+  out.push(33,255,11,...Buffer.from('NETSCAPE2.0'),3,1,mode==='large'?0:4,0)
+  if(mode==='private') blocks(marker)
+  else out.push(0)
+  if(mode==='large') {
+    out.push(33,254)
+    blocks(Buffer.alloc(48*1024,65))
+  } else if(mode==='private') {
+    out.push(33,254)
+    blocks(Buffer.concat([Buffer.alloc(270,65),Buffer.from([59,44,33,249]),marker]))
+    out.push(33,255,11,...Buffer.from('XMP DataXMP'))
+    blocks(marker)
+  }
   for(let frame=0;frame<2;frame++) {
-    out.push(33,249,4,0,65,0,0,0,44,0,0,0,0,w,0,h,0,0,2)
+    out.push(33,249,4,mode==='large'?0:9,65,0,0,0,44,0,0,0,0,w,0,h,0,0,2)
     // Очистка перед пикселем оставляет длину кода равной трём битам.
     const data=Buffer.alloc(Math.ceil((w*h*6+3)/8))
     let bit=0
@@ -47,7 +58,9 @@ function moon() {
     emit(5)
     blocks(data)
   }
-  return Buffer.from([...out,59])
+  out.push(59)
+  if(mode==='private') out.push(...marker)
+  return Buffer.from(out)
 }
 
 async function landscape(p) {
@@ -179,7 +192,14 @@ async function scenario(browser) {
   await a.fill('#edit input[name=name]',name)
   await a.fill('#edit textarea[name=bio]',bio)
   await a.selectOption('#edit select[name=status]','dnd')
-  await a.locator('#edit .art-picker input').setInputFiles({name:'moon.gif',mimeType:'image/gif',buffer:moon()})
+  const pick=a.locator('#edit .art-picker input')
+  await pick.setInputFiles({name:'small.gif',mimeType:'image/gif',buffer:moon('private')})
+  await art(a,'#edit .art-picker','gif')
+  const cleaned=await a.locator('#edit').evaluate(el=>el.art.split(',')[1])
+  assert.ok(Buffer.from(cleaned,'base64').equals(moon('clean')),
+    'Удаляем служебные данные GIF, сохраняя кадры, прозрачность, задержки и число повторов')
+  await pick.setInputFiles({name:'moon.gif',mimeType:'image/gif',buffer:moon()})
+  await a.waitForFunction(()=>!document.querySelector('#edit').artBusy)
   await art(a,'#edit .art-picker','gif')
   stage='Аватар сохраняется вместе с черновиком профиля'
   await a.click('#edit [data-action=userAvatar]')

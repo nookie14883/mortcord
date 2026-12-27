@@ -2,6 +2,54 @@
 const limit=46*1024
 const asGif=bytes=>'data:image/gif;base64,'+btoa(String.fromCharCode(...bytes))
 
+// У небольших GIF сохраняем исходные кадры без перекодировки. Пропускаем
+// комментарии и служебные расширения по длине блоков, не просматривая пиксели.
+function cleanGif(bytes) {
+  const invalid=()=>{throw new Error('Не удалось прочитать GIF.')}
+  const table=flags=>flags&128?6<<(flags&7):0
+  if(!/^GIF8[79]a$/.test(String.fromCharCode(...bytes.subarray(0,6)))) invalid()
+  let pos=13+table(bytes[10]),written=pos,frames=0
+  while(pos<bytes.length) {
+    const start=pos,kind=bytes[pos++]
+    if(kind===0x3b && frames) {
+      bytes[written++]=0x3b
+      return bytes.subarray(0,written)
+    }
+    let label
+    if(kind===0x2c) {
+      // Дескриптор кадра, локальная палитра и размер кода LZW.
+      pos+=9+table(bytes[pos+8])
+      if(!(bytes[pos]>=2 && bytes[pos]<=8 && bytes[pos+1])) invalid()
+      pos++
+      frames++
+    } else if(kind===0x21) label=bytes[pos++]
+    else invalid()
+    const data=pos
+    while(true) {
+      if(pos>=bytes.length) invalid()
+      const n=bytes[pos++]
+      if(!n) break
+      pos+=n
+    }
+    if(label===0xf9) {
+      // Graphic Control Extension: задержка, прозрачность, смена кадра.
+      if(bytes[data]!==4 || pos-data!==6) invalid()
+    } else if(label===0xff) {
+      const app=String.fromCharCode(...bytes.subarray(data+1,data+12))
+      if(bytes[data]!==11 || !['NETSCAPE2.0','ANIMEXTS1.0'].includes(app) ||
+        bytes[data+12]!==3 || bytes[data+13]!==1) continue
+      // У расширения цикла нужен только счётчик, без произвольных данных.
+      bytes.copyWithin(written,start,data+16)
+      written+=data+16-start
+      bytes[written++]=0
+      continue
+    } else if(kind!==0x2c) continue
+    bytes.copyWithin(written,start,pos)
+    written+=pos-start
+  }
+  invalid()
+}
+
 function crop(source,w,h,width,ratio) {
   const canvas=document.createElement('canvas')
   canvas.width=width
@@ -82,7 +130,7 @@ export async function bannerFile(file,server) {
     const bytes=new Uint8Array(await file.arrayBuffer())
     const w=bytes[6]+bytes[7]*256,h=bytes[8]+bytes[9]*256
     if(!w||!h||w*h>12e6) throw new Error('Слишком большая GIF.')
-    if(bytes.length<=limit && w<=1920 && h<=1080) return asGif(bytes)
+    if(bytes.length<=limit && w<=1920 && h<=1080) return asGif(cleanGif(bytes))
     return animate(bytes,w,h,ratio)
   }
   const bitmap=await createImageBitmap(file)

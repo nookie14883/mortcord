@@ -5,7 +5,7 @@ use std::net::TcpStream;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-const MAX_HEAD: u64 = 8192;
+pub(crate) const MAX_HEAD: usize = 8192;
 const MAX_BODY: usize = 96 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -100,18 +100,9 @@ struct Request {
     body: String,
 }
 
-// Общие правила для двух HTTP/1.1 входов. Принимаем один запрос на соединение.
-pub(crate) fn read_headers(input: &mut impl BufRead) -> Option<(String, HashMap<String, String>)> {
-    let mut head = String::new();
-    let mut bounded = input.take(MAX_HEAD);
-    loop {
-        if bounded.read_line(&mut head).ok()? == 0 {
-            return None;
-        }
-        if head.ends_with("\r\n\r\n") {
-            break;
-        }
-    }
+// Общие правила для двух HTTP/1.1 входов. Значения заимствуем из буфера,
+// чтобы заголовок X-Mortcord не копировался в таблицу строк.
+pub(crate) fn parse_headers(head: &str) -> Option<(&str, HashMap<String, &str>)> {
     let mut lines = head.strip_suffix("\r\n\r\n")?.split("\r\n");
     let start = lines.next()?;
     if !start.bytes().all(|c| (32..=126).contains(&c)) {
@@ -125,7 +116,7 @@ pub(crate) fn read_headers(input: &mut impl BufRead) -> Option<(String, HashMap<
             || !key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
             || value.chars().any(char::is_control)
             || headers
-                .insert(key.to_ascii_lowercase(), value.trim_matches(' ').to_owned())
+                .insert(key.to_ascii_lowercase(), value.trim_matches(' '))
                 .is_some()
         {
             return None;
@@ -151,10 +142,10 @@ pub(crate) fn read_headers(input: &mut impl BufRead) -> Option<(String, HashMap<
     {
         return None;
     }
-    Some((start.to_owned(), headers))
+    Some((start, headers))
 }
 
-pub(crate) fn text_request(headers: &HashMap<String, String>) -> bool {
+pub(crate) fn text_request(headers: &HashMap<String, &str>) -> bool {
     // У старых клиентов заголовок может отсутствовать.
     headers.get("content-type").is_none_or(|value| {
         let mut fields = value.split(';');
@@ -169,11 +160,18 @@ pub(crate) fn text_request(headers: &HashMap<String, String>) -> bool {
 }
 
 fn parse_at(mut input: impl BufRead, port: u16) -> Option<Request> {
-    let (line, headers) = read_headers(&mut input)?;
+    let mut raw = String::new();
+    let mut bounded = input.by_ref().take(MAX_HEAD as u64);
+    while !raw.ends_with("\r\n\r\n") {
+        if bounded.read_line(&mut raw).ok()? == 0 {
+            return None;
+        }
+    }
+    let (line, headers) = parse_headers(&raw)?;
     let mut start = line.split(' ');
     let method = start.next()?;
     let path = start.next()?.to_owned();
-    let host = headers.get("host")?.as_str();
+    let host = *headers.get("host")?;
     if start.next()? != "HTTP/1.1"
         || start.next().is_some()
         || !path.starts_with('/')
@@ -182,7 +180,7 @@ fn parse_at(mut input: impl BufRead, port: u16) -> Option<Request> {
         return None;
     }
     if method == "GET" {
-        if headers.get("content-length").is_some_and(|s| s != "0")
+        if headers.get("content-length").is_some_and(|s| *s != "0")
             || headers.contains_key("x-mortcord")
         {
             return None;
@@ -200,7 +198,7 @@ fn parse_at(mut input: impl BufRead, port: u16) -> Option<Request> {
     {
         return None;
     }
-    let token = headers.get("x-mortcord")?;
+    let token = *headers.get("x-mortcord")?;
     if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }

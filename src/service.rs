@@ -1,4 +1,5 @@
 //! Windows SCM entry point. The service does not serve the WebView UI.
+mod access;
 mod route;
 
 use std::ffi::c_void;
@@ -80,6 +81,8 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
     let result = (|| -> io::Result<()> {
         let exe = std::env::current_exe()?;
         let root = exe.parent().ok_or(io::ErrorKind::NotFound)?;
+        let _root_guard = crate::files::hold_state_dir(root)?;
+        access::verify(root, &exe)?;
         let state = root.join("state");
         let _guard = prepare_storage(&state)?;
         let engine = crate::beta::start(root)?;

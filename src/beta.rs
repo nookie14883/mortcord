@@ -2,12 +2,12 @@
 //! Desktop assets, the CLI and the local development API are never served here.
 use crate::{
     Engine,
-    http::{Deadline, read_headers, text_request},
+    http::{Deadline, MAX_HEAD, parse_headers, text_request},
     privacy, quote,
 };
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, RandomState};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -135,7 +135,7 @@ impl Limits {
         Some(row)
     }
 
-    fn admit_head(&mut self, head: &Head, now: Instant) -> bool {
+    fn admit_head<T>(&mut self, head: &Head<T>, now: Instant) -> bool {
         let Some(row) = self.window(head.ip, now) else {
             return false;
         };
@@ -175,22 +175,22 @@ impl Limits {
     }
 }
 
-struct Head {
+struct Head<T = String> {
     ip: IpAddr,
-    post: Option<(String, usize)>,
+    post: Option<(T, usize)>,
     page: Option<bool>,
 }
 
-fn read_head(input: &mut impl BufRead) -> Option<Head> {
-    let (line, headers) = read_headers(input)?;
+fn parse_head(raw: &[u8]) -> Option<Head<&str>> {
+    let (line, headers) = parse_headers(std::str::from_utf8(raw).ok()?)?;
     if matches!(
-        line.as_str(),
+        line,
         "GET /mortcord/v1 HTTP/1.1" | "GET /mortcord/v1?open.js HTTP/1.1"
     ) {
-        if headers.get("x-forwarded-proto")? != "https"
+        if *headers.get("x-forwarded-proto")? != "https"
             || headers.contains_key("x-mortcord")
             || headers.contains_key("authorization")
-            || headers.get("content-length").is_some_and(|s| s != "0")
+            || headers.get("content-length").is_some_and(|s| *s != "0")
         {
             return None;
         }
@@ -200,13 +200,13 @@ fn read_head(input: &mut impl BufRead) -> Option<Head> {
             page: Some(line.contains("?open.js")),
         });
     }
-    let options = match line.as_str() {
+    let options = match line {
         "OPTIONS /mortcord/v1 HTTP/1.1" => true,
         "POST /mortcord/v1 HTTP/1.1" => false,
         _ => return None,
     };
-    if headers.get("origin")? != ORIGIN
-        || headers.get("x-forwarded-proto")? != "https"
+    if *headers.get("origin")? != ORIGIN
+        || *headers.get("x-forwarded-proto")? != "https"
         || !text_request(&headers)
     {
         return None;
@@ -215,7 +215,7 @@ fn read_head(input: &mut impl BufRead) -> Option<Head> {
     let ip = headers.get("x-forwarded-for")?.parse().ok()?;
     if options {
         if headers.contains_key("x-mortcord")
-            || headers.get("content-length").is_some_and(|s| s != "0")
+            || headers.get("content-length").is_some_and(|s| *s != "0")
             || headers
                 .get("access-control-request-headers")
                 .is_some_and(|v| {
@@ -227,13 +227,13 @@ fn read_head(input: &mut impl BufRead) -> Option<Head> {
         {
             return None;
         }
-        return (headers.get("access-control-request-method")? == "POST").then_some(Head {
+        return (*headers.get("access-control-request-method")? == "POST").then_some(Head {
             ip,
             post: None,
             page: None,
         });
     }
-    let token = headers.get("x-mortcord")?;
+    let token = *headers.get("x-mortcord")?;
     let size = headers.get("content-length")?.parse::<usize>().ok()?;
     if token.len() != 64
         || !token.bytes().all(|c| c.is_ascii_hexdigit())
@@ -243,9 +243,70 @@ fn read_head(input: &mut impl BufRead) -> Option<Head> {
     }
     Some(Head {
         ip,
-        post: Some((token.to_string(), size)),
+        post: Some((token, size)),
         page: None,
     })
+}
+
+enum Admission {
+    Invalid,
+    Limited,
+    Accepted(Head),
+}
+
+fn admit(raw: &[u8], limits: &Mutex<Limits>) -> io::Result<Admission> {
+    let Some(head) = parse_head(raw) else {
+        return Ok(Admission::Invalid);
+    };
+    if !limits
+        .lock()
+        .map_err(|_| io::ErrorKind::Other)?
+        .admit_head(&head, Instant::now())
+    {
+        return Ok(Admission::Limited);
+    }
+    // Не тратим ресурсы на вычисление хеша до проверки заголовков и квоты.
+    let post = match head.post {
+        Some((token, size)) => Some((privacy::sha256(token.as_bytes())?, size)),
+        None => None,
+    };
+    Ok(Admission::Accepted(Head {
+        ip: head.ip,
+        post,
+        page: head.page,
+    }))
+}
+
+// Единственный буфер вместо BufReader и копии всех строк. В том же пакете
+// может прийти начало тела, его оставляем для последующего read_exact.
+fn read_head<'a>(
+    input: &mut impl Read,
+    buffer: &'a mut [u8; MAX_HEAD],
+    limits: &Mutex<Limits>,
+) -> io::Result<(Admission, &'a [u8])> {
+    let mut used: usize = 0;
+    let mut end = None;
+    while used < buffer.len() {
+        let start = used.saturating_sub(3);
+        match input.read(&mut buffer[used..]) {
+            Ok(0) => break,
+            Ok(n) => used += n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+        if let Some(i) = buffer[start..used]
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+        {
+            end = Some(start + i + 4);
+            break;
+        }
+    }
+    let (raw, body) = buffer[..used].split_at_mut(end.unwrap_or(used));
+    let result = admit(raw, limits);
+    raw.fill(0);
+    std::hint::black_box(raw);
+    Ok((result?, body))
 }
 
 fn reply(socket: TcpStream, status: &str, body: &str) -> io::Result<()> {
@@ -282,17 +343,14 @@ fn respond(
 
 fn handle(conn: TcpStream, engine: &Mutex<Engine>, limits: &Mutex<Limits>) -> io::Result<()> {
     const BUSY: &str = r#"{"error":"Слишком много запросов. Подождите 10 секунд."}"#;
-    let mut input = BufReader::new(Deadline::new(&conn));
-    let Some(head) = read_head(&mut input) else {
-        return reply(conn, "400 Bad Request", "{}");
+    let mut input = Deadline::new(&conn);
+    let mut buffer = [0; MAX_HEAD];
+    let (admission, body) = read_head(&mut input, &mut buffer, limits)?;
+    let head = match admission {
+        Admission::Invalid => return reply(conn, "400 Bad Request", "{}"),
+        Admission::Limited => return respond(conn, "429 Too Many Requests", BUSY, Some(10)),
+        Admission::Accepted(head) => head,
     };
-    if !limits
-        .lock()
-        .map_err(|_| io::ErrorKind::Other)?
-        .admit_head(&head, Instant::now())
-    {
-        return respond(conn, "429 Too Many Requests", BUSY, Some(10));
-    }
     if let Some(script) = head.page {
         let (mime, body) = if script {
             ("text/javascript", include_str!("../web/open.js"))
@@ -310,11 +368,11 @@ fn handle(conn: TcpStream, engine: &Mutex<Engine>, limits: &Mutex<Limits>) -> io
         out.write_all(headers.as_bytes())?;
         return out.write_all(body.as_bytes());
     }
-    let Some((token, size)) = head.post else {
+    let Some((verifier, size)) = head.post else {
         return reply(conn, "204 No Content", "");
     };
     let mut data = vec![0; size];
-    input.read_exact(&mut data)?;
+    body.chain(input).read_exact(&mut data)?;
     let Ok(body) = std::str::from_utf8(&data) else {
         return reply(conn, "400 Bad Request", "{}");
     };
@@ -335,7 +393,6 @@ fn handle(conn: TcpStream, engine: &Mutex<Engine>, limits: &Mutex<Limits>) -> io
     {
         return reply(conn, "400 Bad Request", "{}");
     }
-    let verifier = privacy::sha256(token.as_bytes())?;
     // Keep presence and voice heartbeats live, but do not resend avatars and
     // the whole message history on every idle tick.
     let last = if op == "state" && args.last().is_some_and(|s| s.starts_with("if-")) {
@@ -421,13 +478,17 @@ pub fn start(dir: &Path) -> io::Result<Arc<Mutex<Engine>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn post(token: &str) -> String {
+        format!(
+            "POST /mortcord/v1 HTTP/1.1\r\nHost: chat.example.org\r\nOrigin: {ORIGIN}\r\nX-Mortcord: {token}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: 192.0.2.1\r\nContent-Length: 5\r\n\r\n"
+        )
+    }
+
     #[test]
     fn only_proxy_https_and_desktop_origin() {
-        let data = format!(
-            "POST /mortcord/v1 HTTP/1.1\r\nHost: chat.example.org\r\nOrigin: {ORIGIN}\r\nX-Mortcord: {}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: 192.0.2.1\r\nContent-Length: 5\r\n\r\n",
-            "a".repeat(64)
-        );
-        assert!(read_head(&mut data.as_bytes()).is_some());
+        let data = post(&"a".repeat(64));
+        assert!(parse_head(data.as_bytes()).is_some());
         for bad in [
             data.replace("https", "http"),
             data.replace("4141", "4142"),
@@ -437,22 +498,67 @@ mod tests {
             data.replace("Length: 5", "Length: 5\r\nTransfer-Encoding: chunked"),
             data.replace("192.0.2.1", "unknown"),
         ] {
-            assert!(read_head(&mut bad.as_bytes()).is_none());
+            assert!(parse_head(bad.as_bytes()).is_none());
         }
     }
+
+    #[test]
+    fn only_verifier_survives_header_admission() {
+        let token = "aB".repeat(32);
+        let head = post(&token);
+        let data = format!("{head}state");
+        let limits = Mutex::new(Limits::default());
+        let mut buffer = [0; MAX_HEAD];
+        for split in head.len() - 3..=data.len() {
+            let (first, rest) = data.as_bytes().split_at(split);
+            let mut input = first.chain(rest);
+            let (admission, prefix) = read_head(&mut input, &mut buffer, &limits).unwrap();
+            let Admission::Accepted(head_info) = admission else {
+                panic!()
+            };
+            let (verifier, size) = head_info.post.unwrap();
+            assert_eq!(size, 5);
+            assert!(verifier == privacy::sha256(token.as_bytes()).unwrap());
+            let mut body = [0; 5];
+            prefix.chain(input).read_exact(&mut body).unwrap();
+            assert_eq!(&body, b"state");
+            assert!(buffer[..head.len()].iter().all(|&b| b == 0));
+        }
+        for bad in [
+            head.replace("https", "http"),
+            head.replace("Length: 5", "Length: 5\r\nX-Mortcord: duplicate"),
+            head.trim_end().to_owned(),
+        ] {
+            let (result, _) = read_head(&mut bad.as_bytes(), &mut buffer, &limits).unwrap();
+            assert!(matches!(result, Admission::Invalid));
+            assert!(buffer[..bad.len()].iter().all(|&b| b == 0));
+        }
+        limits
+            .lock()
+            .unwrap()
+            .clients
+            .values_mut()
+            .next()
+            .unwrap()
+            .posts = 820;
+        let (result, _) = read_head(&mut head.as_bytes(), &mut buffer, &limits).unwrap();
+        assert!(matches!(result, Admission::Limited));
+        assert!(buffer[..head.len()].iter().all(|&b| b == 0));
+    }
+
     #[test]
     fn preflight_is_limited_to_the_desktop_protocol() {
         let request = format!(
             "OPTIONS /mortcord/v1 HTTP/1.1\r\nHost: chat.example.org\r\nOrigin: {ORIGIN}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: 192.0.2.1\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: Content-Type, X-Mortcord\r\n\r\n"
         );
-        assert!(read_head(&mut request.as_bytes()).unwrap().post.is_none());
+        assert!(parse_head(request.as_bytes()).unwrap().post.is_none());
         for bad in [
             request.replace("Host: chat.example.org\r\n", ""),
             request.replace("X-Mortcord", "X-Other"),
             request.replace("POST", "GET"),
             request.replace("Host:", "Content-Length: 1\r\nHost:"),
         ] {
-            assert!(read_head(&mut bad.as_bytes()).is_none());
+            assert!(parse_head(bad.as_bytes()).is_none());
         }
     }
 
@@ -461,7 +567,7 @@ mod tests {
         let mut limits = Limits::default();
         let now = Instant::now();
         let ip = "192.0.2.10".parse().unwrap();
-        let preflight = Head {
+        let preflight: Head = Head {
             ip,
             post: None,
             page: None,
