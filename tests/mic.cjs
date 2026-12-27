@@ -333,6 +333,8 @@ async function checkFilter(browser,rate,neural=false) {
     async function checkRoomNoise() {
       const ramp=new Float32Array(length), motor=new Float32Array(length), clicks=new Float32Array(length)
       const blend=new Float32Array(length), reference=new Float32Array(length)
+      const single=new Float32Array(length), conversation=new Float32Array(length)
+      const strike=(x,d)=>.21*x*Math.exp(-460*d)+.088*sine(460*d)*Math.exp(-51*d)+.07*sine(1620*d)*Math.exp(-121*d)
       let state=421, slow=0, fast=0
       for(let i=0;i<length;i++) {
         const t=i/rate, x=((state=Math.imul(state,1664525)+1013904223>>>0)/2147483648)-1
@@ -344,14 +346,26 @@ async function checkFilter(browser,rate,neural=false) {
         const hum=.009*(sine(rpm)+.34*sine(2*rpm)+.11*sine(3*rpm))
         motor[i]=air*.22+hum*(.32+.8*rise)
         const key=(t-.66)%.165
-        clicks[i]=.22*air+(t<=.66?0:.21*x*Math.exp(-460*key)+.088*sine(460*key)*Math.exp(-51*key)
-          +.07*sine(1620*key)*Math.exp(-121*key))
+        clicks[i]=.22*air+(t<=.66?0:strike(x,key))
+        single[i]=air*(.67+.12*sine(.46*t)+.06*sine(1.37*t))+(t>2.5 && t<=2.65?strike(x,t-2.5):0)
         const p=t*139+3.1*sine(t*.78)+1.2*sine(t*2.7)
         if(t>1.5) reference[i]=.017*(.82+.15*sine(4*t)+.06*sine(6.7*t))*
           (sine(p)+.31*sine(2*p)+.24*sine(4*p)+.17*sine(11*p))
         blend[i]=air*.32+hum*(.8+.12*sine(t*.8))+reference[i]
+        // Если гул возвращается между двумя фразами, важно закрыть
+        // передачу в паузе и сохранить первые 65 мс следующего слова.
+        const word=(t>1 && t<1.46) || (t>2.14 && t<2.77)
+        conversation[i]=blend[i]-reference[i]+(word ? .017*(sine(135*t)+.4*sine(405*t)+.22*sine(1215*t)) : 0)
       }
       const speech=await render(blend,true,true)
+      const dialogue=await render(conversation,true,true)
+      // При тишине периодический фон около −55 дБ раньше сам опускал
+      // порог до своего уровня. Следующая тихая фраза должна пройти.
+      const distant=await render(reference.map((_,i)=>{
+        const t=i/rate, p=156*t+.7*sine(1.5*t)
+        const level=t<.6 ? 0 : t<1.6 ? .0023 : .006
+        return level*(sine(p)+.42*sine(3*p)+.19*sine(9*p)+.14*sine(14*p))
+      }),true,true)
       const delay=Math.round(.04*rate)
       let cross=0, ref=0, energy=0
       for(let i=Math.round(rate*1.5);i<rate*2.9;i++) {
@@ -364,6 +378,9 @@ async function checkFilter(browser,rate,neural=false) {
         fanRamp:rms(await render(ramp,true,true),.6,2.95),
         motor:rms(await render(motor,true,true),.7,2.95),
         keyRing:rms(await render(clicks,true,true),.6,2.95),
+        singleKey:rms(await render(single,true,true),2.45,2.95),
+        motorGap:rms(dialogue,1.8,2.1), motorStart:rms(dialogue,2.18,2.245),
+        distant:rms(distant,.65,1.55), nearby:rms(distant,1.7,2.3),
         motorVoice:cross/ref, motorMatch:cross/Math.sqrt(energy*ref||1),
       }
     }
@@ -655,6 +672,9 @@ async function checkFilter(browser,rate,neural=false) {
   assert.ok(result.fanRamp<.00005,'Разгон вентилятора принят за речь')
   assert.ok(result.motor<.00005,'Автокалибровка усиливает гул мотора')
   assert.ok(result.keyRing<.00005,'Затухающий звон клавиатуры открывает микрофон')
+  assert.ok(result.singleKey<.00005,'Первое нажатие клавиши на фоне вентилятора открывает микрофон')
+  assert.ok(result.motorGap<.00005 && result.motorStart>.01,'Гул в паузе или пропущенное начало второй фразы')
+  assert.ok(result.distant<.00005 && result.nearby>.005,'Слабый фон меняет порог или пропущена тихая фраза')
   assert.ok(result.motorVoice>.85 && result.motorMatch>.84,'Тихая речь теряется на фоне мотора')
   assert.ok(result.afterLoud>.008 && result.settled>.016 && result.similarity>.8,'После громкой фразы пропала тихая речь')
   assert.ok(result.shMatch>.93 && result.hissMatch>.93,'Обрезано начало шипящей или свистящей согласной')

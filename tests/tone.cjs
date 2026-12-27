@@ -275,3 +275,60 @@ function typing(rate) {
   }
 }
 for(const rate of [44100,48000,96000,192000]) typing(rate)
+
+// Одинаковые фразы с меняющейся громкостью на фоне вентилятора.
+// После первой секунды считаем все шаги регуляторов, включая возвраты.
+function calibration(rate,mode) {
+  globalThis.sampleRate=rate
+  globalThis.currentTime=0
+  const m=new Mic({processorOptions:{...settings,automatic:true,calibrate:true,noise:true,neural:true}})
+  const sin=x=>Math.sin(2*Math.PI*x), input=new Float32Array(128), output=new Float32Array(128)
+  const reports=[], gain=[], threshold=[]
+  m.port.postMessage=({calibration:c})=>{
+    if(c && currentTime>=1) reports.push({time:currentTime,gate:c.threshold+c.gain,gain:c.gain})
+  }
+  const talking=mode==='speech' || mode==='accent'
+  let seed=421, low=0, mid=0, open=0, loud
+  for(let i=0;i+128<=8*rate;i+=128) {
+    globalThis.currentTime=i/rate
+    for(let j=0;j<128;j++) {
+      const t=(i+j)/rate, x=(seed=Math.imul(seed,1664525)+1013904223>>>0)/2147483648-1
+      low=.982*low+.018*x
+      mid=.86*mid+.14*x
+      const fan=.085*low+.009*mid+.0007*x
+      const level=mode==='step' ? (t>=2.5 && t<5.5 ? 2 : .22) : .67+.12*sin(.46*t)+.06*sin(1.37*t)
+      input[j]=fan*level
+      if(talking && t>.8) {
+        const u=(t+.22)%1.03, p=139*t+3.1*sin(.78*t)+1.2*sin(2.7*t)
+        const envelope=Math.max(0,Math.min(1,u/.025,(.62-u)/.035))*(.83+.18*sin(3.2*u)+.13*sin(5.1*u))
+        // Ударный слог с тихим окончанием повторяется с тем же уровнем.
+        const volume=mode==='accent' ? (u<.51 ? .24 : .018) : .135
+        input[j]+=volume*envelope*(sin(p)+.31*sin(2*p)+.24*sin(4*p)+.17*sin(11*p))
+      }
+    }
+    m.process([[input]],[[output]])
+    if(m.open) open+=128/rate
+    if(currentTime<1) continue
+    gain.push(m.gainDb)
+    threshold.push(m.calibration?.threshold)
+    if(currentTime<5) loud=threshold.at(-1)
+  }
+  const label=rate+' Гц, '+mode
+  assert.ok(talking ? open>3 : open===0,label+' — распознавание голоса')
+  assert.ok(reports.length>=10,label+' — нет регулярных отчётов')
+  if(mode==='step') {
+    // Уровень изменился на 19 дБ. Порог должен подняться и вернуться за <2,5 с.
+    const quiet=reports[0].gate, end=reports.at(-1)
+    assert.ok(loud>=threshold[0]+10 && reports.some(r=>r.time>=2.5 && r.time<5 && r.gate>=quiet+10),
+      label+' — рост шума')
+    assert.ok(Math.abs(threshold.at(-1)-threshold[0])<=4 && end.time>5.5 && Math.abs(end.gate-quiet)<=4,
+      label+' — возврат в тишину')
+    return
+  }
+  const variation=a=>a.slice(1).reduce((sum,x,i)=>sum+Math.abs(x-a[i]),0)
+  assert.ok(variation(reports.map(r=>r.gate))<=4,label+' — скачки видимого порога')
+  assert.ok(variation(reports.map(r=>r.gain))<=3,label+' — скачки видимого усиления')
+  assert.ok(variation(gain)<=5,label+' — скачки усиления в обработчике')
+  assert.ok(variation(threshold)<=6,label+' — скачки порога в обработчике')
+}
+for(const rate of [44100,48000]) for(const mode of ['room','speech','accent','step']) calibration(rate,mode)
