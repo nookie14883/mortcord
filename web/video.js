@@ -65,14 +65,16 @@ function choose(modal, key, count, start, mixed, live) {
   const choice = (name, value, label, detail = '') => `<label>
     <input type="radio" name="${name}" value="${value}" ${value === current[name] ? 'checked' : ''}>
     <span>${label}${detail ? '<small>'+detail+'</small>' : ''}</span></label>`;
-  modal(live ? 'Качество трансляции' : 'Показ экрана', `<section id="screenOptions" class="${live ? 'quality-live' : ''}">
+  const solo = !count && !mixed;
+  modal(live ? 'Качество трансляции' : 'Показ экрана', `<section id="screenOptions" class="${live ? 'quality-live' : ''}" ${solo ? 'data-solo' : ''}>
     <fieldset><legend>Разрешение</legend><div class="screen-sizes">
       ${resolutions.map(s => choice('height',s.height,s.label,s.width+'×'+s.height)).join('')}
     </div></fieldset>
     <fieldset><legend>Кадров в секунду</legend><div class="screen-rates">
       ${rates.map(f => choice('fps',f,f+' FPS')).join('')}
     </div></fieldset>
-    <p>${mixed ? 'Через сервер доступно до 720p и '+SCREEN_FPS+' FPS.' :
+    <p>${solo ? 'Первый вошедший увидит экран автоматически.' :
+      mixed ? 'Через сервер доступно до 720p и '+SCREEN_FPS+' FPS.' :
       count > 1 ? 'Для этой группы до '+limit.label+' и '+limit.fps+' FPS.' : 'Качество зависит от скорости сети.'}</p>
     <button type="button" class="primary" id="screenStart">${live ? icon('check',18)+'Применить' : icon('screen',18)+'Выбрать экран или окно'}</button>
     ${live ? '' : '<small>Без системного звука</small>'}
@@ -142,8 +144,9 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
   const relayed = p => context().videoRelay?.ready && p.v6 && !p.failed && p.route?.videoKey;
   const available = p => direct(p) || relayed(p);
   const viewers = () => [...peers.values()].filter(p => sharing.room.has(p.session));
-  const canContinue = () => viewers().some(p => available(p) ||
-    (context().videoRelay?.ready && p.v6 && p.relay && !p.failed));
+  const canContinue = () => (sharing.waiting && !sharing.room.size) ||
+    viewers().some(p => !p.failed && (available(p) || (sharing.waiting && p.v5 && !p.relay) ||
+      (context().videoRelay?.ready && p.v6 && p.relay)));
   const visibleTiles = () => [...tiles.values()].filter(tile => !tile.folded);
   let sharing, focused, captureRevision = 0;
   const api = {
@@ -151,7 +154,8 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
     modal:null,
     get active() { return sharing?.live ? sharing.kind : null; },
     get captureRevision() { return captureRevision; },
-    get published() { return sharing?.paused ? null : api.active; },
+    get paused() { return !!sharing?.paused; },
+    get published() { return api.paused || sharing?.waiting ? null : api.active; },
     syncControls() { focused?.sync(); },
     get pending() { return sharing && !sharing.live ? sharing.kind : null; },
     toggle:kind => toggle(kind), stop, sync, receive, drop,
@@ -259,7 +263,7 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
   function updateFold(tile) {
     const {fold, folded} = tile;
     const status = sharing.editing === 'source' ? 'Выбор окна…' : sharing.paused ? 'Показ на паузе' :
-      sharing.kind === 'screen' ? 'Идёт показ экрана' : 'Камера включена';
+      sharing.waiting ? 'Ждём зрителя' : sharing.kind === 'screen' ? 'Идёт показ экрана' : 'Камера включена';
     fold.title = folded ? status+' · Показать превью' : 'Свернуть превью без остановки видео';
     fold.setAttribute('aria-label',fold.title);
     fold.setAttribute('aria-expanded',String(!folded));
@@ -384,13 +388,21 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
 
   function sync() {
     const picker = document.getElementById('screenOptions');
-    if (picker && (context().muted || ![...peers.values()].some(available))) picker.closest('dialog').close();
+    if (picker && (context().muted || (!picker.hasAttribute('data-solo') && ![...peers.values()].some(available))))
+      picker.closest('dialog')?.close();
     if (sharing) {
+      // Bind the first session before its transport is ready. A replacement
+      // session or a second arrival must still trigger the audience guard.
+      if (sharing.waiting && !sharing.room.size && peers.size === 1)
+        sharing.room.add(peers.values().next().value.session);
       if (context().muted) cancel('Передача видео остановлена из-за ограничения на сервере.');
       else if ([...peers.values()].some(p => !sharing.room.has(p.session)))
         cancel('К звонку присоединился новый участник. Чтобы продолжить показ, включите его снова.');
       else if (!canContinue()) cancel('В звонке не осталось зрителей. Видео остановлено.');
-      else if (sharing.live && !sharing.paused && !sharing.editing && sharing.kind === 'screen' && performance.now() >= sharing.nextCheck) {
+      else if (sharing.waiting) {
+        const peer = peers.values().next().value;
+        if (sharing.live && !sharing.paused && !sharing.editing && peer && available(peer)) startViewing(sharing,peer);
+      } else if (sharing.live && !sharing.paused && !sharing.editing && sharing.kind === 'screen' && performance.now() >= sharing.nextCheck) {
         sharing.nextCheck = performance.now() + 3200;
         for (const [sender, state] of sharing.senders) monitor(sharing, sender, state);
         quality(sharing);
@@ -446,7 +458,7 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
     const relay = intent.targets.length ? relayModes[0] : intent.profile;
     const suffix = !reports.length && backup ? 'До '+relayLabel(relay) :
       outputs.length === 1 && reports.length === 1 ? outputs[0] : source;
-    const text = 'Вы · Экран' + (suffix ? ' · '+suffix : '');
+    const text = intent.waiting ? 'Экран · Ждём зрителя' : 'Вы · Экран' + (suffix ? ' · '+suffix : '');
     if (tile.caption.textContent !== text) tile.caption.textContent = text;
     tile.caption.title = ['Выбрано '+requested.width+'×'+requested.height+' · '+requested.fps+' к/с',
       source && 'Захват '+source, backup && 'Через сервер · до '+relayLabel(relay),
@@ -493,8 +505,43 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
     // Configure the sender with the new track still disabled. A source must
     // never start uncapped just because several peers joined the room.
     await sender.replaceTrack(intent.track);
-    if (sharing !== intent) return;
+    if (sharing !== intent || !intent.senders.has(sender)) return;
     await applyLimits(intent, sender, state, 0);
+  }
+
+  async function startViewing(intent, peer) {
+    const tile = tiles.get(intent.id);
+    intent.editing = 'connect';
+    try {
+      if (direct(peer)) {
+        intent.track.enabled = false;
+        intent.targets = [peer];
+        await send(intent,peer);
+      } else {
+        // A solo capture may be 2K/120. The relay never needs more than 720p/30.
+        intent.targets = [];
+        intent.profile = relayModes[0];
+        intent.track.contentHint = 'detail';
+        if (intent.requested.height > intent.profile.height || intent.requested.fps > intent.profile.fps)
+          await intent.track.applyConstraints(constraints(intent.profile)).catch(() => {});
+      }
+      if (sharing !== intent) return;
+      if (peers.get(peer.id) === peer && available(peer)) {
+        intent.waiting = false;
+        document.getElementById('screenOptions')?.closest('dialog')?.close();
+        updateFold(tile);
+        quality(intent);
+        changed();
+      }
+    } catch {
+      if (sharing === intent && peers.get(peer.id) === peer) cancel('Не удалось передать экран. Включите показ заново.');
+    } finally {
+      if (sharing === intent) {
+        intent.editing = null;
+        intent.track.enabled = !intent.paused;
+        sync();
+      }
+    }
   }
 
   function attach(intent,track) {
@@ -508,7 +555,7 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
   function selectQuality(tile) {
     const intent = sharing;
     if (!api.modal || !intent?.live || intent.track !== tile.track || intent.editing) return;
-    if (!intent.targets.length) {
+    if (!intent.targets.length && !intent.waiting) {
       api.modal('Качество трансляции',`<section id="screenOptions" class="quality-live">
         <p>Показ через сервер. Если у зрителя замирает картинка, попробуйте 20 FPS.</p>
         ${relayModes.map(mode=>`<button type="button" class="relay-mode" data-fps="${mode.fps}" aria-pressed="${mode===intent.profile}">
@@ -541,7 +588,7 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
     const intent = sharing;
     if (!intent?.live || intent.track !== tile.track || intent.editing || intent.kind !== 'screen') return;
     const source = intent.track, switching = !settings;
-    const next = switching ? (intent.targets.length ? intent.profile : relayModes[0]) :
+    const next = switching ? (intent.targets.length || intent.waiting ? intent.profile : relayModes[0]) :
       constrained(settings,intent.targets.length);
     const controls = tile.root.querySelectorAll('.video-actions button:not(.video-stop), .video-fold');
     intent.editing = switching ? 'source' : 'quality';
@@ -603,30 +650,33 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
     }
   }
 
-  async function toggle(kind, selected) {
+  async function toggle(kind, selected, fromSolo = false) {
     if (kind !== 'screen' && kind !== 'camera') return;
     if (sharing?.kind === kind) return stop();
     const {selfId, enabled, muted} = context();
     if (!enabled || !selfId || !rail) return notify('Для видео нужны подключение к звонку, новая версия сервера и WebView2.');
     if (muted) return notify('Передача видео недоступна при отключении микрофона администратором.');
     const room = [...peers.values()];
+    const screen = kind === 'screen';
+    const waiting = screen && (!room.length || fromSolo);
+    if (fromSolo && room.length > 1) return notify('Состав канала изменился. Выберите экран заново.');
     const targets = room.filter(direct);
     const backups = room.filter(relayed);
-    if (!targets.length && !backups.length) return notify(!room.length ? 'Дождитесь собеседника в голосовом канале.'
+    if (!waiting && !targets.length && !backups.length) return notify(!room.length ? 'Дождитесь собеседника в голосовом канале.'
       : room.some(p => !p.connected && !p.failed) ? 'Звонок подключается. Повторите через несколько секунд.'
       : 'Для показа обновите Mortcord у обоих участников до 0.14.0 и проверьте WebView2.');
-    const devices = navigator.mediaDevices, screen = kind === 'screen';
+    const devices = navigator.mediaDevices;
     const capture = screen ? devices?.getDisplayMedia : devices?.getUserMedia;
     if (!capture) return notify('Нет доступа к источнику видео. Обновите WebView2.');
-    if (screen && !targets.length) selected = relayModes[0];
+    if (screen && !waiting && !targets.length) selected = relayModes[0];
     if (screen && !selected) {
       if (!api.modal) return notify('Не удалось открыть настройки показа.');
-      return choose(api.modal, storagePrefix+'screen', targets.length, settings => toggle('screen',settings), !!backups.length);
+      return choose(api.modal, storagePrefix+'screen', targets.length, settings => toggle('screen',settings,waiting), !!backups.length);
     }
     stop();
     const applied = !targets.length ? (screen ? selected : {...kinds.camera,fps:20}) :
       screen ? constrained(selected,targets.length) : kinds[kind];
-    const intent = sharing = {id:selfId, kind, requested:selected, profile:applied, targets, room:new Set(room.map(p => p.session)),
+    const intent = sharing = {id:selfId, kind, waiting, requested:selected, profile:applied, targets, room:new Set(room.map(p => p.session)),
       senders:new Map(), nextCheck:performance.now()+3200};
     changed();
     try {
@@ -637,16 +687,16 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
       if (sharing !== intent) return;
       if (!track || track.readyState !== 'live') return cancel('Не удалось получить видео с выбранного устройства.');
       attach(intent,track);
-      await Promise.all(targets.filter(direct).map(peer => send(intent, peer)));
+      if (!waiting) await Promise.all(targets.filter(direct).map(peer => send(intent, peer)));
       if (sharing !== intent) return;
-      if ((!targets.some(direct) || !intent.senders.size) && !viewers().some(relayed))
+      if (!waiting && (!targets.some(direct) || !intent.senders.size) && !viewers().some(relayed))
         return cancel('Собеседник отключился. Видео остановлено.');
       intent.live = track.enabled = true;
       show(selfId, track, kind, true);
       if (screen) quality(intent);
       changed();
       sync();
-      if (sharing === intent && viewers().some(p => !available(p)))
+      if (sharing === intent && !waiting && viewers().some(p => !available(p)))
         notify('Часть участников ещё не может смотреть видео. Проверьте обновления Mortcord.');
     } catch (error) {
       if (sharing !== intent) return;

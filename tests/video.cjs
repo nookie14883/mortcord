@@ -447,6 +447,60 @@ async function changeDisplay(page,viewer) {
   await page.waitForFunction(()=>sources.length===4 && sources.every(t=>t.readyState==='ended'))
 }
 
+async function soloScreen(host,viewer) {
+  const alone=host.locator('#call[data-link=waiting] [data-action=screen]')
+  await host.evaluate(()=>{window.nextBlue=false})
+  const start=async expected=>{
+    await alone.waitFor()
+    await screen(host,expected,[720,30])
+    await host.waitForFunction(()=>{
+      const video=document.querySelector('#videos .video-self[data-kind=screen] video')
+      return video?.videoWidth && !video.paused && video.srcObject?.getVideoTracks()[0]===sources.at(-1) &&
+        sources.at(-1).readyState==='live' && sources.at(-1).enabled
+    })
+    assert.equal(await alone.getAttribute('aria-pressed'),'true')
+    assert.equal(await alone.getAttribute('data-paused'),'false')
+    await host.locator('.video-self .video-caption').filter({hasText:'Ждём зрителя'}).waitFor()
+  }
+  await start([480,30])
+  await preview(host,'solo-screen')
+  await host.click('.video-self .video-settings')
+  await host.locator('#screenOptions input[name=height][value="1080"]').waitFor({state:'attached'})
+  await host.keyboard.press('Escape')
+  await host.locator('#videos .video-self .video-stop').click()
+  await Promise.all([released(host),noVideo(host)])
+
+  await start([720,30])
+  const count=await host.evaluate(()=>prompts.length)
+  await lobby(viewer)
+  await Promise.all([liveAudio(host),liveAudio(viewer),frame(viewer,'screen')])
+  assert.doesNotMatch(await host.innerText('.video-self .video-caption'),/Ждём зрителя/)
+  assert.equal(await host.evaluate(()=>prompts.length),count,'Вход зрителя повторно запросил захват')
+  assert.ok(await host.evaluate(()=>videoTestPc.getSenders().some(s=>
+    s.track===sources.at(-1) && s.getParameters().encodings[0].maxBitrate<=1800000)))
+  await click(viewer,'leave')
+  await Promise.all([released(host),noVideo(host),noVideo(viewer)])
+
+  // A paused preview must stay private when a viewer enters.
+  await start([720,30])
+  await host.click('.video-self .video-pause')
+  await host.click('.video-self .video-fold')
+  await lobby(viewer)
+  await Promise.all([liveAudio(host),liveAudio(viewer)])
+  await noVideo(viewer)
+  assert.ok(await host.evaluate(()=>!sources.at(-1).enabled &&
+    !videoTestPc.getSenders().some(s=>s.track?.kind==='video')))
+  await host.click('.video-self .video-pause')
+  await frame(viewer,'screen')
+  await host.locator('.video-self.folded .video-fold').filter({hasText:'Идёт показ экрана'}).waitFor()
+  await click(viewer,'leave')
+  await Promise.all([released(host),noVideo(viewer)])
+
+  await start([720,30])
+  await click(host,'leave')
+  await Promise.all([released(host),noVideo(host)])
+}
+
 async function main() {
   const browser = await chromium.launch({
     executablePath:process.env.MORTCORD_CHROMIUM || undefined,
@@ -621,10 +675,10 @@ async function main() {
     await b.evaluate(() => window.finishPicker())
     await b.waitForFunction(() => sources.length === 4 && sources.every(t => t.readyState === 'ended'))
     await noVideo(b)
-    await click(a,'leave')
+    await soloScreen(a,b)
     for (const p of [a,b]) assert.equal(await p.evaluate(() => videoRequests),0,'Прямая трансляция не использует реле')
     assert.deepEqual(errors,[])
-    console.log('OK: передача видео в обе стороны, адаптация, масштаб, пауза, смена источника, звук и завершение захвата')
+    console.log('OK: показ без зрителей, вход первого зрителя, видео в обе стороны, адаптация, масштаб, пауза, смена источника, звук и завершение захвата')
   } finally { await browser.close() }
 }
 main().catch(e => { console.error(e.stack); process.exitCode = 1 })

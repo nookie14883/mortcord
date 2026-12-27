@@ -411,7 +411,7 @@ function renderCall() {
   const share=(kind,title,stop)=>{
     const on=voice.video.active===kind
     const waiting=voice.video.pending===kind
-    const paused=on && !voice.video.published
+    const paused=on && voice.video.paused
     const label=waiting?'Отменить подключение':paused?'Показ на паузе · Остановить показ':on?stop:title
     const hint=on || waiting?' · Ctrl+Shift+E':''
     return `<button class="icon share" data-action="${kind}" data-paused="${paused}" aria-pressed="${on}" aria-busy="${waiting}" title="${label}${hint}" aria-label="${label}">${icon(paused?'pause':kind)}</button>`

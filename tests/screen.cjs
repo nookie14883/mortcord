@@ -518,18 +518,34 @@ async function mixed(browser) {
   await enter(a.locator('#edit input[name=name]'),'Мастерская')
   await invite(a,b)
   await invite(a,c)
-  for(const p of [c,a]) {
-    await join(p)
-    // The leave button appears while connecting, before the join response.
-    await p.waitForFunction(()=>relayTest.joins.length===1)
-  }
-  const [sender,remote]=await Promise.all([a,c].map(p=>p.evaluate(()=>relayTest.joins[0].session)))
+  stage='Показ в пустой комнате до входа первого зрителя через резерв'
+  await join(a)
+  await a.waitForFunction(()=>relayTest.joins.length===1)
+  await a.locator('#call[data-link=waiting] [data-action=screen]').waitFor()
+  await call(a,'screen')
+  await a.check('#screenOptions input[name=height][value="1440"]')
+  await a.check('#screenOptions input[name=fps][value="120"]')
+  await a.click('#screenStart')
+  await a.waitForFunction(()=>{
+    const video=document.querySelector('#videos .video-self video')
+    return video?.videoWidth && video.srcObject?.getVideoTracks()[0]===screenTest.sources[0]
+  })
+  await delay(350)
+  assert.ok(await a.evaluate(()=>screenTest.sources[0].readyState==='live' && screenTest.prompts.length===1 &&
+    screenTest.prompts[0].click && screenTest.prompts[0].audio===false))
+  assert.ok(await a.evaluate(()=>!screenTest.seq && !screenTest.profiles.length),'Без зрителей видео не кодируется и не отправляется')
+  const sender=await a.evaluate(()=>relayTest.joins[0].session)
   await c.evaluate(id=>{screenTest.peer=id},sender)
+  await join(c)
+  await c.waitForFunction(()=>relayTest.joins.length===1)
+  const remote=await c.evaluate(()=>relayTest.joins[0].session)
   await a.evaluate(id=>{screenTest.peer=id},remote)
-  stage='Новый зритель во время паузы завершает старый захват'
   await a.locator('#call .relay-status').filter({hasText:'Через сервер'}).waitFor()
-  await start(a)
   await frame(c,'screen',0)
+  assert.ok(await c.evaluate(()=>screenTest.received>0 && !screenTest.invalid))
+  assert.ok(await a.evaluate(()=>screenTest.profiles.length && screenTest.profiles.every(([fps])=>fps<=30)))
+  assert.equal(await a.evaluate(()=>screenTest.prompts.length),1,'Первый зритель видит экран без повторного выбора окна')
+  stage='Новый зритель во время паузы завершает старый захват'
   await a.click('#videos .video-pause')
   await hidden(c)
   const before=await sent(a)
@@ -570,7 +586,7 @@ async function main() {
   try {
     await scenario(browser)
     await mixed(browser)
-    console.log('OK: резервное видео и голос, потеря кадра, смена источника, мут, смешанная группа')
+    console.log('OK: резервное видео и голос, потеря кадра, смена источника, мут, показ в одиночку, смешанная группа')
   } finally {await browser.close()}
 }
 main().catch(e=>{console.error(stage,(e.message.split('\n')[0]+JSON.stringify(errors)).replace(/[a-f0-9]{32,}/gi,'…'));process.exitCode=1})
