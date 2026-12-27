@@ -166,6 +166,54 @@ export function audioWindow(peer,row) {
   return {lossPercent,jitterMs};
 }
 
+// RTCP reports describe what THIS microphone sounds like at the far end.
+// They arrive less often than getStats(). Count each report only once and
+// let the native Opus controller take over again if feedback disappears.
+export async function adaptUplink(peer, row, stats) {
+  const sender = peer.voiceSender;
+  if (!sender || peer.changingRate) return;
+  const now = performance.now(), current = peer.voiceLimit || 0;
+  const last = peer.uplink;
+  const remote = row && stats.get(row.remoteId);
+  const age = row?.timestamp - remote?.timestamp;
+  const valid = remote?.type === 'remote-inbound-rtp' && remote.kind === 'audio' &&
+    remote.localId === row.id && Number.isFinite(row.ssrc) && remote.ssrc === row.ssrc && row.packetsSent >= 40 &&
+    (peer.soundMid == null || (row.mid != null && row.mid !== peer.soundMid)) &&
+    stats.get(row.codecId)?.mimeType?.toLowerCase() === 'audio/opus' &&
+    age >= 0 && age < 10000 && Number.isFinite(remote.fractionLost) &&
+    remote.fractionLost >= 0 && remote.fractionLost <= 1;
+  let next = current;
+  if (!valid) {
+    if (last && now-last.at < 10000 && (!row || last.ssrc === row.ssrc)) return;
+    peer.uplink = null;
+    next = 0;
+  } else {
+    const same = last?.ssrc === row.ssrc && now-last.at < 10000;
+    if (same && last.timestamp >= remote.timestamp) return;
+    const lossPercent = remote.fractionLost*100;
+    const jitterMs = Number.isFinite(remote.jitter) ? Math.max(0,Math.round(remote.jitter*1000)) : undefined;
+    const prior = same ? last.run : 0;
+    const run = lossPercent >= 5 ? Math.max(0,prior)+1 : lossPercent < 2 ? Math.min(0,prior)-1 : 0;
+    peer.uplink = {ssrc:row.ssrc,timestamp:remote.timestamp,at:now-age,lossPercent,jitterMs,run};
+    if (!same) next = lossPercent >= 12 ? 32000 : 0;
+    else if (current && run >= 2 && lossPercent >= 8) next = 24000;
+    else if (!current && (run >= 2 || lossPercent >= 12)) next = 32000;
+    else if (run <= -2) next = current === 24000 ? 32000 : 0;
+  }
+  if (current === next) return;
+  peer.changingRate = true;
+  try {
+    const params = sender.getParameters(), enc = params.encodings[0];
+    if (!current) peer.voiceBase = enc.maxBitrate;
+    if (next) enc.maxBitrate = Math.min(next,peer.voiceBase ?? Infinity);
+    else if (peer.voiceBase == null) delete enc.maxBitrate;
+    else enc.maxBitrate = peer.voiceBase;
+    await sender.setParameters(params);
+    peer.voiceLimit = next;
+  } catch { /* Optional Opus cap. Keep the existing track and priority. */ }
+  finally { peer.changingRate = false; }
+}
+
 // Optional config object or async provider, evaluated once per explicit join.
 export function createVoice(api, render, onError, config = {}, storagePrefix = 'mortcord.', exchange, exchangeVideo) {
   const peers = new Map();
@@ -436,11 +484,14 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
       const stats = await pc.getStats();
       if (peers.get(peer.id) !== peer || peer.failed || receiver !== peer.receiver ||
           check !== peer.check || pc.connectionState !== 'connected') return;
-      let input, sent = 0;
+      let input, output, sent = 0;
       for (const row of stats.values()) {
         if (row.kind !== 'audio' || (peer.soundMid!=null && row.mid===peer.soundMid)) continue;
         if (row.type === 'inbound-rtp') input = row;
-        if (row.type === 'outbound-rtp') sent += row.packetsSent || 0;
+        if (row.type === 'outbound-rtp') {
+          output = row;
+          sent += row.packetsSent || 0;
+        }
       }
       const now = performance.now();
       const receiving = input?.packetsReceived > (peer.lastRx ?? 0) &&
@@ -462,6 +513,7 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
         recheck(peer);
       }
       if (peer.ready && input) quality(peer, input, stats);
+      if (peer.ready) adaptUplink(peer, output, stats);
     } catch { /* The media timeout is still armed if the browser cannot report RTP. */ }
     finally {
       peer.measuring = false;
@@ -683,7 +735,7 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
       capture.context.addEventListener('statechange', resumeAudio);
       if (keys) relay = createRelay({session, channel:channelId, privateKey:keys.privateKey,
         context:capture.context, stream, exchange, onStatus:onChange,
-        onPulse:() => videoRelay?.pulse(), epoch:() => capture.epoch});
+        onPulse:(rtt,occupied,idle) => videoRelay?.pulse(rtt,occupied,idle), epoch:() => capture.epoch});
       voice.serverMuted = joined.muted !== false;
       // Joining as a listener never consents to opening the mic later.
       if (voice.serverMuted || voice.mic.missing) voice.muted = true;
@@ -788,9 +840,8 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
   }
 
   // Prefer speech when a camera or screen shares the same constrained uplink.
-  async function prioritizeVoice(pc) {
+  async function prioritizeVoice(sender) {
     try {
-      const sender = pc.getSenders().find(s => s.track?.kind === 'audio');
       const params = sender?.getParameters();
       if (!params?.encodings?.length || !('priority' in params.encodings[0])) return;
       params.encodings[0].priority = 'high';
@@ -838,7 +889,7 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
     peer.signal = null;
     peer.disconnected = false;
     peer.connected = true;
-    prioritizeVoice(peer.pc);
+    prioritizeVoice(peer.voiceSender);
     // Transport may be connected before ontrack, play() or first RTP.
     // Keep an independent deadline even if play() or getStats() never resolves.
     mediaTimeout(peer);
@@ -955,7 +1006,7 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
       else syncMeters();
       voice.video.sync();
     };
-    pc.addTrack(stream.getAudioTracks()[0], stream);
+    peer.voiceSender = pc.addTrack(stream.getAudioTracks()[0], stream);
     // The earlier session always offers. This avoids simultaneous negotiation.
     if (session < peer.session) {
       if (video) {

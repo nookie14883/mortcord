@@ -142,9 +142,9 @@ function limits(intent, stage) {
   const rate = Math.min(source.frameRate || Infinity, profile.fps);
   const scale = Math.max(1, (source.height || 0) / profile.height, (source.width || 0) / profile.width);
   return {
-    maxBitrate:Math.max(200000, Math.floor(cap * .62 ** stage)),
+    maxBitrate:Math.max(200000, Math.min(stage >= 3 ? 860000 : Infinity, Math.floor(cap * .62 ** stage))),
     maxFramerate:Math.min(rate, Math.max(12, Math.round(rate / (2 ** stage)))),
-    scaleResolutionDownBy:scale * (stage > 1 ? 1.5 : 1),
+    scaleResolutionDownBy:scale * (stage >= 3 ? 2 : stage > 1 ? 1.5 : 1),
   };
 }
 
@@ -171,6 +171,31 @@ function retransmissions(state, row) {
   const packets = sent - previous.sent, retries = retried - previous.retried;
   return packets >= 25 && retries > 0 && retries <= packets ? retries / packets : 0;
 }
+
+// Remote microphone feedback measures the direction competing with our
+// video upload. A repeated RTCP report is not a second congestion event.
+export function videoStage(state, row, now) {
+  const {uplink, quality} = state.peer;
+  const recent = uplink && now >= uplink.at && now - uplink.at < 10000;
+  const audio = recent ? uplink : quality;
+  const voiceBusy = audio?.lossPercent >= 5 || audio?.jitterMs >= 45;
+  const retry = retransmissions(state, row);
+  const videoBusy = retry >= .05 || row.qualityLimitationReason === 'cpu' ||
+    row.qualityLimitationReason === 'bandwidth';
+  const fresh = recent && state.lastAudio !== uplink.at;
+  if (recent) state.lastAudio = uplink.at;
+  if (recent && !fresh && voiceBusy && !videoBusy) return state.stage;
+  const severe = retry >= .12 || (fresh ? uplink.lossPercent >= 10 || uplink.jitterMs >= 80 :
+    !recent && quality?.lossPercent >= 12);
+  state.runs = videoBusy || voiceBusy ? Math.max(0,state.runs)+1 : Math.min(0,state.runs)-1;
+  if (severe || state.runs >= 2) {
+    // Reserve the last step for repeated trouble hearing this microphone.
+    const ceiling = fresh && voiceBusy ? 3 : 2;
+    return state.stage < ceiling ? state.stage+1 : state.stage;
+  }
+  return state.runs <= -4 ? Math.max(0,state.stage-1) : state.stage;
+}
+
 const direct = peer => peer.v5 && !peer.failed && !peer.relay &&
   peer.pc?.connectionState === 'connected' && peer.slot?.currentDirection === 'sendrecv';
 
@@ -480,7 +505,7 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
       else if (sharing.waiting) {
         const peer = peers.values().next().value;
         if (sharing.live && !sharing.paused && !sharing.editing && peer && available(peer)) startViewing(sharing,peer);
-      } else if (sharing.live && !sharing.paused && !sharing.editing && sharing.kind === 'screen' && performance.now() >= sharing.nextCheck) {
+      } else if (sharing.live && !sharing.paused && !sharing.editing && performance.now() >= sharing.nextCheck) {
         sharing.nextCheck = performance.now() + 3200;
         for (const [sender, state] of sharing.senders) monitor(sharing, sender, state);
         quality(sharing);
@@ -541,6 +566,7 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
   }
 
   function quality(intent) {
+    if (intent.kind !== 'screen') return;
     const tile = tiles.get(intent.id);
     if (!tile || sharing !== intent) return;
     const {width,height,frameRate} = intent.track.getSettings?.() || {};
@@ -576,13 +602,7 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
       if (row) {
         state.output = row.frameWidth && row.frameHeight ? row.frameWidth+'×'+row.frameHeight+
           (Number.isFinite(row.framesPerSecond) ? ' · '+Math.round(row.framesPerSecond)+' к/с' : '') : '';
-        const audio = state.peer.quality, retry = retransmissions(state, row);
-        const severe = retry >= .12 || audio?.lossPercent >= 12;
-        const busy = row.qualityLimitationReason === 'cpu' || row.qualityLimitationReason === 'bandwidth' ||
-          retry >= .05 || audio?.lossPercent >= 5 || audio?.jitterMs >= 45;
-        state.runs = busy ? Math.max(0,state.runs)+1 : Math.min(0,state.runs)-1;
-        next = severe || state.runs >= 2 ? Math.min(2,state.stage+1) :
-          state.runs <= -4 ? Math.max(0,state.stage-1) : state.stage;
+        next = videoStage(state,row,performance.now());
       }
       await applyLimits(intent, sender, state, next);
       if (next !== state.stage) {

@@ -50,7 +50,7 @@ async function open(key, data, channel, from, to, seq) {
 // the same authenticated envelope. There is no separate retry request.
 function withPrevious(previous, current) {
   const size = 3 + previous.length + current.length;
-  if (size > 1450) return current;
+  if (size > 1450) return;
   const packet = new Uint8Array(size);
   packet.set([2, previous.length >> 8, previous.length & 255]);
   packet.set(previous, 3);
@@ -66,12 +66,19 @@ function drain(route, pending) {
     const seq = Math.min(...route.queue.keys());
     const item = route.queue.get(seq);
     const wait = item.until - performance.now();
-    if (wait > 0 && seq > route.last + 1 && (!route.last || seq <= route.last + 3) && route.queue.size < 3 &&
+    const first = item.previous ? seq - 1 : seq;
+    if (wait > 0 && first > route.last + 1 && (!route.last || first <= route.last + 3) && route.queue.size < 3 &&
         [...pending].some(id => id > route.ignoreThrough && id < item.request)) {
       route.timer = setTimeout(() => drain(route,pending), Math.ceil(wait));
       break;
     }
     route.queue.delete(seq);
+    // An earlier response may just have filled the gap before the pair.
+    // Decide here so its second block cannot overtake the first one.
+    if (item.previous && seq === route.last + 2) {
+      route.last = seq - 1;
+      route.decoder.push(item.previous, route.last);
+    }
     route.last = seq;
     route.decoder.push(item.bytes, seq);
   }
@@ -158,15 +165,14 @@ export function createRelay({session, channel, privateKey, context, stream, exch
       let bytes = await open(route.key, frame.data, channel, frame.from, session, frame.seq);
       if (routes.get(frame.from) !== route || request <= route.ignoreThrough || frame.seq <= route.last) return;
       const seq = frame.seq, until = performance.now() + 55;
+      let previous;
       if (bytes[0] === 2) {
         const offset = 3 + (bytes[1] << 8) + bytes[2];
         if (!route.v4 || bytes.length > 1450 || bytes[3] !== 1 || bytes[offset] !== 1 || offset < 19) return;
-        if (seq === route.last + 2 && !route.queue.has(seq - 1)) {
-          route.queue.set(seq - 1, {bytes:bytes.subarray(3, offset), until, request});
-        }
+        previous = bytes.subarray(3, offset);
         bytes = bytes.subarray(offset);
       }
-      route.queue.set(seq, {bytes, until, request});
+      route.queue.set(seq, {bytes, previous, until, request});
       drain(route,pending);
     } catch {
       // Не воспроизводить повреждённый пакет, не прерывать остальные пары.
@@ -181,62 +187,79 @@ export function createRelay({session, channel, privateKey, context, stream, exch
     waiting = wake = null;
   }
 
-  // A brief RTT spike can occupy all three slots just as the next block
-  // arrives. Keep only that block until a slot opens or the next audio tick.
+  // Only a fresh block gets its own request. If another arrives before a
+  // slot opens, a v4 recipient can still get both in one repair envelope.
   function flush() {
     if (!waiting) return;
-    const now = performance.now(), frame = waiting;
-    if (!controller || rejected || now < resume || now-frame.time >= 100 ||
+    const now = performance.now(), {frame,prior} = waiting;
+    if (!controller || rejected || now < resume || now-frame.time >= 180 ||
         !enabled() || epoch() !== frame.revision ||
         frame.targets.some(route => routes.get(route.to) !== route)) return clearWaiting();
-    if (pending.size >= 3) return;
+    if (pending.size >= 3 || now-frame.time >= 100) return;
     if (now < nextTick) {
       clearTimeout(wake);
       wake = setTimeout(flush, Math.ceil(nextTick-now));
       return;
     }
     clearWaiting();
-    send(frame.data,false,frame.targets,frame.revision,frame.time);
+    send(frame,prior,false);
+  }
+
+  function pulse(load = pending.size) {
+    try {
+      onPulse?.(responseMs, load, lastReply ? performance.now()-lastReply : undefined);
+    } catch {
+      // A video scheduling error must not discard an active voice request.
+    }
   }
 
   function tick(data, silence) {
     const now = performance.now();
     checkProgress(now);
-    onPulse?.();
     for (const route of routes.values()) if (route.queue.size) drain(route,pending);
+    const prior = waiting?.frame;
     clearWaiting();
-    if (!controller || rejected || now < resume) return;
+    if (!controller || rejected || now < resume) return pulse();
     const targets = data && enabled() ? [...routes.values()].filter(route => !silence || needsPacket(route)) : [];
+    const frame = {data,silence,targets,revision:epoch(),time:now};
     if (now < nextTick || pending.size >= 3) {
       if (!silence && targets.length) {
-        waiting = {data,targets,revision:epoch(),time:now};
+        waiting = {frame,prior};
         flush();
       }
-      return;
+      return pulse();
     }
-    return send(data,silence,targets,epoch(),now);
+    return send(frame,prior,true);
   }
 
-  async function send(data, silence, targets, revision, now) {
+  async function send({data,silence,targets,revision,time:now}, prior, notify) {
     nextTick = performance.now() + 65; // At most 16 calls per rolling second.
+    // Reserve the missing sequence number only if the previous unsent
+    // block can be carried. No extra POST and no repeat of a delivery.
+    let previous;
+    if (prior && prior.revision === revision && performance.now()-prior.time < 180) previous = prior;
+    else if (repair?.seq === sequence && repair.revision === revision && now-repair.time < 230) previous = repair;
+    repair = null;
+    const acceptsPair = route => route.v4 && previous.targets.includes(route);
+    const pair = previous && data && !silence && targets.some(acceptsPair) && withPrevious(previous.data,data);
+    const captured = pair && previous === prior ? prior.time : now;
+    if (pair && previous === prior) sequence++;
     const seq = ++sequence, {signal} = controller;
     const sending = () => data && enabled() && epoch() === revision;
-    const previous = repair;
-    repair = null;
     pending.add(seq);
     try {
       const packets = await Promise.all(targets.map(async route => {
         const {to} = route;
         if (!route.sent) route.sending = seq;
-        const retry = !silence && previous && previous.seq === seq - 1 && previous.revision === revision &&
-          now - previous.time < 230 && route.v4 && previous.targets.has(route);
-        const value = await seal(route.key, retry ? withPrevious(previous.data, data) : data, channel, session, to, seq);
+        const value = await seal(route.key, pair && acceptsPair(route) ? pair : data, channel, session, to, seq);
         return routes.get(to) === route ? to + ':' + value : '';
       }));
       if (signal.aborted || rejected) return;
-      const body = sending() && performance.now() - now < 200 ? packets.filter(Boolean).join(',') : '';
+      const body = sending() && performance.now() - captured < 200 ? packets.filter(Boolean).join(',') : '';
       const requestStart = performance.now();
-      const reply = await exchange(channel, session, seq, body, signal);
+      const request = exchange(channel, session, seq, body, signal);
+      if (notify) pulse(pending.size - 1);
+      const reply = await request;
       if (signal.aborted) return;
       if (!Array.isArray(reply?.frames) || reply.frames.length > 35) throw new Error();
       if (rejected) {
@@ -294,7 +317,7 @@ export function createRelay({session, channel, privateKey, context, stream, exch
       if (++failures >= 5) return interrupt(true);
       if (failures === 1 && sequence === seq && !silence && sending() && now >= nextRepair
         && performance.now() - now < 180 && targets.some(route => route.v4)) {
-        repair = {seq, revision, time:now, data, targets:new Set(targets)};
+        repair = {seq, revision, time:now, data, targets};
         nextRepair = now + 500;
       }
       if (failures > 1) resume = performance.now() + 180 * 2 ** (failures - 2);

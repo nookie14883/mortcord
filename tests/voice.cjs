@@ -676,6 +676,54 @@ async function checkBuffer(page) {
   ])
 }
 
+async function checkUplink(page) {
+  const result=await page.evaluate(async () => {
+    const {adaptUplink}=await import('/voice.js')
+    let settings={priority:'high'}
+    const writes=[]
+    const peer={soundMid:'2',voiceSender:{
+      getParameters:()=>({encodings:[{...settings}]}),
+      async setParameters({encodings}){
+        settings=encodings[0]
+        writes.push(settings.maxBitrate??null)
+      }
+    }}
+    const out={id:'mic',remoteId:'rr',codecId:'opus',kind:'audio',type:'outbound-rtp',
+      mid:'0',ssrc:99,packetsSent:90}
+    const rr={type:'remote-inbound-rtp',kind:'audio',ssrc:99,localId:'mic',jitter:.052,
+      roundTripTime:1.75,timestamp:0}
+    const stats=new Map([['rr',rr],['opus',{mimeType:'audio/opus'}]])
+    async function report(loss,advance=1000) {
+      rr.fractionLost=loss
+      rr.timestamp+=advance
+      out.timestamp=rr.timestamp+200
+      await adaptUplink(peer,out,stats)
+      return settings.maxBitrate??null
+    }
+    // Screen audio, another sender and high RTT alone should not cap speech.
+    out.mid='2'
+    await report(.95)
+    out.mid='0'
+    rr.localId='other'
+    await report(.95)
+    rr.localId='mic'
+    const states=[]
+    for (const args of [[0],[.06],[.06,0],[.08],[.11],[.11,0],[0],[0],[0]]) {
+      states.push(await report(...args))
+    }
+    await report(.125)
+    const uplink=[peer.uplink.lossPercent,peer.uplink.jitterMs]
+    peer.uplink.at-=12000
+    out.timestamp+=12000
+    await adaptUplink(peer,out,stats)
+    return {writes,states,priority:settings.priority,uplink}
+  })
+  assert.deepEqual(result,{
+    writes:[32000,24000,32000,null,32000,null],uplink:[12.5,52],priority:'high',
+    states:[null,null,null,32000,24000,24000,24000,32000,null]
+  })
+}
+
 async function checkListenOnly(page,room) {
   const before=await page.evaluate(()=>inputRequests)
   await room(page,'Лобби').click({button:'right'})
@@ -910,6 +958,7 @@ async function main() {
     const owner = await open(first,'Алиса')
     await checkIceOptions(owner)
     await checkBuffer(owner)
+    await checkUplink(owner)
     await click(owner, 'create')
     await enter(owner, 'Студия')
     await owner.locator('.topic').waitFor()

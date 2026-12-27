@@ -10,7 +10,7 @@ let stage='Запуск'
 
 // Exercise the real packet headers without relying on platform-specific VP8 sizes.
 async function fragments(url) {
-  const {publisher,subscriber}=await import(url)
+  const {publisher,subscriber,voicePressure}=await import(url)
   let emit
   const decoded=[]
   const pressure=[]
@@ -207,10 +207,32 @@ async function fragments(url) {
     const backlog=pressure.splice(0)
     for(const low of [true,true,false,true,true,true,false])tx.adapt(false,low)
     tx.adapt(true,false)
-    return {decoded,sentDelta,timing,legacy,backlog,pressure,recovered,pause}
+    const guard=voicePressure()
+    const reserve=(now,rtt,occupied=1,idle=15)=>{
+      guard.sample(now,rtt,occupied,idle)
+      return guard.active(now)
+    }
+    const speech=[reserve(0,160),reserve(100,160),reserve(200,225),reserve(300,165),
+      reserve(400,230),reserve(500,230),reserve(600,230),reserve(800,160),reserve(1800,160),
+      reserve(2000,160,3),reserve(4500,220),reserve(4600,220,1,305)]
+    // Include a full-sized stream audio payload in every upload.
+    const sizes=[]
+    upload.advance(4600)
+    emit(11,true,126000)
+    for(let i=0;i<6;i++) {
+      const now=4600+102*i
+      upload.advance(now)
+      const packet=tx.take(guard.limit(now)-2563,now)
+      if (packet) sizes.push(packet.length-18)
+    }
+    return {decoded,sentDelta,timing,legacy,backlog,pressure,recovered,pause,speech,sizes}
   } finally {tx.close();rx.close()}
 }
 function checkFragments(result) {
+  assert.deepEqual(result.speech,[false,false,false,false,false,false,true,true,false,true,false,true],
+    'Реакция на задержку речи, занятые запросы и восстановление')
+  assert.equal(result.sizes.length,6)
+  assert.equal(result.sizes.reduce((a,b)=>a+b,0),126000,'Полный опорный кадр при приоритете голоса')
   assert.deepEqual(result.decoded,[[3,64,true],[5,90000,true],[7,64,true]],'Восстановление с ближайшего ключевого кадра')
   assert.equal(result.sentDelta,false,'Не отправлять зависимые кадры после сброса')
   const {count,played,ordered,largest,wait,minGap}=result.timing

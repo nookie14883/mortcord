@@ -10,7 +10,7 @@ const hook = registerHooks({load(url,options,next) {
     export const codecAvailable=()=>true
     export function encodeVoice(ctx,stream,tick) {ctx.tick=tick;return {close(){}}}
     export function decodeVoice(ctx) {
-      return {push:(data,seq)=>ctx.played.push(seq),close(){},reset(){}}
+      return {push(data,seq){ctx.played.push(seq);ctx.blocks?.push(data[7])},close(){},reset(){}}
     }`}
 }})
 const {createRelay,voiceKeys} = require('../web/relay.js')
@@ -25,8 +25,134 @@ function advance(ms) {
   now+=ms
   for (const [fn,time] of timers) if(time<=now) {timers.delete(fn);fn()}
 }
-const packet=new Uint8Array(506)
-packet[0]=1
+function block(id,size=100) {
+  const bytes=new Uint8Array(6+5*size)
+  bytes[0]=1
+  bytes.fill(size,1,6)
+  for(let i=6;i<bytes.length;i+=size) bytes[i]=0x98
+  bytes[7]=id
+  return bytes
+}
+const packet=block(1)
+
+async function waitForPost(posts,index) {
+  for(let i=0;i<200 && !posts[index];i++) await delay(2)
+  assert.ok(posts[index],'Нет запроса '+(index+1))
+}
+
+// Два пика с RTT 420 мс. Различаем фактические блоки речи, а не номера POST.
+async function congested(a,b,v4,change) {
+  const sender={}, receiver={played:[],blocks:[]}, posts=[], pulses=[]
+  let epoch=0
+  const stream={getAudioTracks:()=>[{enabled:true,readyState:'live'}]}
+  const tx=createRelay({session:1,channel:1,privateKey:a.privateKey,context:sender,stream,
+    epoch:()=>epoch,
+    onPulse:(...args)=>{
+      pulses.push([posts.length,...args])
+      if(pulses.length===1) throw new Error('Видеоканал занят')
+    },
+    exchange:(ch,session,seq,body)=>{
+      const request=Promise.withResolvers()
+      const packets=Object.fromEntries(body.split(',').map(p=>p.split(':')))
+      posts.push({seq,from:session,data:packets[2],packets,time:now,...request})
+      return request.promise
+    },onStatus(){}})
+  await tx.add(2,b.publicKey,false,()=>true,assert.fail,v4)
+  await tx.add(3,b.publicKey,false,()=>true,assert.fail,false)
+  let index=0, earlier
+  const delayed=Promise.withResolvers()
+  const reorder=v4 && !change
+  const rx=createRelay({session:2,channel:1,privateKey:b.privateKey,context:receiver,stream,
+    exchange:async()=>{
+      const frame=posts[index++]
+      if(reorder && frame.seq===3) await delayed.promise
+      return {frames:[frame]}
+    },onStatus(){}})
+  await rx.add(1,a.publicKey,false,()=>true,assert.fail,v4)
+  const pending=[]
+  function speak(id,ms) {
+    advance(ms)
+    pending.push(sender.tick(block(id,change==='size' && id===4 ? 200 : 100)))
+  }
+  async function complete(i,ms) {
+    await waitForPost(posts,i)
+    advance(ms)
+    posts[i].resolve({frames:[]})
+    await waitForPost(posts,i+3)
+    assert.equal(posts[i+3].time-posts[i].time,420)
+  }
+  for(let i=1;i<=3;i++) {
+    speak(i,100)
+    await waitForPost(posts,i-1)
+  }
+  speak(4,change==='stale' ? 40 : 100)
+  if(change==='epoch') epoch++
+  await tx.add(4,b.publicKey,false,()=>true,assert.fail,true)
+  speak(5,change==='stale' ? 160 : 100)
+  await complete(0,20)
+  speak(6,80);await complete(1,20)
+  speak(7,80);await complete(2,20)
+  speak(8,80);speak(9,100);await complete(3,40)
+  assert.equal(posts.length,7)
+  // Голос отправляется до видео. Отложенная отправка не будит видео второй раз.
+  assert.deepEqual(pulses.slice(0,3),[1,2,3].map(n=>[n,undefined,n-1,undefined]))
+  assert.deepEqual(pulses.slice(3).map(p=>p[2]),[3,3,3,3,3,3])
+  assert.deepEqual(pulses.at(-1),[6,420,3,180])
+  // Старому клиенту — только текущий блок. Новичку — только после входа.
+  const normal=posts[0].data.length
+  assert.ok(posts.every(p=>p.packets[3].length===normal))
+  assert.equal(posts[3].packets[4].length,normal)
+  assert.ok(posts[6].packets[4].length>normal)
+  for(const post of posts) {
+    assert.ok(post.data.length<=2048)
+    post.resolve({frames:[]})
+    advance(100)
+    if(reorder && post.seq===3) {
+      earlier=receiver.tick()
+      await Promise.resolve()
+      continue
+    }
+    await receiver.tick()
+    if(reorder && post.seq===5) {
+      assert.deepEqual(receiver.blocks,[1,2])
+      advance(20)
+      delayed.resolve()
+      await earlier
+    }
+  }
+  await Promise.all(pending)
+  tx.close()
+  rx.close()
+  const expected=[1,2,3,4,5,6,7,8,9].filter(n=>(n!==4 || v4&&!change) && (n!==8 || v4))
+  assert.deepEqual(receiver.blocks,expected)
+  assert.deepEqual(receiver.played,posts.flatMap(p=>p.data.length===normal ? [p.seq] : [p.seq-1,p.seq]))
+}
+
+// Потеря запроса и потеря ответа выглядят одинаково для отправителя.
+// Уже доставленную часть пары нельзя проигрывать второй раз.
+async function lostPost(a,b,accepted) {
+  const sender={}, receiver={played:[],blocks:[]}, frames=[]
+  const stream={getAudioTracks:()=>[{enabled:true,readyState:'live'}]}
+  const tx=createRelay({session:1,channel:1,privateKey:a.privateKey,context:sender,stream,
+    exchange:async(ch,session,seq,body)=>{
+      if(seq!==2 || accepted) frames.push({from:session,seq,data:body.split(':')[1]})
+      if(seq===2) throw new TypeError('Потерян ответ')
+      return {frames:[]}
+    },onStatus(){}})
+  const rx=createRelay({session:2,channel:1,privateKey:b.privateKey,context:receiver,stream,
+    exchange:async()=>({frames:frames.splice(0)}),onStatus(){}})
+  await tx.add(2,b.publicKey,false,()=>true,assert.fail,true)
+  await rx.add(1,a.publicKey,false,()=>true,assert.fail,true)
+  for(let i=1;i<=3;i++) {
+    advance(100)
+    await sender.tick(block(i))
+    await receiver.tick()
+  }
+  assert.deepEqual(receiver.blocks,[1,2,3])
+  assert.deepEqual(receiver.played,[1,2,3])
+  tx.close()
+  rx.close()
+}
 
 async function main() {
   const [a,b]=await Promise.all([voiceKeys(),voiceKeys()])
@@ -58,8 +184,7 @@ async function main() {
     return context.tick(data)
   }
   async function reply(index,...ids) {
-    for(let i=0;i<200 && !posts[index];i++) await delay(2)
-    assert.ok(posts[index],'Нет запроса '+(index+1))
+    await waitForPost(posts,index)
     posts[index].resolve({frames:ids.map(id=>frames[id-1])})
   }
   const hear=(...expected)=>assert.deepEqual(context.played,expected)
@@ -116,6 +241,7 @@ async function main() {
   for (const change of ['mute','epoch','expired','route']) {
     const n=posts.length, busy=[tick(),tick(),tick()]
     await tick(100,packet)
+    await tick(100,packet)
     if(change==='mute') track.enabled=false
     if(change==='epoch') epoch++
     if(change==='expired') advance(100)
@@ -132,7 +258,11 @@ async function main() {
   }
   relay.close()
   assert.deepEqual(failed,[])
+  await congested(a,b,false)
+  await congested(a,b,true)
+  for(const change of ['epoch','size','stale']) await congested(a,b,true,change)
+  for(const accepted of [true,false]) await lostPost(a,b,accepted)
   assert.equal(timers.size,0)
-  console.log('OK: порядок ответов, пропуски, RTT 360 мс, предел запросов, мут и смена сессии')
+  console.log('OK: порядок ответов, RTT 360/420 мс, 9 блоков за 7 POST, приоритет голоса, мут и смена сессии')
 }
 main().catch(error=>{console.error(error);process.exitCode=1})

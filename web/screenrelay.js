@@ -252,8 +252,32 @@ export function subscriber(peer, show, remove, fail, decode = decodeScreen, cloc
   };
 }
 
+// The voice and screen uploads share the same path. Compare the smoothed
+// voice RTT to this call's own floor, so a long but steady route is fine.
+export function voicePressure() {
+  let floor, previous, rising = 0, until = 0;
+  return {
+    sample(now, rtt, occupied, idle) {
+      if (previous === undefined || now-previous > 2000 || rtt === undefined) {
+        floor = undefined;
+        rising = until = 0;
+      }
+      previous = now;
+      if (rtt !== undefined) {
+        floor = floor === undefined ? rtt : Math.min(rtt, floor + (rtt-floor)*.005);
+        rising = rtt-floor >= 55 ? Math.min(3,rising+1) : 0;
+      }
+      // Three busy slots already threaten the next 100 ms of speech.
+      if (occupied >= 3 || idle > 300 || rising >= 3) until = now + 1200;
+    },
+    active: now => now < until,
+    limit: now => now < until ? 24576 : CAP,
+  };
+}
+
 export function createScreenRelay({session, channel, exchange, notify,streamAudio}) {
   const incoming = new Map(), seen = new WeakMap(), failed = new WeakSet();
+  const pressure = voicePressure();
   let sender, targets = [], closed = false, flight, timer, next = 0, sequence = 0;
   let failures = 0, credit = 80000, updated = performance.now(), stopVideo;
   const label = (from,seq) => `mc-video1:${channel}:${from}:${seq}`;
@@ -333,7 +357,8 @@ export function createScreenRelay({session, channel, exchange, notify,streamAudi
   }
   // The audio clock also wakes this loop while the window is in the tray.
   // No concurrent video POSTs. Their latency cannot stall voice or chat.
-  function pulse() {
+  function pulse(rtt, occupied, idle) {
+    if (!closed && occupied !== undefined) pressure.sample(performance.now(),rtt,occupied,idle);
     if (closed || flight || (!sender && !incoming.size)) return;
     const now = performance.now();
     if (now < next) return;
@@ -353,7 +378,9 @@ export function createScreenRelay({session, channel, exchange, notify,streamAudi
       // 220 kB/s including base64, with a small allowance for keyframes.
       credit = Math.min(80000, credit + (now-updated)*220);
       updated = now;
-      const limit=Math.min(CAP, Math.floor(credit*.74));
+      // Reserve headroom for speech without throttling the receive polls.
+      // Even at this cap a 126 kB keyframe fits in six normal uploads.
+      const limit=Math.min(pressure.limit(now), Math.floor(credit*.74));
       // v7 batches stereo Opus and VP8 inside the same authenticated packet.
       // In a mixed room give legacy viewers ordinary VP8 on alternate ticks.
       const mixed=audience.some(p=>!p.v7);
@@ -377,7 +404,7 @@ export function createScreenRelay({session, channel, exchange, notify,streamAudi
       if (signal.aborted) return;
       if (!Array.isArray(result?.frames) || result.frames.length>8) throw Error();
       failures = 0;
-      if (source) source.adapt(performance.now()-now>215, credit<10000);
+      if (source) source.adapt(pressure.active(performance.now()) || performance.now()-now>215, credit<10000);
       for (const frame of result.frames) {
         if (signal.aborted) return;
         await receive(frame,signal);

@@ -508,6 +508,26 @@ async function soloScreen(host,viewer) {
   await Promise.all([released(host),noVideo(host)])
 }
 
+async function checkSpeechPriority(page) {
+  const stages = await page.evaluate(async () => {
+    const {videoStage}=await import('/video.js')
+    const state={stage:0,runs:0,peer:{quality:{jitterMs:3,lossPercent:0}}}
+    let now=1000
+    const sample=(lossPercent,jitterMs=0)=>{
+      if (lossPercent!==null) state.peer.uplink={at:now,lossPercent,jitterMs}
+      const step=videoStage(state,{ssrc:2},now)
+      if(step!==state.stage) state.runs=0
+      now+=3300
+      return state.stage=step
+    }
+    // Re-reading one bad report must neither reduce quality again nor
+    // start recovery. After ten seconds the old measurement expires.
+    return [sample(5),sample(null),sample(5),sample(0,81),sample(null),sample(12),
+      ...Array.from({length:7},()=>sample(null)),...Array.from({length:8},()=>sample(0))]
+  })
+  assert.deepEqual(stages,[0,0,1,2,2,3,3,3,3,3,3,3,2,2,2,2,1,1,1,1,0])
+}
+
 async function main() {
   const browser = await chromium.launch({
     executablePath:process.env.MORTCORD_CHROMIUM || undefined,
@@ -533,6 +553,7 @@ async function main() {
       return p
     }
     const a = await profile('Алиса')
+    await checkSpeechPriority(a)
     await checkTray(a)
     await click(a,'create')
     await enter(a,'Студия')
@@ -568,6 +589,11 @@ async function main() {
     await noVideo(a)
     await click(a,'camera')
     await frame(b,'camera')
+    await a.evaluate(()=>{window.stress='cpu'})
+    await a.waitForFunction(()=>videoTestPc.getSenders().find(s=>s.track?.kind==='video')
+      ?.getParameters().encodings[0].maxBitrate<750000)
+    await a.evaluate(()=>{window.stress=false})
+    await liveAudio(b)
     await fold(a,b,'camera')
     await b.locator('#videos .video-view').click()
     await b.locator('dialog.video-focus[open] video').waitFor()

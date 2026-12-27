@@ -126,6 +126,7 @@ async function exercise() {
       if (unstable && i>=16 && i<88) {
         if (unstable==='spikes') delay = i%18===0 ? 162 : 0
         else if (unstable==='bursts') delay = i%25===0 ? 212 : 0
+        else if (unstable==='heavy') delay = i%21===19 ? 246 : i%7===2 ? 187 : Math.round(15*(1+Math.sin(.27*i)))
         else delay = delivery[(i-16)%delivery.length]
       }
       due = Math.max(due, 20+100*i+delay)
@@ -256,6 +257,10 @@ async function exercise() {
     const bursts = await render(rate,packets,'bursts')
     check(bursts.gapMs<=200 && bursts.peakMs<=240 && bursts.lastMs<=100 && bursts.step<.06,
       'Повторные задержки более 200 мс '+JSON.stringify(bursts))
+    const heavy = await render(rate,packets,'heavy')
+    check(heavy.gapMs<=210 && heavy.peakMs<=260 && heavy.step<.06, 'Серия задержек '+JSON.stringify(heavy))
+    const pairs = await render(rate,packets,false,false,false,[20,21,57,58,87,88])
+    check(pairs.gaps===3 && pairs.gapMs<=540 && pairs.step<.06, 'Парные потери '+JSON.stringify(pairs))
     await render(rate,packets,false,true)
     await burst(rate,packets)
   }
@@ -310,6 +315,7 @@ async function main() {
       assert.equal(row.dropped,0)
       assert.ok(row.step<.06, 'Скачок амплитуды')
       assert.ok(row.firstMs<=55 && row.peakMs<=190 && row.lastMs<=85,'Глубина буфера')
+      if (!row.unstable && !row.lost) assert.ok(row.lastMs<=40,'Глубина буфера на стабильной сети')
       if (row.lost) {
         assert.ok(row.gaps<=5 && row.gapMs<320,'Повторное заполнение буфера после потери')
         assert.ok(row.quietMs<=(row.unstable ? 120 : 80),'Долгое молчание после потери')

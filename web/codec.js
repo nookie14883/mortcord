@@ -241,12 +241,13 @@ export function decodeVoice(context, onError, onPlayed) {
   const playing = new Set(), pending = [];
   let decoder, closed = false, timestamp = 0, end = 0;
   let lastPacket = 0, nominal = 0, jitter = 0, holdUntil = 0;
-  let extended = false, played = false, deadline;
+  let smooth = 0, extended = false, played = false, deadline;
 
   function reset() {
     clearTimeout(deadline);
     deadline = undefined;
     played = extended = false;
+    smooth = 0;
     if (decoder && decoder.state !== 'closed') decoder.close();
     decoder = null;
     pending.length = 0;
@@ -283,7 +284,7 @@ export function decodeVoice(context, onError, onPlayed) {
       if (++block.count !== COUNT) return;
       pending.shift();
       const now = context.currentTime;
-      const start = end > now ? end : now + (block.resume ? .010 : block.lead);
+      const start = end > now ? end : now + (block.resume ? .006 : block.lead);
       const missed = block.resume && !block.contiguous;
       const samples = adjustPlayout(block.samples, block.target - (start - block.nominal), missed);
       const buffer = context.createBuffer(1, samples.length, RATE);
@@ -341,9 +342,10 @@ export function decodeVoice(context, onError, onPlayed) {
     const distance = seq - lastPacket;
     const resume = lastPacket > 0 && (distance === 1 || distance === 2) && now - nominal < .4;
     const recent = lastPacket > 0 && distance > 0 && distance <= 16 && now - nominal <= 1.8;
-    const excess = recent ? Math.max(0, now - nominal - distance * .1005) : 0;
     const contiguous = resume && distance === 1;
-    nominal = resume ? Math.min(now, nominal + distance * .1005) : now;
+    // Keep the arrival clock across a short break, even if the first
+    // packet of the next phrase is late. Do not replay the missing audio.
+    nominal = recent ? Math.min(now, nominal + distance * .1005) : now;
     // Keep a peak across short pauses and recurring bursts, then decay
     // quickly once the path settles. Never carry audio across a reset.
     const late = now - nominal;
@@ -356,11 +358,16 @@ export function decodeVoice(context, onError, onPlayed) {
       holdUntil = now + 1.5;
       extended = true;
     }
-    jitter = recent ? Math.min(.22, Math.max(late, now <= holdUntil ? jitter : jitter * .78)) : 0;
-    const ceiling = Math.min(.22, Math.max(.17, jitter + .012));
-    const target = Math.min(ceiling, .045 + jitter * 1.25);
+    // Leave 18 ms below the 260 ms queue guard for drift correction
+    // and audio clock rounding when several packets arrive together.
+    const maxTarget = .242;
+    jitter = recent ? Math.min(maxTarget, Math.max(late, now <= holdUntil ? jitter : jitter * .78)) : 0;
+    const ceiling = Math.min(maxTarget, Math.max(.17, jitter + .012));
+    const quick = recent && distance <= 7 && jitter < .025 && smooth >= 10;
+    smooth = contiguous && jitter < .035 ? smooth + 1 : 0;
+    const target = Math.min(ceiling, (smooth >= 36 ? .030 : .045) + jitter * 1.25);
     // Credit time already spent waiting for the first packet of a phrase.
-    const lead = Math.min(.140, Math.max(.010, target - excess));
+    const lead = quick ? .006 + jitter : Math.min(jitter > .18 ? .22 : .14, Math.max(.010, target - late));
     lastPacket = seq;
     try {
       if (!decoder) {
