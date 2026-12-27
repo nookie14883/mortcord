@@ -225,6 +225,17 @@ async function checkListenerVolume(owner,peer) {
   await owner.locator('#server-preview').waitFor({state:'hidden'})
   const level=owner.locator('#actions #listenVolume')
   assert.equal(await level.inputValue(),'100')
+  assert.deepEqual(await level.evaluate(slider=>{
+    const scroll=(deltaY,options={})=>slider.dispatchEvent(new WheelEvent('wheel',
+      {bubbles:true,cancelable:true,deltaY,...options}))
+    const ignored=[scroll(120,{ctrlKey:true}),scroll(1,{deltaX:90})]
+    for(let i=0;i<10;i++) scroll(1)
+    const initial=slider.value
+    const handled=!scroll(-120)
+    const increased=[slider.value,slider.getAttribute('aria-valuetext'),slider.parentElement.querySelector('output').value]
+    scroll(1,{deltaMode:1})
+    return [ignored,initial,handled,increased,slider.value]
+  }),[[true,true],'100',true,['105','105%','105%'],'100'])
   await owner.waitForFunction(()=>window.level()>.03)
   const normal=await owner.evaluate(()=>window.level())
   await level.fill('35')
@@ -248,7 +259,14 @@ async function checkListenerVolume(owner,peer) {
   await received(peer,rms=>rms>.01,'После личного отключения пропал обратный звук')
   await owner.keyboard.press('Escape')
   const phones=owner.locator('#call [data-action=deafen]')
+  await phones.hover()
+  await owner.mouse.wheel(0,120)
+  await owner.locator('#call [data-wheel-level="95%"]').waitFor()
   await phones.click({button:'right'})
+  assert.equal(await level.inputValue(),'95')
+  await level.hover()
+  await owner.mouse.wheel(0,-120)
+  await owner.locator('#actions #listenVolume[aria-valuetext="100%"]').waitFor()
   await level.fill('40')
   await owner.keyboard.press('Escape')
   await listener.click({button:'right'})
@@ -813,6 +831,13 @@ async function main() {
     assert.deepEqual(await peer.evaluate(()=>voiceStatuses),['mic','on'])
     await heldShortcut(owner,'KeyD')
     await owner.waitForFunction(()=>window.remoteGain.value===0 && window.level()===0 && !window.mic.enabled)
+    const output=owner.locator('#call [data-action=deafen]')
+    await output.hover()
+    await owner.mouse.wheel(0,-120)
+    await owner.locator('#call .off[data-wheel-level="105%"]').waitFor()
+    assert.ok(await owner.evaluate(()=>window.remoteGain.value===0 && !window.mic.enabled))
+    await owner.mouse.wheel(0,120)
+    await owner.locator('#call .off[data-wheel-level="100%"]').waitFor()
     await speaking(owner,false)
     await status(peer,'Алиса','deaf')
     await click(owner, 'deafen')

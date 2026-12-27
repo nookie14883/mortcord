@@ -76,7 +76,7 @@ async function scenario(browser) {
   await draft(b).fill(note)
   await draft(b).evaluate(el=>el.setSelectionRange(2,7,'backward'))
   await room(a,'встречи').click()
-  const plan='План на завтра'
+  const plan='План на завтра — съёмка в парке'
   await draft(a).fill(plan)
   await draft(a).press('Enter')
   await b.locator('.server-tile .unread-badge').waitFor()
@@ -227,6 +227,62 @@ async function scenario(browser) {
   await b.locator('#messages .reply-target:focus').filter({hasText:shoot}).waitFor()
   assert.equal(await draft(b).inputValue(),note)
 
+  stage='Поиск по тексту сообщений на двух серверах'
+  const all=b.locator('#allQuery')
+  const results=b.locator('#allList .bookmark-row')
+  const empty=b.locator('#allEmpty')
+  const findAll=async text=>{
+    await b.keyboard.press('Control+Shift+f')
+    await all.waitFor()
+    assert.ok(await all.evaluate(el=>document.activeElement===el))
+    if(text)await all.fill(text)
+  }
+  await findAll()
+  await empty.waitFor()
+  assert.equal(await results.count(),0)
+  await all.fill('СЪЕМКА')
+  const park=results.filter({hasText:plan})
+  const saturday=results.filter({hasText:shoot})
+  await park.waitFor()
+  await saturday.waitFor()
+  assert.equal(await results.count(),2)
+  assert.equal(await results.locator('mark').count(),2)
+  const parkCaption=await park.textContent()
+  for(const name of ['Женя','Сосны','встречи'])assert.ok(parkCaption.includes(name))
+  assert.match(await saturday.textContent(),/Студия/)
+  await preview('all-search')
+  await b.setViewportSize({width:384,height:380})
+  assert.ok(await b.locator('#dialog').evaluate(el=>el.clientWidth>=el.scrollWidth))
+  await preview('all-search-small')
+  await b.setViewportSize({width:1360,height:820})
+  await all.fill('Женя')
+  await empty.waitFor()
+  assert.equal(await results.count(),0,'Имя автора не входит в текст сообщения')
+  await all.press('Enter')
+  assert.ok(await all.isVisible())
+  await all.fill('Привет')
+  await results.filter({hasText:'вести'}).waitFor()
+  await all.press('Enter')
+  await b.locator('#messages .reply-target:focus').filter({hasText:'Привет'}).waitFor()
+
+  stage='Назад и вперёд после поиска, черновик на другом сервере'
+  const back=async name=>{
+    await b.keyboard.press('Alt+ArrowLeft')
+    await b.locator('.topic').getByText(name,{exact:true}).waitFor()
+  }
+  await back('общий')
+  assert.equal(await draft(b).inputValue(),note)
+  await b.keyboard.press('Alt+ArrowRight')
+  await b.locator('.topic').getByText('вести',{exact:true}).waitFor()
+  await room(b,'встречи').click()
+  await b.locator('.topic').getByText('встречи',{exact:true}).waitFor()
+  await findAll('в субботу')
+  await saturday.waitFor()
+  assert.equal(await results.count(),1)
+  await saturday.locator('.bookmark-open').click()
+  await b.locator('#messages .reply-target:focus').filter({hasText:shoot}).waitFor()
+  assert.equal(await draft(b).inputValue(),note)
+
   stage='Изменение прав во время поиска'
   await open()
   assert.ok(await filter('unread').isDisabled())
@@ -239,11 +295,25 @@ async function scenario(browser) {
   await query.press('Escape')
   assert.equal(await draft(b).inputValue(),note)
 
+  stage='Закрытый канал пропускается в истории и исчезает из поиска'
+  // Перед отзывом доступа переходили из «вестей» через «встречи» в «Студию».
+  await back('вести')
+  await b.keyboard.press('Alt+ArrowRight')
+  await b.locator('.cover').filter({hasText:'Студия'}).waitFor()
+  assert.equal(await draft(b).inputValue(),note)
+  // Общий поиск находит и сообщения без закладки.
+  await toggleBookmark(b,shoot,false)
+  await findAll('съёмка')
+  await saturday.waitFor()
+  assert.equal(await results.count(),1)
+  assert.equal(await park.count(),0)
+  await all.press('Escape')
+  await hidden(all)
+  await toggleBookmark(b,shoot)
+
   stage='Закладки после перезапуска, отзыва прав и ручного снятия'
   await b.reload()
   await b.locator('#messages .message[data-bookmarked]').filter({hasText:shoot}).waitFor()
-  await toggleBookmark(b,shoot,false)
-  await toggleBookmark(b,shoot)
   await bookmarks()
   assert.equal(await rows.count(),2)
   assert.equal(await meeting.count(),0)
@@ -272,7 +342,7 @@ async function main() {
       '--disable-component-update','--no-default-browser-check','--disable-sync','--metrics-recording-only']})
   try {
     await scenario(browser)
-    console.log('OK: быстрый переход, поиск, черновики, упоминания, закладки и обновление прав')
+    console.log('OK: быстрый переход, история, общий поиск, черновики, упоминания, закладки и обновление прав')
   } finally {await browser.close()}
 }
 main().catch(error=>{

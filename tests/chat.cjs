@@ -9,7 +9,10 @@ async function user(browser,name) {
   const ctx=await browser.newContext({locale:'ru-RU',viewport:{width:1360,height:820},
     reducedMotion:'reduce',serviceWorkers:'block'})
   ctx.setDefaultTimeout(11000)
-  await ctx.addInitScript(()=>{Object.defineProperty(navigator,'clipboard',{value:{async writeText(){}}})})
+  await ctx.addInitScript(()=>{Object.defineProperty(navigator,'clipboard',{value:{async writeText(text){
+    if(window.denyClipboard) throw Error('Denied')
+    window.copied=text
+  }}})})
   await ctx.route('**/*',route=>{
     if(new URL(route.request().url()).origin===host) return route.continue()
     errors.push('Внешний запрос')
@@ -39,6 +42,13 @@ async function send(p,text) {
 async function reply(row) {
   await row.hover()
   await row.locator('[data-action=reply]').click()
+}
+async function copy(p,target,expected,file=false) {
+  await target.click({button:'right'})
+  await p.locator('#actions [data-action=copyMessage]').filter({hasText:file?'Копировать имя файла':'Копировать текст'}).click()
+  await hidden(p.locator('#actions'))
+  await p.locator('#notice').filter({hasText:file?'Имя файла скопировано':'Текст скопирован'}).waitFor()
+  assert.ok(await p.evaluate(text=>window.copied===text,expected),'Ожидался только видимый текст сообщения или имя файла')
 }
 async function slow(p,seconds) {
   await p.locator('#channels .channel.selected').click({button:'right'})
@@ -128,7 +138,7 @@ async function scenario(browser) {
   await hidden(b.locator('#replying'))
 
   stage='Ответ с упоминанием, перезагрузка, переход из поиска'
-  const answer='До встречи, @Лина завтра'
+  const answer='До встречи,\n@Лина завтра'
   await reply(source)
   await send(b,answer)
   const row=message(a,answer)
@@ -140,6 +150,18 @@ async function scenario(browser) {
   await a.keyboard.press('Control+k')
   await a.fill('#search input','До встречи')
   await hidden(message(a,first))
+  stage='Копирование ответа без цитаты с упоминанием, переносом и подсветкой'
+  const mark=row.locator('.text mark').first()
+  assert.ok(await mark.evaluate(el=>{
+    const selection=getSelection()
+    selection.selectAllChildren(el)
+    const native=el.dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true,button:2}))
+    const retained=selection.toString()===el.textContent
+    selection.removeAllRanges()
+    return native && retained
+  }),'Пользователь должен иметь возможность скопировать выделенный фрагмент')
+  await hidden(a.locator('#actions'))
+  await copy(a,mark,answer)
   await row.locator('.reply-link').click()
   await a.locator('#messages .reply-target').filter({hasText:first}).waitFor()
   await hidden(a.locator('#search'))
@@ -147,6 +169,7 @@ async function scenario(browser) {
   stage='Безопасное превью вложения'
   await a.locator('#attachment').setInputFiles({name:'список.txt',mimeType:'text/plain',buffer:Buffer.from('Привет')})
   await a.click('.file-view button.primary')
+  await copy(b,b.locator('#messages .file-card'),'список.txt',true)
   await reply(b.locator('#messages .message').filter({has:b.locator('.file-card')}))
   await b.locator('#replying').filter({hasText:'список.txt'}).waitFor()
   assert.equal((await b.locator('#replying').innerHTML()).includes('mc-file-1:'),false)
@@ -240,6 +263,25 @@ async function scenario(browser) {
     return range.toString()==='Код встречи' && line.top>=box.top && line.bottom<=box.bottom
   }),'Переход в чат должен показывать найденное слово, даже если сообщение выше окна')
   assert.equal(await input(a).inputValue(),'Незаконченная мысль')
+  stage='Копирование приглашения без ключа и отказ буфера обмена'
+  await input(a).fill('Заходи mortcord://join/#'+'a'.repeat(32)+' сегодня')
+  await input(a).press('Enter')
+  const link=a.locator('#messages .chat-invite')
+  await copy(a,link,'Заходи [Приглашение на сервер] сегодня')
+  await a.keyboard.press('Control+Shift+f')
+  await a.fill('#allQuery','заходи')
+  assert.equal(await a.locator('#allList .bookmark-text').textContent(),'Заходи Приглашение на сервер сегодня')
+  await a.fill('#allQuery','a'.repeat(32))
+  assert.equal(await a.locator('#allList .bookmark-row').count(),0)
+  await a.fill('#allQuery',phrase)
+  assert.equal(await a.locator('#allList .bookmark-text mark').count(),2)
+  await a.keyboard.press('Enter')
+  await a.locator('#messages .reply-target:focus').filter({hasText:phrase+' 2'}).waitFor()
+  assert.equal(await a.evaluate(()=>CSS.highlights.get('found-word')?.values().next().value.toString()),phrase)
+  await a.evaluate(()=>{window.denyClipboard=true})
+  await link.press('Shift+F10')
+  await a.click('#actions [data-action=copyMessage]')
+  await a.locator('#notice').filter({hasText:'Нет доступа к буферу обмена'}).waitFor()
   assert.deepEqual(errors,[])
 }
 
@@ -251,7 +293,7 @@ async function main() {
   })
   try {
     await scenario(browser)
-    console.log('OK: быстрые реакции, ответы, поиск, вложения, медленный режим и антиспам')
+    console.log('OK: быстрые реакции, ответы, копирование, поиск, вложения, медленный режим и антиспам')
   } finally {await browser.close()}
 }
 main().catch(error=>{

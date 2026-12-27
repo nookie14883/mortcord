@@ -1,3 +1,5 @@
+button[data-wheel-level] svg {display:none}
+button[data-wheel-level]::after {content:attr(data-wheel-level);font:700 11px/1 var(--body);font-variant-numeric:tabular-nums;letter-spacing:-.3px}
 #dialog:has(#micPanel) {width:min(498px,94vw);padding:20px 24px}
 #micPanel .audio-devices {display:flex;gap:10px}
 #micPanel .mic-device {position:relative;min-width:0;flex:1}

@@ -14,8 +14,44 @@ function match(query,words,channel,server) {
 
 export function channelSwitcher({context,dialog,modal,escape,mentions,go,hasDraft=()=>false}) {
   let recent=[],update
+  // Channel IDs only. A trip back keeps the forward path until another chat is chosen.
+  const visits=[]
+  let position=-1
+  function move(direction) {
+    const {state,channel}=context()
+    for(let i=position+direction;i>=0 && i<visits.length;i+=direction) {
+      const id=visits[i]
+      if(id===channel?.id)continue
+      const server=state.servers.find(s=>s.channels.some(c=>c.id===id && c.kind==='text'))
+      if(!server)continue
+      position=i
+      go(server.id,id)
+      break
+    }
+  }
   function sync() {
-    const id=context().channel?.id
+    const {state,channel}=context()
+    const id=channel?.id
+    if(!id) {
+      visits.length=0
+      position=-1
+      recent=[]
+      return
+    }
+    // Drop inaccessible channels even if permissions return later.
+    const visible=new Set()
+    for(const s of state.servers)for(const c of s.channels)if(c.kind==='text')visible.add(c.id)
+    for(let i=visits.length-1;i>=0;i--) {
+      if(visible.has(visits[i]))continue
+      visits.splice(i,1)
+      if(i<=position)position--
+    }
+    if(visits[position]!==id) {
+      visits.splice(position+1,visits.length,id)
+      if(visits.length>64)visits.shift()
+      position=visits.length-1
+    }
+    recent=recent.filter(n=>visible.has(n))
     if(id && recent[0]!==id) recent=[id,...recent.filter(n=>n!==id)].slice(0,20)
     if(dialog.open)update?.()
   }
@@ -164,5 +200,5 @@ export function channelSwitcher({context,dialog,modal,escape,mentions,go,hasDraf
     update=render
     sync()
   }
-  return {show,sync}
+  return {show,sync,move}
 }

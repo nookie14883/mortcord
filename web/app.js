@@ -57,7 +57,7 @@ const drafts=createDrafts({draft,context,chat,mentionInput,notify})
 const mentions=readReceipts({feed,context,renderNav,storage})
 const switcher=channelSwitcher({context,dialog,modal,escape,mentions,go:goToChat,hasDraft:drafts.has})
 const bookmarks=createBookmarks({context,dialog,modal,escape,notify,storage,
-  go(sid,cid,id){goToChat(sid,cid);chat.jump(id)},onChange:()=>renderMessages()})
+  go(sid,cid,id,match){goToChat(sid,cid);chat.jump(id,match)},onChange:()=>renderMessages()})
 const links=invitationsUI({context,dialog,modal,api,refresh,notify,escape})
 const manage=management({context,dialog,modal,api,refresh,notify,escape,action,mentions,bookmarks,
   select(id){ serverId=id;render() }})
@@ -321,7 +321,7 @@ function renderCall() {
   const mic=voice.serverMuted?`<button class="icon off" disabled title="Микрофон отключён на сервере" aria-label="Микрофон отключён на сервере">${icon('muted')}</button>`:
     voice.mic.missing?btn('reconnectMic','muted','Переподключить микрофон','','off'):
     btn('mute',muted?'muted':'mic',muted?'Включить микрофон':'Отключить микрофон','',muted?'off':'')
-  const phones=btn('deafen',voice.deafened?'deaf':'headphones',(voice.deafened?'Включить звук':'Отключить звук')+' · ПКМ для громкости','',voice.deafened?'off':'')
+  const phones=btn('deafen',voice.deafened?'deaf':'headphones',(voice.deafened?'Включить звук':'Отключить звук')+' · Громкость колёсиком или ПКМ','',voice.deafened?'off':'')
   if($('#quickCall')) put('#quickCall',mobile() && active?
     (room?mic+phones:'')+btn('leave','phone','Отключиться от голоса','','end'):'')
   put('#call',active?`<div class="call-name">${icon('volume',18)}${back?
@@ -420,7 +420,7 @@ function renderNav() {
   renderChannels()
   put('#profile',`<button class="row" data-action="profile" title="Настройки профиля">
     ${avatar(state.me,true)}<span class="bio"><strong class="cut">${escape(users.get(state.me).name)}</strong><small>${offline?'Нет связи':statusLabel(users.get(state.me))}</small></span>${icon('settings',19)}</button>${btn('audio','audio','Микрофон и звук')}`)
-  if(put('#top',`${btn('menu','menu','Каналы и серверы')}<strong class="topic" title="${escape(channel.name)}">${icon(channel.private?'lock':'hash',24)}<span class="cut">${escape(channel.name)}</span></strong>
+  if(put('#top',`${btn('menu','menu','Каналы и серверы')}<strong class="topic" title="${escape(channel.name)} · Назад Alt+← · Вперёд Alt+→">${icon(channel.private?'lock':'hash',24)}<span class="cut">${escape(channel.name)}</span></strong>
     <div class="tools"><div id="quickCall" role="group" aria-label="Управление звонком"></div>
     <button class="find" data-action="search" aria-label="Поиск" title="Поиск в этом канале">${icon('search',17)}<span>Поиск</span></button>
     ${btn('people','people','Участники','','people-toggle')}${btn('theme','palette','Сменить тему')}</div>`)) previous.delete('#quickCall')
@@ -534,6 +534,7 @@ function render() {
     $('#app').classList.remove('members-open','nav-open')
   }
   if(start) {
+    switcher.sync()
     if(!onboarding) rememberChats()
     return startScreen(onboarding)
   }
@@ -678,6 +679,10 @@ function toggleSearch() {
     search.focus()
   }
 }
+function searchAll() {
+  drawer()
+  bookmarks.search($('#search').hidden?'':search.value)
+}
 function showResult(id) {
   let match
   if(!$('#search').hidden) {
@@ -768,6 +773,7 @@ async function action(button) {
       break
     case 'dismiss': drawer(); break
     case 'search': toggleSearch(); break
+    case 'searchAll': searchAll();break
     case 'switchChat': drawer();switcher.show();break
     case 'bookmarks': drawer();bookmarks.show();break
     case 'bookmark': bookmarks.toggle(n);break
@@ -1078,6 +1084,18 @@ document.addEventListener('click',e=>{
   }
 })
 document.addEventListener('keydown',e=>{
+  if(!e.defaultPrevented && !e.isComposing && e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey &&
+      (e.key==='ArrowLeft'||e.key==='ArrowRight')) {
+    e.preventDefault()
+    if(server && !document.querySelector('dialog[open]') && !e.repeat)
+      switcher.move(e.key==='ArrowLeft'?-1:1)
+    return
+  }
+  if((e.ctrlKey||e.metaKey) && !e.altKey && e.shiftKey && e.code==='KeyF' && !e.isComposing && !e.defaultPrevented) {
+    e.preventDefault()
+    if(server && !document.querySelector('dialog[open]') && !e.repeat)searchAll()
+    return
+  }
   if((e.ctrlKey||e.metaKey) && !e.altKey && !e.shiftKey && e.code==='KeyB' && !e.isComposing && !e.defaultPrevented) {
     e.preventDefault()
     if(server && !document.querySelector('dialog[open]') && !e.repeat) {drawer();bookmarks.show()}
@@ -1116,7 +1134,7 @@ document.addEventListener('keydown',e=>{
 search.addEventListener('input',()=>renderMessages(false))
 draft.addEventListener('input',()=>{syncDraft();drafts.edited()})
 $('#latest').insertAdjacentHTML('beforeend',icon('down',17))
-$('#search span').innerHTML=icon('search',18)
+$('#search [data-action=searchAll]').insertAdjacentHTML('afterbegin',icon('allChats',18))
 $('#search [data-action=search]').innerHTML=icon('close',18)
 feed.addEventListener('animationend',e=>e.target.classList.remove('arrive'))
 let attachmentChannel

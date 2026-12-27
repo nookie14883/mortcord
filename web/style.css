@@ -141,8 +141,13 @@ kbd {font:11px var(--body);border:1px solid var(--line);padding:1px 5px;border-r
 .people-toggle {color:var(--accent)}
 #search,.code {display:flex;align-items:center;gap:15px;padding:10px var(--gutter)}
 #search {font-size:14px;color:var(--soft);gap:10px;background:var(--panel);border-bottom:1px solid var(--line);padding-block:7px}
-#search>span {display:flex;color:var(--accent)}
-#search input[type=search] {background:none;border:0;padding:6px 0;flex:1;outline:none}
+#search [data-action=searchAll] {flex:none;gap:6px;min-width:30px;height:30px;padding:0 9px;border-radius:9px;color:var(--accent);background:var(--tint);font-size:13px;font-weight:600}
+#search [data-action=searchAll]:hover {background:var(--active)}
+#search input[type=search] {background:none;border:0;padding:6px 0;flex:1;min-width:0;outline:none}
+@media(max-width:1150px) {
+  #search [data-action=searchAll] {padding:0 6px}
+  #search [data-action=searchAll] span {display:none}
+}
 #search:focus-within {border-color:var(--accent)}
 #search input::-webkit-search-cancel-button {display:none}
 #top:has(+ #search:not([hidden])) .find {display:none}

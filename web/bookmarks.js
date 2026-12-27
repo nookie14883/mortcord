@@ -4,6 +4,46 @@ import {preview} from './replies.js'
 
 const fold=text=>text.normalize('NFKC').toLowerCase().replaceAll('ё','е')
 const date=new Intl.DateTimeFormat('ru',{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'})
+const batch=40
+
+// Keep the hit in view even if the message starts several screens earlier.
+function excerpt(text,match,escape) {
+  if(!match)return escape(text)
+  const start=match.index, end=start+match[0].length
+  const before=Array.from(text.slice(0,start)).slice(-22).join('')
+  const after=Array.from(text.slice(end)).slice(0,100).join('')
+  return (before.length<start?'…':'')+escape(before)+'<mark>'+escape(match[0])+'</mark>'+
+    escape(after)+(end+after.length<text.length?'…':'')
+}
+
+function searchableMessages(state,users) {
+  const rows=[]
+  for(const server of state.servers) {
+    let entries
+    const roster=()=>entries??=directory(server,users)
+    for(const channel of server.channels) {
+      if(channel.kind!=='text')continue
+      for(const message of channel.messages) {
+        const {author,text}=preview(message,users,roster,true)
+        rows.push({server,channel,message,author,text})
+      }
+    }
+  }
+  return rows.sort((a,b)=>b.message.time-a.message.time||b.message.id-a.message.id)
+}
+
+function findMessages(index,{state,users},query) {
+  if(!query)return []
+  if(!index.has(state))index.set(state,searchableMessages(state,users))
+  const literal=query.replace(/[.*+?^{}()|[\]\\$]/g,'\\$&').replace(/[её]/giu,'[её]')
+  const pattern=new RegExp(literal,'iu')
+  const results=[]
+  for(const row of index.get(state)) {
+    const match=pattern.exec(row.text)
+    if(match)results.push({...row,match})
+  }
+  return results
+}
 
 // Keep references only. The current snapshot is the sole source of message contents.
 export function createBookmarks({context,dialog,modal,escape,notify,storage,go,onChange}) {
@@ -30,7 +70,7 @@ export function createBookmarks({context,dialog,modal,escape,notify,storage,go,o
     const {state,client,profile}=context()
     const next=storage+'bookmarks.'+profile.id+'.'+state.me+(client.api==='/api'?'.local':'.beta')
     if(next!==key) load(next)
-    const panel=dialog.open && dialog.querySelector('#bookmarks')
+    const panel=dialog.open && dialog.querySelector('.message-picker')
     if(!saved.size && !panel)return
     const rows=[]
     const size=saved.size
@@ -54,19 +94,27 @@ export function createBookmarks({context,dialog,modal,escape,notify,storage,go,o
     sync()
     onChange()
   }
-  function show() {
-    modal('Закладки',`<section id="bookmarks">
-      <label>${icon('search',18)}<input id="bookmarkQuery" autofocus type="text" autocomplete="off" spellcheck="false"
-        placeholder="Текст, автор или канал" aria-label="Поиск по закладкам" aria-controls="bookmarkList"></label>
-      <div id="bookmarkList"></div>
-      <div id="bookmarkEmpty" role="status" hidden></div>
-      <footer>${icon('bookmark',15)}Только на этом компьютере <kbd>Ctrl+B</kbd></footer>
+  function show(all=false,initial='') {
+    const prefix=all?'all':'bookmark'
+    const heading=all?'Поиск по всем чатам':'Закладки'
+    modal(heading,`<section class="message-picker" id="${all?'allSearch':'bookmarks'}">
+      <label>${icon('search',18)}<input id="${prefix}Query" autofocus type="text" autocomplete="off" spellcheck="false" maxlength="120"
+        placeholder="${all?'Текст сообщения или имя файла':'Текст, автор или канал'}" aria-label="${all?heading:'Поиск по закладкам'}" aria-controls="${prefix}List"></label>
+      <div id="${prefix}List" class="picker-list"></div>
+      <div id="${prefix}Empty" class="picker-empty" role="status" hidden></div>
+      ${all?'<footer><span role="status"></span><kbd>Ctrl+Shift+F</kbd></footer>':
+        `<footer>${icon('bookmark',15)}Только на этом компьютере <kbd>Ctrl+B</kbd></footer>`}
     </section>`)
-    const panel=dialog.querySelector('#bookmarks')
+    const panel=dialog.querySelector('.message-picker')
     const input=panel.querySelector('input')
-    const list=panel.querySelector('#bookmarkList')
-    const empty=panel.querySelector('#bookmarkEmpty')
-    let previous,active
+    const list=panel.querySelector('.picker-list')
+    const empty=panel.querySelector('.picker-empty')
+    const count=panel.querySelector('footer span')
+    // Reuse formatted text only while searching this snapshot in this dialog.
+    const index=new WeakMap()
+    input.value=initial
+    if(initial)input.select()
+    let previous,active,limit=batch
     function highlight(row) {
       active?.classList.remove('current')
       active=row
@@ -74,52 +122,73 @@ export function createBookmarks({context,dialog,modal,escape,notify,storage,go,o
       row.classList.add('current')
       row.scrollIntoView({block:'nearest'})
     }
-    panel.update=rows=>{
+    panel.update=savedRows=>{
       const {users}=context()
+      const query=input.value.trim().replace(/\s+/g,' ')
+      const rows=all?findMessages(index,context(),query):savedRows
+      if(count)count.textContent=query?'Найдено в истории · '+rows.length:'В доступной истории'
       const words=fold(input.value).trim().split(/\s+/).map(w=>w.replace(/^[#@]/,''))
       let html=''
-      for(const {server,channel,message} of rows) {
-        const {author,text}=preview(message,users,()=>directory(server,users),true)
-        const haystack=fold([author,server.name,channel.name,text].join(' '))
-        if(!words.every(w=>haystack.includes(w)))continue
-        html+=`<div class="bookmark-row" data-id="${message.id}">
+      for(const row of all?rows.slice(0,limit):rows) {
+        const {server,channel,message,match}=row
+        const {author,text}=all?row:preview(message,users,()=>directory(server,users),true)
+        if(!all) {
+          const haystack=fold([author,server.name,channel.name,text].join(' '))
+          if(!words.every(w=>haystack.includes(w)))continue
+        }
+        html+=`<div class="bookmark-row" data-id="${message.id}" data-channel="${channel.id}" data-server="${server.id}">
           <button class="bookmark-open">
             <span class="bookmark-head"><strong class="cut">${escape(author)}</strong><time>${date.format(message.time*1000)}</time></span>
-            <span class="bookmark-text">${escape(text)}</span>
+            <span class="bookmark-text">${excerpt(text,match,escape)}</span>
             <small class="cut">#${escape(channel.name)} · ${escape(server.name)}</small>
           </button>
-          <button class="icon bookmark-remove" aria-label="Убрать из закладок" title="Убрать из закладок">${icon('close',16)}</button>
+          ${all?'':`<button class="icon bookmark-remove" aria-label="Убрать из закладок" title="Убрать из закладок">${icon('close',16)}</button>`}
         </div>`
       }
+      if(all && rows.length>limit)
+        html+=`<button class="picker-more">Показать ещё ${Math.min(batch,rows.length-limit)}</button>`
       if(html===previous)return
       previous=html
       const selected=active?.dataset.id
       if(list.contains(document.activeElement))input.focus({preventScroll:true})
       list.innerHTML=html
       empty.hidden=!!html
-      empty.textContent=rows.length?'Ничего не найдено':'Нажмите правой кнопкой на сообщение и выберите «В закладки».'
+      empty.textContent=all?(query?'Ничего не найдено':'Введите слово или фразу для поиска на всех серверах.'):
+        rows.length?'Ничего не найдено':'Нажмите правой кнопкой на сообщение и выберите «В закладки».'
       highlight(list.querySelector('[data-id="'+selected+'"]')||list.firstElementChild)
     }
+    function more() {
+      const first=limit
+      limit+=batch
+      sync()
+      highlight(list.children[first])
+      input.focus({preventScroll:true})
+    }
     list.onclick=e=>{
+      if(e.target.closest('.picker-more'))return more()
       const row=e.target.closest('.bookmark-row')
-      const entry=saved.get(Number(row?.dataset.id))
-      if(!entry)return
-      if(e.target.closest('.bookmark-remove'))return toggle(entry[2])
+      if(!row)return
+      const id=Number(row.dataset.id)
+      if(!all && e.target.closest('.bookmark-remove') && saved.has(id))return toggle(id)
       if(e.target.closest('.bookmark-open')) {
+        const sid=Number(row.dataset.server),cid=Number(row.dataset.channel)
+        const server=context().state.servers.find(s=>s.id===sid)
+        if(!server?.channels.find(c=>c.id===cid && c.kind==='text')?.messages.some(m=>m.id===id))return sync()
         dialog.close()
-        go(...entry)
+        go(sid,cid,id,row.querySelector('mark')?.textContent)
       }
     }
-    input.oninput=()=>{active=null;previous=null;sync()}
+    input.oninput=()=>{active=null;previous=null;limit=batch;sync()}
     input.onkeydown=e=>{
       if(e.isComposing || !active)return
-      if(e.key==='ArrowDown') highlight(active.nextElementSibling||list.firstElementChild)
-      else if(e.key==='ArrowUp') highlight(active.previousElementSibling||list.lastElementChild)
+      if(e.key==='ArrowDown' && active.nextElementSibling?.matches('.picker-more'))more()
+      else if(e.key==='ArrowDown') highlight(active.nextElementSibling||list.firstElementChild)
+      else if(e.key==='ArrowUp') highlight(active.previousElementSibling||list.querySelector('.bookmark-row:last-of-type'))
       else if(e.key==='Enter')active.querySelector('.bookmark-open').click()
       else return
       e.preventDefault()
     }
     sync()
   }
-  return {sync,toggle,show,has:id=>saved.has(id)}
+  return {sync,toggle,show,search:initial=>show(true,initial),has:id=>saved.has(id)}
 }

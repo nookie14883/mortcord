@@ -1,4 +1,5 @@
 import {icon} from './icons.js';
+import {wheelVoices} from './audio.js';
 
 // Only transform the existing playback surface. No new capture, decoder,
 // canvas copy or network request when zooming or moving around the picture.
@@ -36,7 +37,8 @@ export function viewerControls(dialog, tile, voice, move, pin) {
 
   function state(button,off,glyph,label) {
     const key = !button.disabled && (button === mic ? 'M' : button === audio ? 'D' : '');
-    const title = key ? label+' · Ctrl+Shift+'+key : label;
+    const title = (key ? label+' · Ctrl+Shift+'+key : label) +
+      (button===audio?' · Колесо мыши для громкости':'');
     if (button.title === title) return;
     button.title = title;
     if (key) button.setAttribute('aria-keyshortcuts','Control+Shift+'+key);
@@ -132,6 +134,10 @@ export function viewerControls(dialog, tile, voice, move, pin) {
   listen(view,'wheel',e=>{
     e.preventDefault();
     if (e.deltaY) zoom(-Math.sign(e.deltaY),e);
+  });
+  listen(audio,'wheel',e=>{
+    wheelVoices(e,voice);
+    if (e.defaultPrevented) wake();
   });
   listen(view,'pointerdown',e=>{
     if (!step || e.button || !e.isPrimary) return;

@@ -11,12 +11,52 @@ const range=(id,label,min,max)=>`<div class="mic-range"><label for="mic${id}">${
     <output for="mic${id}" id="read${id}"></output>
     <input id="mic${id}" type="range" min="${min}" max="${max}" step="1"></div>`
 
+const wheelState=new WeakMap()
+export function volumeStep(e,control) {
+  if(e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey ||
+    Math.abs(e.deltaY)<=Math.abs(e.deltaX)) return 0
+  e.preventDefault()
+  // Collect small trackpad events without multiplying a single wheel notch.
+  const now=performance.now(), direction=Math.sign(e.deltaY)
+  let state=wheelState.get(control)
+  if(!state || now-state.time>180 || state.direction!==direction) {
+    state={direction,pixels:0,last:-Infinity}
+    wheelState.set(control,state)
+  }
+  state.time=now
+  state.pixels+=Math.abs(e.deltaY)
+  if(!e.deltaMode && (state.pixels<40 || (Math.abs(e.deltaY)<80 && now-state.last<70))) return 0
+  state.pixels=0
+  state.last=now
+  return -5*direction
+}
+
+export function wheelVoices(e,voice) {
+  const button=e.target.closest('button[data-action=deafen],.view-headphones')
+  if(!button || button.disabled || !voice.channelId || voice.connecting) return
+  const step=volumeStep(e,button)
+  if(!step) return
+  const current=voice.volume(0), level=Math.min(200,Math.max(0,current+step))
+  const slider=document.querySelector('#actions #listenVolume[data-id="0"]')
+  if(slider) {
+    slider.value=level
+    slider.dispatchEvent(new Event('change',{bubbles:true}))
+  } else if(level!==current) voice.setVolume(0,level,true)
+  // Crossing zero can rebuild the call bar to show the restore button.
+  const shown=button.isConnected?button:e.currentTarget.querySelector('[data-action=deafen]')
+  if(!shown) return
+  shown.dataset.wheelLevel=level+'%'
+  clearTimeout(shown.volumeTimer)
+  shown.volumeTimer=setTimeout(()=>delete shown.dataset.wheelLevel,900)
+}
+
 export function audioControls(voice,dialog,modal,notify) {
   const mic=voice.mic
   const native=window.chrome?.webview
   let capturing=false, localDown=false, nativeDown=false, registered='', timeout, display
   let pendingOutput, displayInterval=0, deviceRevision=0
   const byId=id=>document.getElementById(id)
+  for(const id of ['call','top']) byId(id)?.addEventListener('wheel',e=>wheelVoices(e,voice))
   const panel=()=>byId('micPanel')
   const zeroGain=()=>!mic.settings.calibrate && mic.settings.gain===0
   const testBlocked=()=>!mic.testing && (voice.connecting || !!mic.switching || !!mic.routing ||

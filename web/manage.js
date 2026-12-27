@@ -1,4 +1,5 @@
 import {icon} from './icons.js'
+import {volumeStep} from './audio.js'
 import {access} from './roles.js'
 
 // Use only the channels in this viewer's snapshot, never a global presence list.
@@ -81,7 +82,7 @@ export function management({context,dialog,modal,api,refresh,notify,escape,actio
       <button type="button" class="listen-mute" aria-pressed="${!level}">${icon(level?'volume':'volumeOff',16)}${muteLabel(id,level)}</button>
       <output for="listenVolume">${level}%</output>
       <button type="button" class="listen-reset" aria-label="Вернуть 100%" title="Вернуть 100%">${icon('restore',14)}</button>
-      <input type="range" id="listenVolume" data-id="${id}" min="0" max="200" value="${level}"
+      <input type="range" id="listenVolume" data-id="${id}" min="0" max="200" value="${level}" title="Колесо мыши · шаг 5%"
         aria-label="${id?'Громкость участника':'Громкость голосов'}" aria-valuetext="${level}%">
     </div>`
   }
@@ -150,6 +151,7 @@ export function management({context,dialog,modal,api,refresh,notify,escape,actio
       if(!context().channel?.messages.some(m=>m.id===mid)) return
       heading='Сообщение'
       rows=(rights.write?item('reply','reply','Ответить',mid):'')+
+        item('copyMessage','copy',node.querySelector('.file-card')?'Копировать имя файла':'Копировать текст',mid)+
         item('bookmark','bookmark',bookmarks.has(mid)?'Убрать из закладок':'В закладки',mid)
     } else if(node.matches('.channel')) {
       const c=server.channels.find(c=>c.id===id)
@@ -209,6 +211,15 @@ export function management({context,dialog,modal,api,refresh,notify,escape,actio
   }
   menu.addEventListener('input',e=>{if(e.target.id==='listenVolume')changeVolume(e.target,false)})
   menu.addEventListener('change',e=>{if(e.target.id==='listenVolume')changeVolume(e.target,true)})
+  menu.addEventListener('wheel',e=>{
+    const slider=e.target
+    if(slider.id!=='listenVolume') return
+    const step=volumeStep(e,slider)
+    if(!step) return
+    const old=slider.valueAsNumber
+    slider.valueAsNumber=old+step
+    if(slider.valueAsNumber!==old) changeVolume(slider,true)
+  })
   menu.addEventListener('keydown',e=>{
     if(e.target.id==='listenVolume' && !['Escape','Tab'].includes(e.key)) return
     if(['Escape','Tab','ArrowDown','ArrowUp','Home','End'].includes(e.key)) {
@@ -224,7 +235,7 @@ export function management({context,dialog,modal,api,refresh,notify,escape,actio
         (i+buttons.length+(e.key==='ArrowDown'?1:-1))%buttons.length].focus()
     }
   })
-  menu.addEventListener('click',e=>{
+  menu.addEventListener('click',async e=>{
     e.stopPropagation()
     const button=e.target.closest('button')
     if(e.target.closest('.listen')) {
@@ -243,6 +254,26 @@ export function management({context,dialog,modal,api,refresh,notify,escape,actio
     // A native dialog remembers the element focused on open.
     close(true)
     if(!button || !context().state.servers.some(s=>s.id===sid))return
+    if(button.dataset.action==='copyMessage') {
+      const row=document.querySelector(`#messages .message[data-message="${Number(button.dataset.id)}"] .copy`)
+      const file=row?.querySelector('.file-card strong')
+      const body=file||row?.querySelector('.text')
+      if(sid!==context().server?.id || !body?.getClientRects().length) return notify('Сообщение уже недоступно')
+      // Copy only rendered content. The original payload can contain keys and reply metadata.
+      const read=element=>Array.from(element.childNodes,part=>{
+        if(part.nodeType===Node.TEXT_NODE) return part.data
+        if(part.nodeType!==Node.ELEMENT_NODE || part.ariaHidden==='true' || !part.checkVisibility({visibilityProperty:true})) return ''
+        if(part.matches('.chat-invite')) return '[Приглашение на сервер]'
+        return part.matches('mark,.mention')?read(part):''
+      }).join('')
+      const text=read(body)
+      if(!text.trim()) return notify('Нет текста для копирования')
+      try {
+        await navigator.clipboard.writeText(text)
+        notify(file?'Имя файла скопировано':'Текст скопирован')
+      } catch {notify('Нет доступа к буферу обмена')}
+      return
+    }
     if(sid!==context().server?.id && button.dataset.action!=='readServer') select(sid)
     action(button).catch(err=>notify(err.message))
   })
