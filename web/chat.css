@@ -20,7 +20,9 @@
 }
 .message-tools .icon:hover {color:var(--accent);border-color:var(--accent);background:var(--active)}
 .message-tools svg {width:17px}
-.message:is(:hover,:focus-within) .message-tools {opacity:1;pointer-events:auto}
+.message:is(:hover,:focus-within) .message-tools,
+.message-tools:has([aria-expanded=true]) {opacity:1;pointer-events:auto}
+.message .react-add[aria-expanded=true] {color:var(--accent);border-color:var(--accent);background:var(--active)}
 @media (hover:none) {
   .message-tools {opacity:1;pointer-events:auto}
 }
@@ -31,6 +33,7 @@
 #quickReactions .choices {gap:2px}
 #quickReactions .choices button {width:42px;height:40px;padding:0}
 #quickReactions button:hover {background:var(--active)}
+#quickReactions button[aria-pressed=true] {background:var(--active);box-shadow:inset 0 -3px var(--accent)}
 
 /* Исходное сообщение и переход к нему */
 .reply-link {

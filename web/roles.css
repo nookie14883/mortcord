@@ -42,6 +42,9 @@ button.listener>svg {margin-left:auto}
 .member-card strong {font-size:17px}
 .member-card small:not(.danger) {color:var(--muted)}
 .member-card .avatar {width:54px}
+#rolePreview {display:block;margin-top:8px;padding:8px 11px;border-radius:9px;font-size:13px;
+  line-height:1.55;color:var(--soft);background:var(--field);overflow-wrap:anywhere}
+#rolePreview.changed {color:var(--crown)}
 .moderation,.role-more {padding-top:15px;margin-top:16px;border-top:1px solid var(--line)}
 .role-more svg:last-child {margin-left:auto}
 .mute-actions {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-bottom:9px}

@@ -103,7 +103,7 @@ export function fileCard(m,meta,escape) {
   const expiry=new Date((m.time+48*3600)*1000)
   const expired=Date.now()>=expiry.getTime()
   const until=expiry.toLocaleString('ru-RU',{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'})
-  return `<button type="button" class="file-card" data-action="file" data-id="${m.id}" ${expired?'disabled':''}>
+  return `<button type="button" class="file-card" data-action="file" data-id="${m.id}" title="${escape(meta.name)}" ${expired?'disabled':''}>
     ${icon(previewType(meta.name)?'image':'file',26)}
     <span><strong class="cut">${escape(meta.name)}</strong><small>${sizeLabel(meta.size)} · ${expired?'Срок хранения истёк':'до '+until}</small></span>
     ${icon(expired?'close':'download',18)}</button>`
@@ -141,7 +141,7 @@ async function transfer(api,network,channel,meta,file,active,progress) {
       } catch {throw new Error(invalid)}
     }
     if(!active()) return
-    progress.value=end
+    progress(end)
     // Оставляем запас лимита API для опроса чата, голоса и второго ПК за тем же NAT.
     const wait=50-(performance.now()-start)
     if(network && end<size && wait>0) await new Promise(resolve=>setTimeout(resolve,wait))
@@ -149,11 +149,11 @@ async function transfer(api,network,channel,meta,file,active,progress) {
   return pieces
 }
 
-export function fileControls({api,modal,dialog,notify,network,current,send}) {
+export function fileControls({api,modal,dialog,notify,network,current,destination,send}) {
   let url,view
   function release() {
     if(view) {
-      view.querySelector('button').onclick=null
+      view.querySelector('button.primary').onclick=null
       view.querySelector('img')?.removeAttribute('src')
       view.querySelector('a')?.removeAttribute('href')
       view=null
@@ -170,55 +170,107 @@ export function fileControls({api,modal,dialog,notify,network,current,send}) {
   async function show(channel,meta,file) {
     const upload=Boolean(file)
     release()
-    modal(upload?'Отправить файл?':'Вложение',`<section class="file-view">
-      <strong></strong><small>${sizeLabel(meta.size)} · Хранение до 48 часов</small>
-      <p>${upload?'Участники канала смогут скачать оригинал вместе с метаданными.':'Открывайте файлы только от тех, кому доверяете.'}</p>
-      <progress value="0" max="${meta.size}" aria-label="Передача файла" hidden></progress>
-      <div role="alert"></div>
-      <button class="primary" type="button">Отправить</button></section>`)
+    const candidate=previewType(meta.name)
+    modal(upload?'Отправить файл':'Вложение',`<section class="file-view${upload?' upload':''}">
+      <div class="file-body">
+        <div class="file-info"><span>${icon(candidate?'image':'file',22)}</span>
+          <div><strong dir="auto"></strong><small>${sizeLabel(meta.size)}${upload?' · Хранение до 48 часов':''}</small></div>
+        </div>
+        <p>${upload?'Участникам будет доступен оригинал с метаданными.':'Открывайте файлы только от тех, кому доверяете.'}</p>
+        <div role="alert"></div>
+      </div>
+      ${upload?`<div class="file-destination">${icon('hash',16)}<bdi></bdi></div>`:''}
+      <div class="file-actions">
+        <div class="file-status" hidden>
+          <span></span><progress value="0" max="${meta.size}" aria-label="Передача файла"></progress>
+        </div>
+        <button class="secondary" type="button" data-action="close">Отмена</button>
+        <button class="primary" type="button">${icon('send',17)}Отправить</button>
+      </div></section>`)
     const box=dialog.querySelector('.file-view')
     view=box
     box.querySelector('strong').textContent=meta.name
-    const button=box.querySelector('button')
+    if(upload) box.querySelector('bdi').textContent=destination()
+    const button=box.querySelector('button.primary')
+    const cancel=box.querySelector('button.secondary')
+    const actions=box.querySelector('.file-actions')
+    const status=box.querySelector('.file-status')
+    const label=box.querySelector('.file-status span')
+    const alert=box.querySelector('[role=alert]')
     const progress=box.querySelector('progress')
     const active=()=>dialog.open && view===box && box.isConnected && channel===current()
+    function preview(blob) {
+      url=URL.createObjectURL(blob)
+      const image=new Image()
+      image.alt='Предпросмотр вложения'
+      image.onerror=()=>{
+        if(!active()) return
+        image.remove()
+        box.querySelector('p').textContent='Предпросмотр недоступен. '+box.querySelector('p').textContent
+      }
+      image.src=url
+      box.querySelector('.file-body').prepend(image)
+    }
+    function update(done) {
+      progress.value=done
+      const percent=Math.floor(100*done/meta.size)
+      label.textContent=upload?`Отправка · ${percent} %`:`Получение · ${percent} %`
+    }
     async function run() {
       if(button.hidden || !active()) return
       button.hidden=true
       button.onclick=null
-      progress.hidden=false
+      alert.textContent=''
+      status.hidden=false
+      update(0)
       try {
-        const data=await transfer(api,network(),channel,meta,file,active,progress)
+        const data=await transfer(api,network(),channel,meta,file,active,update)
         if(!active()) return
         if(upload) {
+          label.textContent='Публикация в чате…'
+          cancel.hidden=true
           await send(channel,prefix+JSON.stringify(meta))
           if(active()) dialog.close()
           return
         }
-        const candidate=previewType(meta.name)
         const type=candidate && canPreview(candidate,data[0]) ? candidate : ''
-        url=URL.createObjectURL(new Blob(data,{type:type||'application/octet-stream'}))
+        const blob=new Blob(data,{type:type||'application/octet-stream'})
         data.length=0
-        if(type) {
-          const image=new Image()
-          image.alt='Предпросмотр недоступен'
-          image.src=url
-          box.prepend(image)
-        } else if(candidate) {
-          box.querySelector('p').textContent='Предпросмотр недоступен. Сохраняйте файлы только от тех, кому доверяете.'
+        if(type) preview(blob)
+        else {
+          url=URL.createObjectURL(blob)
+          if(candidate) box.querySelector('p').textContent='Предпросмотр недоступен. Сохраняйте файлы только от тех, кому доверяете.'
         }
+        cancel.hidden=true
         const link=document.createElement('a')
         link.href=url
         link.download=meta.name
         link.className='primary'
         link.textContent='Сохранить файл'
-        box.append(link)
+        actions.append(link)
       } catch(error) {
-        if(active()) box.querySelector('[role=alert]').textContent=error.message
-      } finally {progress.hidden=true}
+        if(!active()) return
+        alert.textContent=error instanceof TypeError || error.name==='TimeoutError'?
+          'Связь прервалась. Проверьте подключение к интернету.':error.message
+        cancel.hidden=false
+        cancel.textContent='Закрыть'
+        if(!upload && error.message!==invalid) {
+          button.textContent='Повторить'
+          button.hidden=false
+          button.onclick=run
+        }
+        alert.scrollIntoView({block:'nearest'})
+      } finally {status.hidden=true}
     }
-    if(upload) button.onclick=run
-    else await run()
+    if(!upload) return run()
+    button.onclick=run
+    if(!candidate) return
+    // Проверяем заголовок локально. Имя и MIME-тип из буфера обмена не
+    // должны сами по себе разрешать декодирование неизвестного формата.
+    try {
+      const first=await file.slice(0,step).arrayBuffer()
+      if(active() && canPreview(candidate,first)) preview(new Blob([file],{type:candidate}))
+    } catch { /* Отправка остальных файлов остаётся доступной. */ }
   }
 
   return {

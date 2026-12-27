@@ -48,6 +48,46 @@ async function send(p, text) {
   await message(p, text).waitFor()
 }
 
+async function checkInviteCopy(page) {
+  const button=page.locator('.invites [data-action=copy]')
+  const field=page.locator('.invite-code input')
+  const hint=page.locator('.invite-manual')
+  assert.ok(await button.evaluate(el=>el===document.activeElement &&
+    el.getBoundingClientRect().bottom<=el.closest('dialog').getBoundingClientRect().bottom),
+    'Новая ссылка должна быть видна и доступна с клавиатуры')
+  // Do not touch the actual system clipboard.
+  await page.evaluate(()=>{
+    let request=0
+    Object.defineProperty(navigator,'clipboard',{configurable:true,value:{
+      async writeText(value) {
+        const current=++request
+        if(current===1) await new Promise(resolve=>{window.finishCopy=resolve})
+        if(current!==2) throw new Error('Буфер недоступен')
+        window.copiedInvite=value
+      }
+    }})
+  })
+  await button.click()
+  await button.click()
+  await button.filter({hasText:'Скопировано'}).waitFor()
+  assert.ok(await field.evaluate(el=>el.value===window.copiedInvite))
+  await page.evaluate(()=>window.finishCopy())
+  assert.equal(await hint.isVisible(),false)
+  assert.ok(await button.evaluate(el=>el===document.activeElement))
+  await button.click()
+  await hint.waitFor()
+  assert.equal(await button.innerText(),'Копировать')
+  assert.ok(await field.evaluate(el=>el===document.activeElement &&
+    el.selectionStart===0 && el.selectionEnd===el.value.length))
+  await page.keyboard.press('Tab')
+  assert.equal(await hint.isVisible(),false)
+  await page.evaluate(()=>{
+    delete navigator.clipboard
+    delete window.finishCopy
+    delete window.copiedInvite
+  })
+}
+
 async function main() {
   const browser = await chromium.launch({
     executablePath:process.env.MORTCORD_CHROMIUM || undefined,
@@ -66,6 +106,12 @@ async function main() {
         return route.abort()
       })
       context.on('page',p=>{
+        p.on('requestfailed',req=>{
+          const reason=req.failure()?.errorText
+          const path=new URL(req.url()).pathname
+          if(reason!=='net::ERR_ABORTED' && /^\/[\w.-]*$/.test(path) && /^net::ERR_\w+$/.test(reason))
+            console.error('Локальный запрос',path,reason)
+        })
         p.on('pageerror',err=>errors.push(err.message))
         p.on('console',msg=>{
           if(msg.type()!=='error') return
@@ -111,10 +157,27 @@ async function main() {
     await click(page,'channel','text')
     await page.fill('#edit input[name=name]','редакция')
     await page.check('[name=private]')
+    // Keep the refresh of the first closed form in flight until the next
+    // form has been submitted. Neither submit may be dropped.
+    await page.evaluate(()=>{
+      const request=window.fetch
+      let saved=false
+      window.fetch=async (url,options)=>{
+        const op=options?.body?.split('\0',1)[0]
+        if(op==='channel_save') saved=true
+        if(saved && op==='state') {
+          window.fetch=request
+          await new Promise(resolve=>{window.finishRefresh=resolve})
+        }
+        return request(url,options)
+      }
+    })
     await submit(page)
-    await page.locator('.topic').getByText('редакция').waitFor()
+    await page.waitForFunction(()=>!!window.finishRefresh)
     await click(page,'channel','voice')
     await enter(page.locator('#edit input[name=name]'),'Монтажная')
+    await page.evaluate(()=>window.finishRefresh())
+    await page.locator('.topic').getByText('редакция').waitFor()
     await channel(page,'Монтажная').waitFor()
     await page.fill('#composer textarea','Черновик для редакции')
     await channel(page,'общий').click()
@@ -132,12 +195,17 @@ async function main() {
     assert.deepEqual(await page.locator('#inviteTTL option').evaluateAll(nodes=>nodes.map(n=>n.value)),
       ['3600','86400','604800','2592000','0'])
     await page.selectOption('#inviteTTL','3600')
+    await page.setViewportSize({width:360,height:380})
     await click(page,'newInvite')
     const revoked = await copy.inputValue()
     assert.match(revoked,/^mortcord:\/\/join\/#[0-9a-f]{32}$/)
     await page.locator('.invites footer').filter({hasText:'До '}).waitFor()
+    await checkInviteCopy(page)
     await click(page,'revoke')
     await copy.waitFor({state:'detached'})
+    assert.ok(await page.locator('.invites [data-action=newInvite]').evaluate(el=>el===document.activeElement))
+    assert.equal(await page.inputValue('#inviteTTL'),'3600')
+    await page.setViewportSize(desktop)
     await page.selectOption('#inviteTTL','0')
     await click(page,'newInvite')
     const code = await copy.inputValue()
@@ -150,8 +218,10 @@ async function main() {
     await start(peer,'Макс')
     await click(peer,'join')
     const invite = peer.locator('#edit input[name=name]')
+    const refusal=peer.waitForResponse(r=>r.url()===host+'/api' && r.request().postData()?.startsWith('join_server\0'))
     await enter(invite,revoked)
-    await peer.getByText('Приглашение недействительно или истекло').waitFor()
+    assert.equal((await refusal).status(),400,'Отозванное приглашение должно быть отклонено')
+    await peer.locator('#edit #error').filter({hasText:'Приглашение недействительно или истекло'}).waitFor()
     assert.equal(await peer.locator('#app').isVisible(),false)
     await enter(invite,code)
     await channel(peer,'Монтажная').waitFor()
@@ -251,9 +321,48 @@ async function main() {
     await member(peer,'Алиса').locator('.avatar img').evaluate(img=>img.decode())
     await page.goto(host+'/?profile=2')
     assert.equal(await page.locator('#profile img').evaluate(async img=>{await img.decode();return img.naturalWidth}),96)
-    await page.locator('#attachment').setInputFiles({name:'preview.png',mimeType:'image/png',buffer})
+    // Drop asks for confirmation even for a single image. A multiple drop
+    // must not silently select and send the first file.
+    const drop=async count=>page.evaluate(count=>{
+      const dataTransfer=new DataTransfer()
+      for(let i=0;i<count;i++)dataTransfer.items.add(new File(['hello'],'file'+i+'.txt'))
+      const target=document.querySelector('#feed')
+      const event=name=>target.dispatchEvent(new DragEvent(name,{bubbles:true,cancelable:true,dataTransfer}))
+      event('dragover')
+      const shown=document.querySelector('#dropHint').offsetHeight>0
+      event('drop')
+      return shown && document.querySelector('#dropHint').hidden
+    },count)
+    assert.ok(await drop(2))
+    await page.locator('#notice').filter({hasText:'по одному'}).waitFor()
+    assert.equal(await page.locator('.file-view').count(),0)
+    assert.ok(await drop(1))
+    await page.locator('.file-view strong').filter({hasText:'file0.txt'}).waitFor()
+    await page.click('.file-view .secondary')
+    const attachment={name:'preview.png',mimeType:'image/png',buffer}
+    await page.fill('#composer textarea','Черновик к картинке')
+    await page.locator('#attachment').setInputFiles(attachment)
+    await page.locator('.file-view img').evaluate(img=>img.decode())
+    assert.ok((await page.innerText('.file-destination')).includes(await page.innerText('.topic .cut')))
+    if(process.env.MORTCORD_PREVIEW==='1') {
+      await page.locator('#dialog').screenshot({path:path.join(process.env.TEMP,'upload.png'),animations:'disabled'})
+      console.log('Превью '+process.env.TEMP)
+    }
+    await page.setViewportSize({width:384,height:380})
+    if(process.env.MORTCORD_PREVIEW==='1') await page.screenshot({path:path.join(process.env.TEMP,'upload-small.png'),animations:'disabled'})
+    assert.ok(await page.locator('.file-view .primary').evaluate(el=>{
+      const r=el.getBoundingClientRect()
+      return r.bottom<=innerHeight && r.left>=0 && r.right<=innerWidth
+    }))
+    await page.keyboard.press('Escape')
+    assert.equal(await page.inputValue('#composer textarea'),'Черновик к картинке')
+    assert.equal(await peer.locator('.file-card').count(),0)
+    await page.setViewportSize({width:1440,height:890})
+    await page.locator('#attachment').setInputFiles(attachment)
     await page.click('.file-view button.primary')
     await peer.locator('.file-card').click()
+    assert.equal(await page.inputValue('#composer textarea'),'Черновик к картинке')
+    await page.fill('#composer textarea','')
     await peer.locator('.file-view img').evaluate(img=>img.decode())
     const [download]=await Promise.all([peer.waitForEvent('download'),peer.locator('.file-view a[download]').click()])
     assert.equal(download.suggestedFilename(),'preview.png')
@@ -275,6 +384,7 @@ async function main() {
     await submit(page)
     await page.locator('.server-tile img').waitFor()
     await page.reload()
+    await page.locator('.topic').waitFor()
     await page.locator('.server-tile img').evaluate(img=>img.decode())
     await message(page,escaped).waitFor()
 

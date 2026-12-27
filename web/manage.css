@@ -74,7 +74,19 @@ dialog .once {cursor:pointer}
 .once input:checked:before {background:var(--accent-ink);transform:translateX(17px)}
 .invites h3 {padding:4px 0 9px}
 .invites .invite-code button {min-width:118px}
+.invites .invite-code .copied {color:var(--positive);background:var(--field)}
+.invites .invite-manual {color:var(--accent);margin:6px 0}
 .invites footer button {color:var(--danger);padding:4px 0}
+@media (max-width:460px),(max-height:530px) {
+  #dialog:has(.invites) {padding:14px;max-height:94dvh}
+  #dialog:has(.invites) header {margin-bottom:10px}
+  #dialog:has(.invites) h2 {font-size:18px}
+  .invites .invite-server {margin-bottom:6px}
+  .invites :is(.once,.expires) {min-height:40px}
+  .invites article {padding:10px 0}
+  .invites footer {margin-bottom:0}
+  .invites footer button {flex:none}
+}
 .section-choice {margin-top:14px}
 .channel-line {position:relative}
 .channel-line>[data-action=editChannel] {position:absolute;right:4px;top:50%;translate:0 -50%;width:30px;height:30px;border-radius:8px;opacity:0;pointer-events:none}

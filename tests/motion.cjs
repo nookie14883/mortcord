@@ -16,6 +16,11 @@ async function main(){
     page.setDefaultTimeout(7500)
     page.on('pageerror',e=>errors.push(e.message))
     page.on('response',r=>{if(r.status()>=400) errors.push('HTTP '+r.status())})
+    page.on('requestfailed',req=>{
+      const path=new URL(req.url()).pathname,reason=req.failure()?.errorText
+      if(reason!=='net::ERR_ABORTED' && /^\/[\w.-]*$/.test(path) && /^net::ERR_\w+$/.test(reason))
+        console.error('Локальный запрос',path,reason)
+    })
     await page.route('**/*',route=>{
       if(new URL(route.request().url()).origin===host) return route.continue()
       errors.push('Внешний запрос')

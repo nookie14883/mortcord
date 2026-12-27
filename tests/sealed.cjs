@@ -146,7 +146,7 @@ async function attachments() {
   }
 
   const dialog=new EventTarget()
-  let elements,text,chunks,cancel
+  let elements,text,chunks,cancel,unavailable
   const element=()=>({removeAttribute(name){delete this[name]}})
   globalThis.document={createElement:element}
   globalThis.Image=class {removeAttribute(name){delete this[name]}}
@@ -156,22 +156,33 @@ async function attachments() {
     append:link=>{elements.a=link},prepend:image=>{elements.img=image}
   })
   const files=fileControls({
-    dialog,network:()=>false,current:()=>7,
+    dialog,network:()=>false,current:()=>7,destination:()=>'общий · Сервер',
     modal:()=>{
       dialog.open=true
-      elements={button:{},strong:{},progress:{},p:{},'[role=alert]':{}}
+      elements={button:{},strong:{},progress:{},p:{},bdi:{},'[role=alert]':{scrollIntoView(){}}}
+      elements['button.primary']=elements.button
+      for(const field of ['button.secondary','.file-status','.file-status span']) elements[field]={}
+      elements['.file-body']=elements['.file-actions']=dialog.querySelector()
     },
     send:(_,message)=>{text=message},
     api:(op,channel,id,index,size,chunk)=>{
-      if(op==='file_put') chunks[index]=chunk
+      if(op==='file_put') {
+        chunks[index]=chunk
+        if(cancel) dialog.close()
+      }
       else if(cancel) dialog.close()
+      else if(unavailable) throw Error('Нет связи')
       else return {chunk:chunks[index]}
     }
   })
   async function check(name,bytes,preview) {
     chunks=[]
     await files.upload(Object.assign(new Blob([bytes]),{name}))
+    assert.equal(chunks.length,0)
+    assert.equal(Boolean(elements.img),preview)
+    const local=elements.img?.src
     await elements.button.onclick()
+    if(local) assert.equal(resolveObjectURL(local),undefined)
     assert.equal(chunks.length,Math.ceil(bytes.length/32768))
     await files.open({text})
     assert.equal(elements.a.download,name)
@@ -191,15 +202,31 @@ async function attachments() {
   png.writeUInt32BE(5000,20)
   await check('кадр.png',png,false)
   await check('архив.zip',randomBytes(32769),false)
+  unavailable=true
+  await files.open({text})
+  assert.equal(elements.button.textContent,'Повторить')
+  assert.equal(elements.a,undefined)
+  unavailable=false
+  await elements.button.onclick()
+  assert.equal(elements.a.download,'архив.zip')
+  assert.equal(elements.progress.value,32769)
+  dialog.close()
   chunks[1]=chunks[0]
   await files.open({text})
   assert.match(elements['[role=alert]'].textContent,/Не удалось проверить файл/)
+  assert.equal(elements.button.hidden,true)
   assert.equal(elements.a,undefined)
   dialog.close()
   cancel=true
   await files.open({text})
   assert.equal(dialog.open,false)
   assert.equal(elements.a,undefined)
+  chunks=[]
+  text=null
+  await files.upload(Object.assign(new Blob([randomBytes(65536)]),{name:'документ.pdf'}))
+  await elements.button.onclick()
+  assert.equal(chunks.length,1)
+  assert.equal(text,null,'После отмены нельзя публиковать сообщение с недогруженным файлом')
 }
 
 async function protocol() {

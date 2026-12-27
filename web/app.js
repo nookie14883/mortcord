@@ -11,7 +11,7 @@ import {audioControls} from './audio.js'
 import {releaseCenter} from './updates.js'
 import {fileControls,thumbnail} from './files.js'
 import {createTimeline,messageLinks} from './timeline.js'
-import {chatControls,unpack,reactionOptions} from './replies.js'
+import {chatControls,unpack} from './replies.js'
 import {mentionControls,readReceipts} from './mentions.js'
 import {createDrafts} from './drafts.js'
 import {channelSwitcher} from './switcher.js'
@@ -42,8 +42,10 @@ const emojiButton=$('#composer [data-action=emoji]')
 const sendButton=$('#composer .send')
 const remaining=$('#remaining')
 const lastChats = new Map()
+const sending=new Set()
+const saving=new Set()
 const previous = new Map()
-let state, server, channel, rights, users, timer, busy, offline
+let state, server, channel, rights, users, timer, offline
 const context=()=>({state,server,channel,rights,users,voice,client,ring,profile})
 const cards=profileCards({context,dialog,modal,escape,avatar,api,notify,resources:()=>resources(),archiveList})
 const updatePreview=serverPreview({context,avatar,escape,paintAvatars})
@@ -62,7 +64,7 @@ const updates=releaseCenter(dialog,modal,()=>{
   if(voice.connecting || matching) return 'Подождите завершения подключения.'
   if(voice.mic.testing) return 'Завершите проверку микрофона перед обновлением.'
   if(!$('#start').hidden && !$('#welcome').hidden && $('#nickname').value.trim()) return 'Сначала сохраните ник.'
-  if(busy) return 'Дождитесь сохранения изменений.'
+  if(saving.size || sending.size) return 'Дождитесь сохранения изменений.'
   return drafts.blockUpdate()
 },{session:()=>voice.session,leave:()=>voice.leave()})
 const roles=roleControls({dialog,modal,avatar,escape,api,refresh,notify,cards,
@@ -70,13 +72,8 @@ const roles=roleControls({dialog,modal,avatar,escape,api,refresh,notify,cards,
     inVoice:id=>state.voice.members.some(p=>p.id===id && server.channels.some(c=>c.id===p.channel))})
 })
 const files=fileControls({api,modal,dialog,notify,network,current:()=>channel?.id,
-  async send(id,value) {
-    await chat.send(id,value)
-    drafts.sent(id)
-    if(id===channelId && !$('#search').hidden) toggleSearch()
-    await refresh()
-    if(id===channelId) feed.scrollTop=feed.scrollHeight
-  }
+  destination:()=>channel.name+' · '+server.name,
+  send:postMessageToChat
 })
 const listenerAvatar='#channels .listener .avatar'
 voice.onVolumeChange=id=>{
@@ -441,7 +438,11 @@ function renderMessages(jump=false) {
 }
 function syncDraft() {
   const left=draft.maxLength-draft.value.length
-  sendButton.disabled=chat.waiting() || left<0 || !draft.value.trim()
+  const pending=sending.has(channelId)
+  sendButton.disabled=pending || chat.waiting() || left<0 || !draft.value.trim()
+  sendButton.setAttribute('aria-busy',String(pending))
+  sendButton.title=pending?'Отправка…':'Отправить (Enter) · Новая строка (Shift+Enter)'
+  $('#composer [data-action=attach]').disabled=pending || chat.waiting()
   remaining.hidden=left>100
   if(left<=100) remaining.textContent=left
 }
@@ -537,7 +538,6 @@ function render() {
     const permissionChanged=rights.member.role!==current.member.role ||
       ['invite','avatar','channels','private','kick','mute'].some(k=>rights.allowed(k)!==current.allowed(k))
     if(permissionChanged && !dialog.querySelector('#micPanel, #releasePanel')) dialog.close()
-    if(!current.write && dialog.querySelector('.choices,.file-view button.primary:not([hidden])')) dialog.close()
   }
   server=next
   rights=current
@@ -547,6 +547,7 @@ function render() {
     server.channels.find(c=>c.id===lastChats.get(server.id) && c.kind==='text') ||
     server.channels.find(c=>c.kind==='text')
   rights.write=rights.write && channel.canUse!==false
+  if(!rights.write && dialog.open && dialog.querySelector('.file-view.upload')) dialog.close()
   serverId=server.id
   channelId=channel.id
   rememberChats()
@@ -623,18 +624,17 @@ function modal(heading, content, form='', submit='Сохранить') {
 }
 const option = (action,glyph,text,id='') => `<button class="row option" data-action="${action}" data-id="${id}">${icon(glyph)}${text}${icon('right',16)}</button>`
 function magicButton(){
-  return !state.voice?.magic?'':`<button data-action="magic" class="magic-join" ${busy&&matching?'disabled':''}>
+  return !state.voice?.magic?'':`<button data-action="magic" class="magic-join" ${matching?'disabled':''}>
     ${icon('magic',22)}<span><strong>Магия</strong><small>Вступить на случайный сервер и сразу поговорить</small></span>${icon('right',16)}</button>`
 }
 let matching=false
 async function findConversation(button) {
-  if(matching || busy || voice.connecting)return
+  if(matching || saving.size || voice.connecting)return
   if(voice.channelId) {
     if(dialog.open) dialog.close()
     return notify('Завершите текущий разговор перед поиском.')
   }
   matching=true
-  busy=true
   button.disabled=true
   const label=button.querySelector('strong')
   if(label) label.textContent='Ищем собеседников…'
@@ -653,7 +653,7 @@ async function findConversation(button) {
     if(dialog.open) dialog.close()
     notify(error.message)
   } finally {
-    matching=busy=false
+    matching=false
     for(const item of document.querySelectorAll('[data-action=magic]')) item.disabled=false
     if(label) label.textContent='Магия'
   }
@@ -876,7 +876,12 @@ async function action(button) {
     case 'muteText':
     case 'muteVoice':
     case 'disconnect': await roles.moderate(button); break
-    case 'attach': if(rights.write && !chat.waiting()) $('#attachment').click(); break
+    case 'attach':
+      if(rights.write && !chat.waiting()) {
+        attachmentChannel=channelId
+        $('#attachment').click()
+      }
+      break
     case 'file': {
       const m=channel.messages.find(item=>item.id===n)
       if(m) await files.open(unpack(m))
@@ -895,9 +900,7 @@ async function action(button) {
     case 'cancelReply': chat.select(null); break
     case 'showResult':
     case 'jumpReply': showResult(n); break
-    case 'addReaction':
-      modal('Реакция',reactionOptions(n))
-      break
+    case 'addReaction': chat.openReactions(button,n); break
     case 'react':
       if(!rights.write) return notify('Реакции недоступны')
       dialog.close()
@@ -983,16 +986,53 @@ async function edit(form) {
     case 'profile': await cards.save(form,data,name); break
     case 'serverBanner': await cards.saveCover(form);break
   }
-  dialog.close()
+  if(form.isConnected) dialog.close()
   await refresh()
   if(type==='create'||type==='join') drawer()
 }
 
+async function postMessageToChat(id,body,original) {
+  if(sending.has(id)) throw Error('Предыдущее сообщение ещё отправляется.')
+  const previousSearch=$('#search').hidden?null:search.value
+  sending.add(id)
+  syncDraft()
+  try {
+    await chat.send(id,body)
+    drafts.sent(id,original)
+  } finally {
+    sending.delete(id)
+    if(channelId===id) syncDraft()
+  }
+  // A slow response must not dismiss a new search or steal focus from
+  // the next draft. The user can also change chats before it arrives.
+  if(channelId===id) {
+    if(!draft.value) mentionInput.close()
+    if(previousSearch===search.value && !$('#search').hidden && document.activeElement!==search &&
+      (!dialog.open || dialog.querySelector('.file-view.upload')))
+      toggleSearch()
+  }
+  await refresh()
+  if(channelId!==id || !$('#search').hidden || !rights?.write) return
+  if(document.activeElement===draft || document.activeElement===document.body || dialog.querySelector('.file-view.upload')) {
+    feed.scrollTop=feed.scrollHeight
+    if(!dialog.open && document.activeElement===document.body) draft.focus({preventScroll:true})
+  }
+}
+
 document.addEventListener('submit',async e=>{
   e.preventDefault()
-  if(busy) return
   const form=e.target
-  busy=true
+  // The dialog can be reused before the previous refresh finishes. Serialize
+  // requests in api(), but only suppress repeated submits of the same form.
+  if(matching || saving.has(form)) return
+  if(form.id==='composer') {
+    if(!draft.value.trim() || !rights?.write) return
+    try {await postMessageToChat(channelId,mentionInput.encode(draft.value),draft.value)}
+    catch(error) {notify(error.message)}
+    return
+  }
+  saving.add(form)
+  form.setAttribute('aria-busy','true')
   try {
     if(form.closest('#welcome')) {
       const nick=$('#nickname').value.trim()
@@ -1009,28 +1049,14 @@ document.addEventListener('submit',async e=>{
       await refresh()
     }
     else if(form.id==='edit') await edit(form)
-    else if(form.id==='composer' && draft.value.trim() && rights?.write) {
-      const current=channelId
-      const value=draft.value
-      const body=mentionInput.encode(value)
-      await chat.send(current,body)
-      drafts.sent(current,value)
-      if(current===channelId) {
-        mentionInput.close()
-        syncDraft()
-        if(!$('#search').hidden) toggleSearch()
-      }
-      await refresh()
-      if(current===channelId) {
-        feed.scrollTop=feed.scrollHeight
-        if(!dialog.open) draft.focus()
-      }
-    }
   } catch(e) {
     if(form.closest('#welcome')) $('#nameError').textContent=e.message
-    else if(dialog.open && $('#error')) $('#error').textContent=e.message
+    else if(form.isConnected && dialog.open && form.querySelector('#error')) form.querySelector('#error').textContent=e.message
     else notify(e.message)
-  } finally {busy=false}
+  } finally {
+    saving.delete(form)
+    form.removeAttribute('aria-busy')
+  }
 })
 document.addEventListener('click',e=>{
   const button=e.target.closest('button[data-action]')
@@ -1078,21 +1104,52 @@ $('#latest').insertAdjacentHTML('beforeend',icon('down',17))
 $('#search span').innerHTML=icon('search',18)
 $('#search [data-action=search]').innerHTML=icon('close',18)
 feed.addEventListener('animationend',e=>e.target.classList.remove('arrive'))
+let attachmentChannel
+function attach(list) {
+  if(!list?.length || dialog.open || !server) return
+  if(!rights?.write) return notify('В этом чате нельзя отправлять файлы.')
+  if(sending.has(channelId)) return notify('Предыдущее сообщение ещё отправляется.')
+  if(chat.waiting()) return notify($('#chatPace').textContent)
+  if(list.length>1) return notify('Прикрепляйте файлы по одному. Ничего не отправлено.')
+  files.upload(list[0])
+}
+$('#attachment').oncancel=()=>{attachmentChannel=null}
 $('#attachment').onchange=e=>{
-  if(rights?.write && !chat.waiting()) files.upload(e.target.files[0])
+  if(attachmentChannel && attachmentChannel!==channelId) notify('Чат изменился. Выберите файл заново.')
+  else attach(e.target.files)
+  attachmentChannel=null
   e.target.value=''
 }
 draft.addEventListener('paste',e=>{
   if(!e.clipboardData.files.length) return
   e.preventDefault()
-  if(rights?.write && !chat.waiting()) files.upload(e.clipboardData.files[0])
+  attach(e.clipboardData.files)
 })
+const dropHint=$('#dropHint')
+const hideDrop=()=>{dropHint.hidden=true}
 for(const name of ['dragover','drop']) document.addEventListener(name,e=>{
   if(!e.dataTransfer.types.includes('Files')) return
-  if(e.target.matches('input[type=file]')) return
+  if(e.target.matches('input[type=file]')) return hideDrop()
   e.preventDefault()
-  if(name==='drop' && server && rights?.write && !chat.waiting() && e.target.closest('main')) files.upload(e.dataTransfer.files[0])
+  const inside=server && !document.querySelector('dialog[open]') && e.target.closest('main:not([inert])')
+  if(name==='drop') {
+    hideDrop()
+    if(inside) attach(e.dataTransfer.files)
+    return
+  }
+  if(!inside || !rights.write || sending.has(channelId) || chat.waiting()) {
+    e.dataTransfer.dropEffect='none'
+    return hideDrop()
+  }
+  e.dataTransfer.dropEffect='copy'
+  if(dropHint.hidden) dropHint.innerHTML=icon('attach',31)+'<strong>Прикрепить файл</strong><span></span>'
+  const label='#'+channel.name+' · до 5 МБ'
+  if(dropHint.lastChild.textContent!==label) dropHint.lastChild.textContent=label
+  dropHint.hidden=false
 })
+document.addEventListener('dragleave',e=>{if(!e.relatedTarget) hideDrop()})
+document.addEventListener('dragend',hideDrop)
+window.addEventListener('blur',hideDrop)
 function layoutChanged() {
   if(!server) return
   if(!mobile() && $('.nav-open') || !peoplePanel() && $('.members-open')) drawer()

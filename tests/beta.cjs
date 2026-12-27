@@ -16,7 +16,7 @@ assert.equal(path.dirname(target), root)
 assert.equal(path.dirname(exe), path.join(target, 'debug'))
 const host = 'http://127.0.0.1:4141'
 const api = 'http://127.0.0.1:47831/mortcord/v1'
-const version = '0.24.0'
+const version = '0.25.0'
 const hash = text => createHash('sha256').update(text, 'ascii').digest('hex')
 const random = size => randomBytes(size).toString('hex')
 const assets = new Set(['index.html', 'app.js', 'profile.js', 'protocol.js', 'icons.js', 'voice.js', 'sounds.js', 'sealed.js','mic.js','audio.js','settings.css','updates.js','manage.js','manage.css','invitations.js',
@@ -334,9 +334,30 @@ async function scenario(browser, owner, member) {
   await a.locator('.topic').getByText('общий').waitFor()
   const first = 'Встречаемся в восемь? ' + random(8)
   const second = 'Да, до встречи! ' + random(8)
-  stage = 'Первое шифрованное сообщение'
+  stage = 'Не закрывать поиск при запоздалом подтверждении отправки'
+  await a.evaluate(()=>{
+    const fetch=window.fetch
+    window.fetch=async (url,options)=>{
+      if(options?.body?.startsWith('send\0')) {
+        window.fetch=fetch
+        await new Promise(resolve=>{window.finishPost=resolve})
+      }
+      return fetch(url,options)
+    }
+  })
   await enter(a,'#composer textarea',first)
+  await a.waitForFunction(()=>!!window.finishPost)
+  assert.ok(await a.isDisabled('#composer .send[aria-busy=true]'))
+  await a.press('#composer textarea','Enter')
+  assert.ok(await a.isDisabled('#composer [data-action=attach]'))
+  await a.keyboard.press('Control+f')
+  await a.fill('#search input','Встречаемся')
+  await a.evaluate(()=>window.finishPost())
   await message(a,first)
+  assert.equal(await a.inputValue('#search input'),'Встречаемся')
+  assert.ok(await a.locator('#search input:focus').count())
+  assert.equal(await a.getAttribute('#composer .send','aria-busy'),'false')
+  await a.keyboard.press('Escape')
 
   stage = 'Приглашение второго профиля'
   const before=Math.floor(Date.now()/1000)

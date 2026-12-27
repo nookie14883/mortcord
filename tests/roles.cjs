@@ -107,6 +107,7 @@ async function main() {
     await member(owner,'Борис').click()
     const roleSelect=owner.locator('#edit select[name=role]')
     await roleSelect.selectOption('guest')
+    assert.match(await owner.innerText('#rolePreview'),/Только чтение/)
     await roleSelect.focus()
     await muteBoth(mod,true)
     await owner.locator('#dialog [data-action=muteText][aria-pressed=true]').waitFor()
@@ -138,6 +139,9 @@ async function main() {
     assert.equal(width,192)
 
     stage = 'Создание и назначение своей роли'
+    await settings(admin,'roles')
+    const focusedRole=admin.locator('.role-list [data-id=member]')
+    await focusedRole.focus()
     await settings(owner,'roles')
     await action(owner,'newRole').click()
     await owner.fill('#edit input[name=name]','Редактор')
@@ -169,8 +173,14 @@ async function main() {
     const role = action(owner,'editRole').filter({hasText:'Редактор'})
     const roleId = await role.getAttribute('data-id')
     assert.ok(roleId)
+    const count=admin.locator('.role-list [data-id="'+roleId+'"] small')
+    await count.filter({hasText:/^0$/}).waitFor()
+    assert.ok(await focusedRole.evaluate(el=>el===document.activeElement))
     await owner.keyboard.press('Escape')
     await assign(owner,'Борис',roleId)
+    await count.filter({hasText:/^1$/}).waitFor()
+    assert.ok(await focusedRole.evaluate(el=>el===document.activeElement))
+    await admin.keyboard.press('Escape')
     await privateChat(peer).click()
     await peer.locator('.topic').getByText('монтаж').waitFor()
     await peer.locator('#channels [data-action=channel]').first().waitFor()
@@ -178,6 +188,10 @@ async function main() {
     await owner.locator('#messages').getByText('Кадр готов').waitFor()
 
     stage = 'Отзыв прав активной роли'
+    await member(admin,'Лев').click()
+    const pending=admin.locator('#edit select[name=role]')
+    await pending.selectOption(roleId)
+    assert.match(await admin.innerText('#rolePreview'),/Закрытые каналы/)
     await settings(owner,'roles')
     await role.click()
     await owner.fill('#edit input[name=name]','Зритель')
@@ -185,6 +199,12 @@ async function main() {
     await owner.click('#edit .primary')
     const edited = action(owner,'editRole').filter({hasText:'Зритель'})
     assert.equal(await edited.getAttribute('data-id'),roleId)
+    await admin.locator('#rolePreview.changed').waitFor()
+    assert.equal(await pending.inputValue(),'moderator')
+    assert.ok(await admin.locator('#edit .primary').isHidden())
+    await pending.selectOption(roleId)
+    assert.match(await admin.innerText('#rolePreview'),/Только чтение/)
+    await admin.keyboard.press('Escape')
     await owner.keyboard.press('Escape')
     await peer.locator('#readonly').waitFor()
     await peer.locator('.topic').getByText('общий').waitFor()
@@ -198,10 +218,12 @@ async function main() {
     await settings(owner,'roles')
     await edited.click()
     await action(owner,'deleteRole').click()
+    stage = 'Подтверждение удаления роли и возврат к списку'
     await owner.click('#edit .primary')
     await action(owner,'newRole').waitFor()
     assert.equal(await edited.count(),0)
     await owner.keyboard.press('Escape')
+    stage = 'Возврат права отправки сообщений'
     await composer(peer).waitFor()
 
     stage = 'Утрата прав админа после назначения гостем'

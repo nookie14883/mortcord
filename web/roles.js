@@ -32,6 +32,15 @@ function presetControls(form) {
 }
 const roleOf=(server,id)=>server.roles?.find(r=>r.id===id)
 export const roleName=(server,id)=>roleOf(server,id)?.name||systemNames[id]||'Участник'
+const listKey=server=>JSON.stringify([server.id,server.roles,server.members.map(m=>m.role).sort()])
+const choiceKey=(server,m,role)=>m?.canAssign && role?.assignable?
+  JSON.stringify([server.id,m.id,m.role,role.id,role.name,role.permissions]):null
+function summary(role) {
+  if(role.id==='admin') return 'Все права администратора'
+  const captions={write:'Сообщения',voice:'Голос',private:'Закрытые каналы',channels:'Управление каналами',
+    avatar:'Оформление сервера',invite:'Приглашения',mute:'Мут',kick:'Исключение участников'}
+  return role.permissions.map(key=>captions[key]).filter(Boolean).join(' · ') || 'Только чтение открытых чатов'
+}
 
 export function access(server,me) {
   const member=server.members.find(m=>m.id===me)
@@ -52,6 +61,7 @@ function palette() {
 function setupColor(form,role) {
   const custom=form.querySelector('input[type=color]')
   if(!custom) return
+  form.originalColor=role?.color||''
   function choose(color) {
     form.dataset.color=color
     custom.value=color||'#afa0ff'
@@ -65,7 +75,7 @@ function setupColor(form,role) {
     if(name) name.style.color=color
   }
   custom.oninput=()=>choose(custom.value)
-  choose(role?.color||'')
+  choose(form.originalColor)
 }
 
 export function roleControls({context,dialog,modal,avatar,escape,api,refresh,notify,cards}) {
@@ -74,6 +84,7 @@ export function roleControls({context,dialog,modal,avatar,escape,api,refresh,not
   function list() {
     const {server,me}=context()
     if(!server.roles) return modal('Роли и права','<p>Дождитесь обновления службы Mortcord.</p>')
+    signature=listKey(server)
     const owner=me.role==='owner'
     const custom=server.roles.filter(r=>r.custom)
     const removed=owner && server.sections?Object.keys(systemNames).filter(id=>id!=='owner'&&!roleOf(server,id)):[]
@@ -169,23 +180,30 @@ export function roleControls({context,dialog,modal,avatar,escape,api,refresh,not
     const muted=m?[inVoice&&connected&&m.voiceMuted?'Голос отключён':'',m.textMuted?'Чат отключён':''].filter(Boolean).join(' · '):''
     const tag=m?roleName(server,m.role):'Покинул сервер'
     const user=users.get(id)
-    const profile=`<div class="card-cover"></div><section class="member-card" data-user="${id}" data-voice="${inVoice}">
+    const profile=`<div class="card-cover"></div><section class="member-card" data-server="${server.id}" data-user="${id}" data-voice="${inVoice}">
       ${avatar(id,true)}<div><strong>${escape(user.name)}</strong>
       <small>${cards.statusLabel(user)} · ${escape(tag)}</small>${muted?`<small class="danger">${muted}</small>`:''}</div></section>
       ${user.bio?`<p class="about">${escape(user.bio)}</p>`:''}`
     const roles=server.roles?.filter(r=>r.assignable)||[]
     const assign=m?.canAssign && roles.length>0
     const selected=roles.some(r=>r.id===keep)?keep:m?.role
-    const picker=assign?`<label>Роль на сервере<select name="role">${roles.map(r=>
-      `<option value="${r.id}" ${r.id===selected?'selected':''}>${escape(r.name)}</option>`).join('')}</select></label>`:''
+    const picker=assign?`<label>Роль на сервере<select name="role" aria-describedby="rolePreview">${roles.map(r=>
+      `<option value="${r.id}" ${r.id===selected?'selected':''}>${escape(r.name)}</option>`).join('')}</select></label>
+      <output id="rolePreview" hidden></output>`:''
     modal('Участник',profile+picker,assign?'role':'','Сохранить роль')
     cards.mount(dialog.querySelector('.card-cover'),'user',user).catch(()=>{})
     cards.decorate()
     if(assign) {
       const form=dialog.querySelector('form')
       form.dataset.user=id
-      const select=form.querySelector('select')
-      select.onchange=()=>{form.querySelector('.primary').hidden=select.value===m.role}
+      const select=form.querySelector('select'), preview=form.querySelector('#rolePreview')
+      select.onchange=()=>{
+        const role=roleOf(server,select.value)
+        form.pendingRole=select.value===m.role?null:choiceKey(server,m,role)
+        form.querySelector('.primary').hidden=preview.hidden=!form.pendingRole
+        preview.textContent=form.pendingRole?summary(role):''
+        preview.classList.remove('changed')
+      }
       select.onchange()
     }
     if(!m) return
@@ -204,17 +222,41 @@ export function roleControls({context,dialog,modal,avatar,escape,api,refresh,not
 
   function sync() {
     if(!dialog.open) return
+    const {server}=context()
+    if(dialog.querySelector('.role-list')) {
+      if(signature===listKey(server)) return
+      const {action,id}=document.activeElement.dataset
+      const scroll=dialog.scrollTop
+      list()
+      dialog.scrollTop=scroll
+      const previous=[...dialog.querySelectorAll('button[data-action]')].find(button=>
+        button.dataset.action===action && button.dataset.id===id)
+      previous?.focus({preventScroll:true})
+      return
+    }
     const card=dialog.querySelector('.member-card')
     if(!card) return
+    if(Number(card.dataset.server)!==server.id) return dialog.close()
     const id=Number(card.dataset.user)
-    if(info(id).key===signature) return
+    const {m,key}=info(id)
+    if(key===signature) return
     const select=dialog.querySelector('select[name=role]')
+    // Keep edits across presence and mute updates, but not after a different
+    // assignment or a change to the permissions being granted.
+    const pending=select?.form.pendingRole
+    const changed=pending && pending!==choiceKey(server,m,roleOf(server,select.value))
     const active=dialog.querySelector(':focus')
     const focus=active?.dataset.action
     const field=active?.matches('select[name=role]')?'select[name=role]':
       active?.matches('#edit .primary')?'#edit .primary':null
     const scroll=dialog.scrollTop
-    member(id,select && !dialog.querySelector('#edit .primary').hidden?select.value:undefined,card.dataset.voice==='true')
+    member(id,pending && !changed?select.value:undefined,card.dataset.voice==='true')
+    const preview=dialog.querySelector('#rolePreview')
+    if(changed && preview && select.value!==m?.role) {
+      preview.hidden=false
+      preview.classList.add('changed')
+      preview.textContent='Роль или её права изменились. Выберите роль заново.'
+    }
     dialog.scrollTop=scroll
     if(field) (dialog.querySelector(field+':not([hidden])')||dialog.querySelector('select[name=role]'))?.focus()
     if(focus) dialog.querySelector(`[data-action="${focus}"]`)?.focus()
@@ -241,7 +283,13 @@ export function roleControls({context,dialog,modal,avatar,escape,api,refresh,not
   async function submit(form,data) {
     const {server}=context()
     const {type,target,user,role}=form.dataset
-    if(type==='role') await api('role',server.id,user,data.get('role'))
+    if(type==='role') {
+      const m=server.members.find(row=>row.id===Number(user))
+      const next=roleOf(server,data.get('role'))
+      if(!form.pendingRole || form.pendingRole!==choiceKey(server,m,next))
+        throw Error('Роль или её права изменились. Выберите роль заново.')
+      await api('role',server.id,user,next.id)
+    }
     if(type==='kick') await api('kick',server.id,target)
     if(type==='roleDelete') await api('role_delete',server.id,target)
     if(type==='roleRestore') await api('role_restore',server.id,target)
@@ -253,7 +301,8 @@ export function roleControls({context,dialog,modal,avatar,escape,api,refresh,not
         id=result.id
         form.dataset.role=id
       }
-      if(color!==undefined && color!==(roleOf(server,id)?.color||'')) await api('role_color',server.id,id,color)
+      if(color!==undefined && color!==form.originalColor && color!==(roleOf(server,id)?.color||''))
+        await api('role_color',server.id,id,color)
     }
     const showList=type==='roleColor'||type==='roleSave'||type==='roleDelete'||type==='roleRestore'
     if(!showList && form.isConnected) dialog.close()

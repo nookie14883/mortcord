@@ -7,7 +7,17 @@ export function invitationsUI({dialog,modal,context,api,refresh,notify,escape}) 
   const codes=new WeakMap()
   const sent=new Set()
   const bridge=window.chrome?.webview
-  let queued
+  let queued, copyTimer, copyRequest=0
+
+  function clearCopy() {
+    clearTimeout(copyTimer)
+    const old=$('.invite-code .copied')
+    if(old) {
+      old.classList.remove('copied')
+      old.setAttribute('aria-label','Скопировать ссылку')
+      old.innerHTML=icon('copy',16)+'Копировать'
+    }
+  }
 
   function show(fresh) {
     const {server,ring,client}=context()
@@ -29,9 +39,11 @@ export function invitationsUI({dialog,modal,context,api,refresh,notify,escape}) 
       ${active.length?`<h3>Активные ссылки · ${active.length}</h3>`:''}
       ${active.map(({code,expires,once})=>`<article>
         <div class="invite-code">
-          <input readonly aria-label="Ссылка на сервер" value="${escape(ring?host+' / '+code.slice(0,6):inviteLink(code))}">
-          <button data-action="copy" aria-label="Скопировать ссылку">${icon('copy',16)}Копировать</button>
-        </div><footer><span>${once?'На одного':'Для всех'} · ${expires?'До '+new Date(expires*1000).toLocaleString('ru-RU',{dateStyle:'short',timeStyle:'short'}):'Бессрочно'}</span>
+          <input readonly aria-label="${ring?'Идентификатор ссылки':'Ссылка на сервер'}" value="${escape(ring?code.slice(0,6)+' / '+host:inviteLink(code))}">
+          <button data-action="copy" aria-live="polite" aria-label="Скопировать ссылку">${icon('copy',16)}Копировать</button>
+        </div>
+        <small class="invite-manual" role="status" hidden>Ссылка выделена. Нажмите Ctrl+C, чтобы скопировать.</small>
+        <footer><span>${once?'На одного':'Для всех'} · ${expires?'До '+new Date(expires*1000).toLocaleString('ru-RU',{dateStyle:'short',timeStyle:'short'}):'Бессрочно'}</span>
           <button data-action="revoke">Отозвать</button></footer>
       </article>`).join('')}
     </div>`)
@@ -44,14 +56,27 @@ export function invitationsUI({dialog,modal,context,api,refresh,notify,escape}) 
     const {server,ring,client,rights}=context()
     const code=codes.get(button)
     if(!code || !rights.allowed('invite') || !server.invites.some(t=>t.code===code)) return show()
+    clearCopy()
+    const request=++copyRequest
+    const current=()=>request===copyRequest && button.isConnected && dialog.open
     const full=ring?client.api+'#join/'+ring.invite(server.id,code).split('#')[1]:inviteLink(code)
-    try { await navigator.clipboard.writeText(full); button.innerHTML=icon('check',16)+'Скопировано' }
-    catch {
-      if(!button.isConnected||!dialog.open) return
+    try {
+      await navigator.clipboard.writeText(full)
+      if(!current()) return
+      button.classList.add('copied')
+      button.setAttribute('aria-label','Ссылка скопирована')
+      button.innerHTML=icon('check',16)+'Скопировано'
+      copyTimer=setTimeout(clearCopy,2200)
+    } catch {
+      if(!current()) return
       const field=button.parentElement.querySelector('input')
+      const hint=button.closest('article').querySelector('.invite-manual')
+      hint.hidden=false
       field.value=full
-      field.onblur=()=>{field.value=field.defaultValue}
+      field.onblur=()=>{field.value=field.defaultValue;hint.hidden=true}
+      field.focus({preventScroll:true})
       field.select()
+      hint.scrollIntoView({block:'nearest'})
     }
   }
   async function change(button) {
@@ -60,19 +85,31 @@ export function invitationsUI({dialog,modal,context,api,refresh,notify,escape}) 
     const create=button.dataset.action==='newInvite'
     const code=create?randomHex(16):codes.get(button)
     if(!code) return
-    button.disabled=true
+    const panel=$('.invites')
+    const index=[...panel.querySelectorAll('[data-action=revoke]')].indexOf(button)
+    const actions=panel.querySelectorAll('button')
+    ++copyRequest
+    clearCopy()
+    for(const action of actions) action.disabled=true
     try {
       if(create && ring) ring.invite(server.id,code)
       if(create) await api($('#singleInvite').checked?'invite_once':'invite',server.id,code,$('#inviteTTL').value)
       else await api('revoke',server.id,code)
       await refresh()
-      if(!dialog.open || !$('.invites') || context().server?.id!==server.id) return
+      if(!dialog.open || $('.invites')!==panel || context().server?.id!==server.id) return
       show(code)
-      const first=$('[data-action=copy]')
-      if(create && ring && codes.get(first)===code) await copy(first)
+      const links=dialog.querySelectorAll('.invite-code [data-action=copy]')
+      const target=links[create?0:Math.min(index,links.length-1)] || $('[data-action=newInvite]')
+      target.focus({preventScroll:true})
+      ;(target.closest('article') || target).scrollIntoView({block:'nearest'})
+      if(create && ring && codes.get(target)===code) await copy(target)
     } catch(err) {
-      if($('.dialog-error')) $('.dialog-error').textContent=err.message
-      button.disabled=false
+      if(!dialog.open || $('.invites')!==panel) return
+      for(const action of actions) action.disabled=false
+      button.focus({preventScroll:true})
+      const error=$('.dialog-error')
+      error.textContent=err.message
+      error.scrollIntoView({block:'nearest'})
     }
   }
   function pending() {

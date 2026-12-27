@@ -66,10 +66,32 @@ async function scenario(browser) {
   await b.click('#edit .primary')
   await input(b).waitFor()
 
-  stage='Двойной клик и быстрая реакция'
+  stage='Панель реакций рядом с сообщением и возврат фокуса'
   const first='Встречаемся в пятницу? <img src=x>'
   await send(a,first)
   const source=message(b,first)
+  const add=source.locator('[data-action=addReaction]')
+  const picker=b.locator('#quickReactions')
+  await b.setViewportSize({width:400,height:420})
+  await source.hover()
+  await add.click()
+  await picker.locator('button:first-child:focus').waitFor()
+  assert.equal(await b.locator('#dialog').isVisible(),false)
+  const box=await picker.boundingBox()
+  assert.ok(box && box.x>=0 && box.y>=0 && box.x+box.width<=400 && box.y+box.height<=420)
+  await b.keyboard.press('Escape')
+  await hidden(picker)
+  assert.equal(await add.evaluate(el=>document.activeElement===el),true)
+  await add.click()
+  await picker.waitFor()
+  await add.click()
+  await hidden(picker)
+  await add.click()
+  await picker.waitFor()
+  await input(b).click()
+  await hidden(picker)
+
+  stage='Двойной клик и быстрая реакция'
   await source.locator('.text').dblclick()
   assert.equal(await b.locator('#dialog').isVisible(),false)
   await b.keyboard.press('ArrowLeft')
@@ -80,6 +102,19 @@ async function scenario(browser) {
   await b.keyboard.press('Enter')
   await message(a,first).locator('.reaction').filter({hasText:'💜'}).waitFor()
   await hidden(b.locator('#quickReactions'))
+
+  stage='Своя реакция и снятие с клавиатуры'
+  await source.locator('.reaction.mine').waitFor()
+  await add.press('Enter')
+  await picker.locator('button:first-child:focus').waitFor()
+  await b.keyboard.press('ArrowRight')
+  await picker.locator('[data-emoji="💜"][aria-pressed=true]:focus').waitFor()
+  assert.equal(await picker.locator('[aria-pressed=true]').count(),1)
+  await b.keyboard.press('Enter')
+  await hidden(picker)
+  await hidden(source.locator('.reaction.mine'))
+  await hidden(message(a,first).locator('.reaction'))
+  await b.setViewportSize({width:1360,height:820})
 
   stage='Отмена ответа и сохранение текста'
   await input(b).fill('Черновик')

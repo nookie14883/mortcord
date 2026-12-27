@@ -30,9 +30,13 @@ export function replyLink(id,quote,escape) {
     ${icon('reply',15)}<strong class="cut">${escape(quote.author)}</strong><span class="cut">${escape(quote.text)}</span></button>`
 }
 
-export function reactionOptions(id) {
-  return '<div class="choices">'+['🔥','💜','👍','👀'].map(e=>
-    `<button type="button" data-action="react" data-id="${id}" data-emoji="${e}">${e}</button>`).join('')+'</div>'
+function reactionOptions(message) {
+  const choices=[['🔥','Огонь'],['💜','Сердце'],['👍','Нравится'],['👀','Смотрю']]
+  return '<div class="choices">'+choices.map(([emoji,label])=>{
+    const mine=!!message.reactions?.some(r=>r.emoji===emoji && r.mine)
+    return `<button type="button" data-action="react" data-id="${message.id}" data-emoji="${emoji}"
+      aria-pressed="${mine}" aria-label="${label}" title="${mine?'Снять реакцию':label}">${emoji}</button>`
+  }).join('')+'</div>'
 }
 
 export function chatControls({context,draft,feed,escape,notify,api,refresh,syncDraft,onReply}) {
@@ -161,29 +165,53 @@ export function chatControls({context,draft,feed,escape,notify,api,refresh,syncD
     if(context().channel?.id===id) sync()
   }
   function closePicker() {
+    if(picker.hidden) return
     picker.hidden=true
+    opener?.setAttribute('aria-expanded','false')
+    opener=null
     picker.replaceChildren()
+  }
+  let opener
+  function dismiss() {
+    const target=opener?.isConnected?opener:feed
+    closePicker()
+    target.focus({preventScroll:true})
+  }
+  function openReactions(button,id,point) {
+    if(button && button===opener) return dismiss()
+    const {channel,rights}=context()
+    const message=channel?.messages.find(m=>m.id===id)
+    if(!rights?.write || !message) return
+    closePicker()
+    opener=button
+    opener?.setAttribute('aria-expanded','true')
+    const anchor=point || button.getBoundingClientRect()
+    picker.dataset.id=id
+    picker.innerHTML=reactionOptions(message)
+    picker.hidden=false
+    const {offsetWidth:w,offsetHeight:h}=picker
+    const left=anchor.left+(anchor.width-w)/2
+    const top=anchor.top>=h+14?anchor.top-h-8:anchor.bottom+8
+    picker.style.left=Math.max(6,Math.min(innerWidth-w-6,left))+'px'
+    picker.style.top=Math.max(6,Math.min(innerHeight-h-6,top))+'px'
+    picker.querySelector('button').focus({preventScroll:true})
   }
   feed.addEventListener('dblclick',e=>{
     const row=e.target.closest('.message[data-message]')
     if(!row || e.shiftKey || e.target.closest('button,a,.day') || !context().rights?.write) return
-    const id=Number(row.dataset.message)
-    if(!context().channel.messages.some(m=>m.id===id)) return
     window.getSelection()?.removeAllRanges()
-    picker.dataset.id=id
-    picker.innerHTML=reactionOptions(id)
-    picker.hidden=false
-    const {offsetWidth:w,offsetHeight:h}=picker
-    picker.style.left=Math.max(6,Math.min(innerWidth-w-6,e.clientX-w/2))+'px'
-    picker.style.top=Math.max(6,Math.min(innerHeight-h-6,e.clientY>h+14?e.clientY-h-8:e.clientY+8))+'px'
-    picker.querySelector('button').focus({preventScroll:true})
+    openReactions(null,Number(row.dataset.message),new DOMRect(e.clientX,e.clientY,0,0))
   })
-  document.addEventListener('pointerdown',e=>{if(!picker.hidden && !picker.contains(e.target)) closePicker()},true)
+  document.addEventListener('pointerdown',e=>{
+    if(picker.hidden || picker.contains(e.target)) return
+    // Keep focus in the picker until the second click toggles it closed.
+    if(e.button===0 && opener?.contains(e.target)) e.preventDefault()
+    else closePicker()
+  },true)
   picker.addEventListener('keydown',e=>{
     if(e.key==='Escape') {
       e.stopPropagation()
-      closePicker()
-      feed.focus({preventScroll:true})
+      dismiss()
     } else if(e.key==='ArrowLeft' || e.key==='ArrowRight') {
       e.preventDefault()
       const buttons=[...picker.querySelectorAll('button')]
@@ -191,10 +219,13 @@ export function chatControls({context,draft,feed,escape,notify,api,refresh,syncD
       buttons[(buttons.indexOf(e.target)+delta+buttons.length)%buttons.length].focus({preventScroll:true})
     }
   })
-  picker.addEventListener('click',closePicker)
+  picker.addEventListener('click',()=>{
+    closePicker()
+    feed.focus({preventScroll:true})
+  })
   picker.addEventListener('focusout',e=>{if(!picker.contains(e.relatedTarget)) closePicker()})
   feed.addEventListener('scroll',()=>{if(!picker.hidden)closePicker()},{passive:true})
   window.addEventListener('resize',closePicker)
-  return {select,jump,sync,send,waiting,selected:id=>selection.has(id),forget:id=>selection.delete(id),
+  return {select,jump,sync,send,waiting,openReactions,selected:id=>selection.has(id),forget:id=>selection.delete(id),
     parent:id=>selection.get(id)||0,restore:(id,parent)=>selection.set(id,parent)}
 }

@@ -4,7 +4,7 @@
 
 [![Скачать Mortcord для Windows x64](designs/windows.svg)](https://github.com/nookie14883/mortcord/releases/latest/download/Mortcord-Windows-x64.zip)
 
-[Что нового в 0.24.0](https://github.com/nookie14883/mortcord/releases/tag/v0.24.0) · [Помощь](docs/GUIDE.md) · [Новости](https://t.me/VKUP_AUTO) · [Все версии](https://github.com/nookie14883/mortcord/releases)
+[Что нового в 0.25.0](https://github.com/nookie14883/mortcord/releases/tag/v0.25.0) · [Помощь](docs/GUIDE.md) · [Новости](https://t.me/VKUP_AUTO) · [Все версии](https://github.com/nookie14883/mortcord/releases)
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="designs/white.png">
@@ -21,6 +21,8 @@
 В режиме рации удерживайте **F8**. Нажмите правой кнопкой на наушники, чтобы изменить громкость всех голосов, или на участника под каналом, чтобы настроить только его. Микрофон при этом остаётся в прежнем состоянии.
 
 **Ctrl+J** открывает чаты всех серверов с фильтрами по непрочитанным сообщениям, упоминаниям и черновикам. В чате нажмите **Новые**, чтобы перейти к началу непрочитанного, или **↓** рядом, чтобы перейти в конец. **Ctrl+F** ищет в текущем чате. Выберите результат стрелками и нажмите **Enter**, чтобы увидеть найденное слово в переписке. Черновики хранятся на этом компьютере под защитой Windows.
+
+Перетащите файл в чат или вставьте скриншот через **Ctrl+V**. Перед отправкой проверьте канал и превью. Для быстрой реакции дважды нажмите на сообщение.
 
 ## Mortcord и Discord на одном ПК
 
