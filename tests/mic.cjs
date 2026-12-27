@@ -317,6 +317,30 @@ async function checkFilter(browser,rate,neural=false) {
         if (t>.046) keys[start+j]+=(.06*sine(2830*t)+.18*random())*Math.exp(-295*(t-.046))
       }
     }
+    // Удары с двумя резонансами в полосе 1,5–2,4 кГц на фоне около −48 дБ.
+    // Открытая рация исключает ложное улучшение за счёт порога активации.
+    async function checkPercussion() {
+      let state=719, air=0
+      const noise=()=>((state=Math.imul(state,1664525)+1013904223>>>0)/2147483648)-1
+      const board=new Float32Array(length)
+      for(let i=0;i<length;i++) {
+        air=.976*air+.024*noise()
+        board[i]=.052*air+.0009*noise()+.003*sine(71*i/rate)
+      }
+      for(let at=.24;at<2.8;at+=.137+.029*noise()) {
+        const hz=1710+163*noise(), low=430+142*noise(), start=Math.round(at*rate)
+        for(let j=0;j<rate*.10;j++) {
+          const t=j/rate
+          board[start+j]+=.054*sine(hz*t)*Math.exp(-45*t)+.028*sine(1.28*hz*t)*Math.exp(-88*t)+
+            .014*sine(low*t)*Math.exp(-85*t)+.024*noise()*Math.exp(-410*t)
+        }
+      }
+      const only=await render(board,true,true), held=await render(board,true,false,false)
+      const mixed=await render(board.map((x,i)=>x+clean[i]),true)
+      return {deskOnly:rms(only,0,2.95),deskHeld:rms(held,0,2.95),deskMix:rms(mixed,.8,2,speech)}
+    }
+    const percussion=neural ? await checkPercussion() : {}
+
     const typing=await render(keys,true), radio=await render(keys,true,false,false)
     const automatic=await render(keys,true,true)
     const desk=await render(keys.map((x,i)=>x+fan[i]*.35),true,true)
@@ -385,6 +409,44 @@ async function checkFilter(browser,rate,neural=false) {
       }
     }
     const roomNoise=await checkRoomNoise()
+
+    // Приглушённый микрофоном удар, длинный звон корпуса и отпускание
+    // через 41–73 мс. Периодический хвост не должен открывать микрофон.
+    async function checkMechanical() {
+      let state=8123, air=0, key=0
+      const noise=()=>((state=Math.imul(state,1664525)+1013904223>>>0)/2147483648)-1
+      const board=new Float32Array(length)
+      for(let i=0;i<length;i++) {
+        air=.98*air+.02*noise()
+        board[i]=.023*air+.0006*noise()+.001*sine(50*i/rate)
+      }
+      for(let at=.14;at<2.8;at+=.117+.027*noise()) {
+        const hz=(key++%5===1?290:516)+21*noise(), level=.93+.21*noise()
+        for(const up of [false,true]) {
+          const start=Math.round((at+(up ? .057+.016*noise() : 0))*rate)
+          let x=0
+          for(let j=0;j<rate*.105;j++) {
+            const t=j/rate
+            x=.63*x+.37*noise()
+            board[start+j]+=level*(up ? .47 : 1)*(.18*x*Math.exp(-460*t)+.066*sine(hz*t)*Math.exp(-40*t)+
+              .026*sine(1320*t)*Math.exp(-108*t)+.019*sine((up?3200:2570)*t)*Math.exp(-174*t))
+          }
+        }
+      }
+      const only=await render(board,true,true)
+      const mixed=await render(board.map((x,i)=>x+clean[i]),true,true)
+      // Первые 120 мс гласной на фоне продолжающейся печати.
+      let cross=0, ref=0, energy=0
+      for(let i=Math.round(rate*.7);i<rate*.82;i++) {
+        const y=mixed[i+Math.round(.04*rate)]
+        cross+=clean[i]*y
+        ref+=clean[i]**2
+        energy+=y*y
+      }
+      return {mechanical:rms(only,0,2.95),keyOnset:cross/ref,keyMatch:cross/Math.sqrt(energy*ref||1)}
+    }
+    const mechanical=neural ? await checkMechanical() : {}
+
     // Условные «ш» и «с» до появления основного тона. Полосовой шум
     // с плавным фронтом, затем гласная. Считаем долю исходного сигнала
     // в первых 65 мс, чтобы громкий фон не выдавать за сохранённую речь.
@@ -624,6 +686,8 @@ async function checkFilter(browser,rate,neural=false) {
       autoTyping:rms(automatic,0,2.9), desk:rms(desk,.4,2.9),
       typingVoice:rms(talk,.8,2,speech), newRoom:rms(adjusted,.75,1),
       ...roomNoise,
+      ...mechanical,
+      ...percussion,
       afterLoud:rms(adjusted,1.9,2.15), settled:rms(adjusted,2.5,2.8),
       loudRoom:rms(loudRoom,.8,2.9), similarity:cross/Math.sqrt(signal*target||1),
       sh:sh.gain, shMatch:sh.match, hiss:hiss.gain, hissMatch:hiss.match,
@@ -672,6 +736,12 @@ async function checkFilter(browser,rate,neural=false) {
   assert.ok(result.fanRamp<.00005,'Разгон вентилятора принят за речь')
   assert.ok(result.motor<.00005,'Автокалибровка усиливает гул мотора')
   assert.ok(result.keyRing<.00005,'Затухающий звон клавиатуры открывает микрофон')
+  if(neural) {
+    assert.ok(result.mechanical<.00005,'При отпускании механических клавиш открывается микрофон')
+    assert.ok(result.keyOnset>.75 && result.keyMatch>.86,'Во время печати пропало начало гласной')
+    assert.ok(result.deskOnly<.0006 && result.deskHeld<.0016,'Звон клавиш слышен в паузах или на рации')
+    assert.ok(result.deskMix<.0057,'Искажение голоса или остаточный звон клавиш поверх речи')
+  }
   assert.ok(result.singleKey<.00005,'Первое нажатие клавиши на фоне вентилятора открывает микрофон')
   assert.ok(result.motorGap<.00005 && result.motorStart>.01,'Гул в паузе или пропущенное начало второй фразы')
   assert.ok(result.distant<.00005 && result.nearby>.005,'Слабый фон меняет порог или пропущена тихая фраза')

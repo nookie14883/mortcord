@@ -448,6 +448,101 @@ if (typeof registerProcessor === 'function') {
 
   const around = (x,i) => x[i-2]+x[i-1]+x[i+1]+x[i+2];
 
+  // A key can ring for much longer than its initial click. Estimate the
+  // spectrum of repeated, unvoiced impacts from the same lookahead as
+  // the speech mask. All state belongs to this microphone session.
+  class Percussion {
+    constructor(size) {
+      this.step = sampleRate / size;
+      this.hop = size / (2 * sampleRate);
+      this.scale = 4 / (size * size);
+      this.profile = new Float32Array(size/2+1);
+      this.reset();
+    }
+
+    reset() {
+      this.profile.fill(0);
+      this.level = this.count = this.keys = this.thump = this.voice = 0;
+      this.last = -Infinity;
+    }
+
+    apply({current, previous, future, result}) {
+      if (sampleRate < 32000) return;
+      const {step, hop, scale, profile} = this;
+      let bass = 0, nextBass = 0, prevBass = 0, low = 0, nextLow = 0, body = 0;
+      let middle = 0, early = 0, late = 0, upper = 0, hiss = 0, air = 0;
+      for (let i=1; i<current.length && i*step<16000; i++) {
+        const hz = i*step, p = current[i]*scale;
+        if (hz < 125) { bass += p; nextBass += future[i]*scale; prevBass += previous[i]*scale; }
+        else if (hz < 340) { low += p; nextLow += future[i]*scale; }
+        else if (hz < 1050) body += p;
+        else if (hz < 4500) {
+          middle += p;
+          if (hz > 2450) upper += p;
+          early += previous[i]*scale;
+          late += future[i]*scale;
+        } else if (hz < 9000) hiss += p;
+        else air += p;
+      }
+      if (currentTime-this.last > 1.15) this.count = 0;
+      // Compare speech to the local keyboard level, not to the microphone gain.
+      const floor = this.count ? Math.min(.00012, Math.max(2e-6,this.level*.31)) : 2e-5;
+      const vowel = body > Math.max(floor, middle, .14*low, .26*bass) ||
+        (low > Math.max(5*floor, 2.4*middle, 1.4*bass) && nextLow > 5*floor);
+      this.voice = vowel ? .044 : Math.max(0,this.voice-hop);
+      const attack = middle > 1.8*early || middle > 1.8*late;
+      const fricative = upper > .48*middle && low+body < .075*middle;
+      const click = !fricative && attack && middle > Math.max(1e-5, 1.2*body, low*.55, 3.2*hiss) &&
+        air+hiss > .001*middle && air+hiss < middle*.42;
+      // A falling edge and a rising edge can belong to the same click.
+      if (click && !this.voice && currentTime-this.last > .025) {
+        const weight = 1/Math.min(14, ++this.count);
+        this.last = currentTime;
+        this.level += weight*(middle-this.level);
+        for (let i=1; i<profile.length-1; i++) {
+          const p = .25*(current[i-1]+2*current[i]+current[i+1]);
+          profile[i] += weight*(p-profile[i]);
+        }
+      }
+      const learned = this.count >= 3;
+      const resonance = learned && !fricative && middle > Math.max(3e-6,hiss*2,body*.2) &&
+        (attack || middle > low*.4);
+      if (click || resonance) this.keys = learned ? .20 : .11;
+      else this.keys = Math.max(0,this.keys-hop);
+
+      // A desk hit has a strong sub-bass onset. Avoid mistaking a clean
+      // low fundamental for a knock by also requiring upper-band energy.
+      // Check the adjacent band in the same frame. The start of a loud
+      // vowel can spill into the bass bins before its pitch is visible.
+      const risingBass = nextBass > 2*nextLow ? nextBass*.55 : 0;
+      const knock = Math.max(bass,risingBass) > Math.max(.00012,2.4*low,5*body,4*prevBass);
+      if (knock && middle > 3e-7) this.thump = .18;
+      else this.thump = Math.max(0,this.thump-hop);
+      if (!this.keys && !this.thump) return;
+      const consonant = fricative || hiss > Math.max(.36*middle, 2e-6);
+      const speech = consonant || (this.voice && (!this.thump || bass < 4*body));
+
+      for (let i=0; i<result.length; i++) {
+        const hz = step*i;
+        let keep = 1;
+        if (this.thump && bass > 2*body) {
+          if (hz < 145) keep = .012;
+          else if (hz < 240) keep = .12;
+        }
+        if (this.keys && learned) {
+          // Preserve the low harmonics and sustained treble on either side of the impact.
+          const noise = profile[i] * (hz < 1000 ? .9 : 9);
+          const voiced = current[i] + .24*Math.min(previous[i],future[i]);
+          const mask = voiced / (voiced + noise + 1e-12);
+          const minimum = hz < 1000 ? .64 : consonant && hz > 2800 ? .85 : .052;
+          keep *= Math.max(minimum,mask);
+        }
+        if (!speech) keep *= .018;
+        result[i] *= keep;
+      }
+    }
+  }
+
   class SpeechMask {
     constructor(size) {
       this.size = size;
@@ -458,6 +553,7 @@ if (typeof registerProcessor === 'function') {
       this.previous = new Float32Array(bins);
       this.future = new Float32Array(bins);
       this.beforeTap = new Float32Array(bins);
+      this.desk = new Percussion(size);
       this.firstHigh = Math.ceil(13500 * size / sampleRate);
       this.lastHigh = Math.min(bins, Math.ceil(24000 * size / sampleRate));
       this.decay = Math.exp(-140 * size / (2 * sampleRate));
@@ -481,11 +577,15 @@ if (typeof registerProcessor === 'function') {
       this.reset();
     }
 
-    reset() {
+    reset(silentFrame = false) {
       this.previous.fill(0);
       this.current.fill(0);
       this.future.fill(0);
       this.beforeTap.fill(0);
+      // Some input devices insert exact zeros between key presses. Keep
+      // only the short-lived estimate, never across mute or device reset.
+      if (silentFrame) this.desk.voice = this.desk.keys = this.desk.thump = 0;
+      else this.desk.reset();
       this.tap = this.remaining = 0;
       this.ahead.fill(0);
       this.past.fill(0);
@@ -601,6 +701,7 @@ if (typeof registerProcessor === 'function') {
         this.support = this.strong = this.body = this.sibilant = 0;
         this.result.set(gain);
         this.suppressKey(total);
+        this.desk.apply(this);
         this.current = previous;
         this.previous = current;
         return this.result;
@@ -668,6 +769,7 @@ if (typeof registerProcessor === 'function') {
         }
       }
       this.suppressKey(total);
+      this.desk.apply(this);
       this.current = previous;
       this.previous = current;
       return result;
@@ -810,7 +912,7 @@ if (typeof registerProcessor === 'function') {
         if (this.neural) {
           // A click can already be in the lookahead while this frame is silent.
           const age = this.neural.strikeAge;
-          this.neural.reset();
+          this.neural.reset(true);
           this.neural.strikeAge = age + size/2;
         }
         power.fill(0);
@@ -1322,6 +1424,14 @@ if (typeof registerProcessor === 'function') {
         // without resetting its onset detector or cutting into the next word.
         this.filter.isolated = false;
         this.filter.impact = Math.max(this.filter.impact, sampleRate * .046);
+      }
+      // The release of a key can arrive before its housing stops
+      // resonating. Don't add its short pitch match to the next onset.
+      if (this.impulses && !isolated && !this.hold && !leading &&
+          this.hiss < .006*sampleRate && previous < .16*this.strike) {
+        this.keyUntil = currentTime + .085;
+        this.ringing = sampleRate*.016;
+        this.candidate = this.voicedFrames = 0;
       }
       if (isolated) {
         this.keyUntil = currentTime + .095;
