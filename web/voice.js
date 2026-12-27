@@ -216,13 +216,18 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
     get status() { return voice.deafened ? 'deaf' : voice.muted ? 'mic' : 'on'; },
     get balance() { return balance; },
     setBalance,
-    get quality() {
-      const reports = [...peers.values()].map(peer => peer.quality).filter(Boolean);
-      if (!reports.length) return null;
-      return {
-        jitterMs:Math.max(...reports.map(report => report.jitterMs)),
-        lossPercent:Math.max(...reports.map(report => report.lossPercent)),
-      };
+    onQualityChange: null,
+    get relayActive() { return !!relay?.healthy; },
+    get connections() {
+      // Only expose display values. SDP, addresses and keys stay in the call.
+      return Array.from(peers.values(), peer => {
+        const state = connectionState(peer);
+        const metrics = state !== 'ready' ? null : peer.relay
+          ? {serverMs:relay?.responseMs} : peer.quality;
+        return {id:peer.id, state, relay:!!peer.relay, ...metrics,
+          mutedHere:voice.deafened || silentForMe(peer.id),
+          mutedThere:peer.remoteMuted || peer.serverMuted};
+      });
     },
     get retry() { return [...peers.values()].some(p => p.failed && p.key); },
     get link() {
@@ -231,9 +236,10 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
       if (!peers.size) return 'waiting';
       let ready = 0, failed = false, recovering = false;
       for (const peer of peers.values()) {
-        if (mediaReady(peer)) ready++;
-        else if (peer.failed) failed = true;
-        else if (peer.retryAt || peer.disconnected || peer.signal || peer.established) recovering = true;
+        const state = connectionState(peer);
+        if (state === 'ready') ready++;
+        if (state === 'failed') failed = true;
+        if (state === 'recovering') recovering = true;
       }
       if (failed && !ready) return 'failed';
       if (capture.context?.state !== 'running') return 'recovering';
@@ -243,14 +249,15 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
       return recovering ? 'recovering' : 'checking';
     },
     get negotiating() {
-      return session && performance.now() < fastUntil &&
+      // Bound the extra room polls when several clients share an uplink.
+      return session && peers.size <= 3 && performance.now() < fastUntil &&
         [...peers.values()].some(p => !p.failed && !p.route && !p.connected);
     },
     get route() {
       if (!session || !selfId) return '';
       const all = [...peers.values()];
       if (all.some(p => p.failed)) return 'Нет связи · обновите оба клиента';
-      if (all.some(p => p.retryAt || p.signal || p.disconnected || (p.established && !mediaReady(p))) ||
+      if (all.some(p => connectionState(p) === 'recovering') ||
           capture.context?.state !== 'running') return 'Восстанавливаем связь…';
       if (all.some(p => p.relay && !p.route)) return 'Подключаем через сервер…';
       if (all.some(p => p.route)) return relay.healthy ? 'Через сервер' : 'Восстанавливаем связь…';
@@ -275,6 +282,13 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
       if (session) sounds.play(capture.context, voice.deafened ? 'deafen' : 'undeafen');
     },
   };
+
+  function connectionState(peer) {
+    if (peer.failed) return 'failed';
+    if (mediaReady(peer)) return 'ready';
+    if (peer.retryAt || peer.disconnected || peer.signal || peer.established) return 'recovering';
+    return peer.route && relay?.healthy ? 'waiting' : 'checking';
+  }
 
   function mediaReady(peer) {
     if (peer.failed || peer.disconnected || peer.retryAt || !peer.output) return false;
@@ -381,11 +395,14 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
       }
       const now = performance.now();
       const receiving = input?.packetsReceived > (peer.lastRx ?? 0) &&
-        (input.jitterBufferEmittedCount === undefined || input.jitterBufferEmittedCount > 0);
+        (input.jitterBufferEmittedCount === undefined || input.jitterBufferEmittedCount > (peer.lastEmitted ?? 0));
       const sending = !stream.getAudioTracks()[0].enabled || sent > (peer.lastTx ?? 0);
-      if (receiving && sending && !peer.track.muted && !peer.audio.paused && peer.audio.currentTime > 0) {
+      if (receiving && sending && !peer.track.muted && !peer.audio.paused &&
+          peer.audio.currentTime > (peer.lastTime ?? 0)) {
         peer.lastRx = input.packetsReceived;
         peer.lastTx = sent;
+        peer.lastEmitted = input.jitterBufferEmittedCount;
+        peer.lastTime = peer.audio.currentTime;
         peer.lastFlow = now;
         if (!peer.ready) {
           peer.ready = true;
@@ -397,7 +414,7 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
       }
       if (peer.ready && now >= (peer.nextQuality ?? 0) && input) {
         peer.nextQuality = now + 3600;
-        quality(peer, input);
+        quality(peer, input, stats);
       }
     } catch { /* The media timeout is still armed if the browser cannot report RTP. */ }
     finally {
@@ -412,7 +429,7 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
     }
   }
 
-  function quality(peer, row) {
+  function quality(peer, row, stats) {
     if (![row.packetsLost, row.packetsReceived, row.jitter].every(Number.isFinite)) return;
     const received = row.packetsReceived - (peer.received ?? 0);
     const lost = Math.max(0, row.packetsLost - (peer.lost ?? 0));
@@ -421,9 +438,14 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
     if (received + lost <= 0) return;
     const lossPercent = Math.round(lost * 1000 / (received + lost)) / 10;
     const jitterMs = Math.max(0, Math.round(row.jitter * 1000));
-    if (peer.quality?.jitterMs !== jitterMs || peer.quality?.lossPercent !== lossPercent) {
-      peer.quality = {jitterMs, lossPercent};
-      onChange();
+    const transport = stats.get(row.transportId);
+    const pair = transport && stats.get(transport.selectedCandidatePairId);
+    const rtt = pair?.currentRoundTripTime;
+    const roundTripMs = Number.isFinite(rtt) && rtt >= 0 ? Math.round(rtt * 1000) : undefined;
+    if (peer.quality?.jitterMs !== jitterMs || peer.quality?.lossPercent !== lossPercent ||
+        peer.quality?.roundTripMs !== roundTripMs) {
+      peer.quality = {jitterMs, lossPercent, roundTripMs};
+      voice.onQualityChange?.();
     }
     if ('jitterBufferTarget' in peer.receiver) {
       const missed = playoutLoss(peer,row.packetsDiscarded,received+lost,lossPercent);
@@ -746,6 +768,8 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
     peer.nextMeasure = 0;
     if (peer.ready) {
       peer.ready = false;
+      peer.quality = null;
+      peer.nextQuality = 0;
       mediaTimeout(peer);
       onChange();
     }
@@ -854,7 +878,8 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
       recheck(peer);
       peer.track = track;
       peer.receiver = receiver;
-      peer.lastRx = peer.lastTx = 0;
+      peer.lastRx = peer.lastTx = peer.lastTime = peer.lastEmitted = 0;
+      peer.received = peer.lost = peer.discarded = undefined;
       track.enabled = !peer.serverMuted && !silentForMe(peer.id);
       track.onmute = () => recheck(peer);
       track.onunmute = () => measure(peer);

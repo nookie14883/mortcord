@@ -9,6 +9,36 @@
 #call .transmission::before {content:"";width:6px;height:6px;border-radius:50%;background:currentColor}
 #call[data-link=ready] .speaking,.valid {color:var(--positive)}
 #call[data-link=ready] .speaking::before {box-shadow:0 0 0 4px color-mix(in srgb,var(--positive) 16%,transparent)}
+#call .quality {flex:none;width:30px;height:30px;margin-inline:-5px;color:inherit;border-radius:9px}
+#call .quality:hover,#call .quality:focus-visible {background:color-mix(in srgb,currentColor 13%,transparent)}
+#call[data-link=ready] .quality.weak {color:var(--crown)}
+#dialog:has(#callHealth) {width:min(452px,94vw);padding:20px}
+#dialog:has(#callHealth) header {margin-bottom:12px}
+#callHealth {border-radius:14px;background:var(--bg);padding-inline:13px;margin-bottom:8px}
+.link-peer {display:flex;align-items:center;gap:12px;padding:14px 0;--signal:var(--accent)}
+.link-peer+.link-peer {border-top:1px solid var(--line)}
+.link-peer[data-state=ready] {--signal:var(--positive)}
+.link-peer:is([data-state=recovering],[data-state=weak]) {--signal:var(--crown)}
+.link-peer[data-state=failed] {--signal:var(--danger)}
+.link-peer.silenced {--signal:var(--soft)}
+.link-face {position:relative;display:flex}
+.link-face .avatar {width:36px}
+.link-face::after {content:"";position:absolute;bottom:-1px;right:-1px;width:9px;height:9px;border-radius:50%;background:var(--signal);border:2px solid var(--bg)}
+.link-info {flex:1;min-width:0}
+.link-info>div {display:flex;align-items:baseline;gap:7px;justify-content:space-between}
+.link-info span {flex:none;color:var(--signal);font-size:12px;font-weight:600}
+.link-info button {flex:none;justify-self:start;color:var(--accent);font-weight:600;font-size:12px;text-decoration:underline;text-underline-offset:3px}
+.link-info small {display:block;margin-top:3px;color:var(--muted);font-variant-numeric:tabular-nums;text-wrap:balance}
+@media(max-width:440px) {
+  #dialog:has(#callHealth) {padding:16px}
+  .link-peer {gap:9px;padding-block:11px}
+  .link-face .avatar {width:30px}
+  .link-info small {font-size:12px}
+}
+@media(max-width:390px) {
+  .link-info>div {display:grid;grid-template-columns:minmax(0,1fr);gap:1px}
+  .link-peer {align-items:flex-start}
+}
 #dialog:has(#micPanel) {width:min(466px,94vw);max-height:94dvh;padding:22px 24px}
 #dialog:has(#micPanel) header {margin-bottom:14px}
 #micPanel,#releasePanel {font-size:14px}

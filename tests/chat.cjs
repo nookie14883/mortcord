@@ -62,6 +62,63 @@ async function slow(p,seconds) {
   await p.keyboard.press('Escape')
   await p.locator('.topic').getByText('общий').waitFor()
 }
+async function fileTransfer(p,bytes) {
+  const card=p.locator('#messages .file-card')
+  const view=p.locator('#dialog .file-view')
+  await p.evaluate(()=>{
+    const fetch=window.fetch
+    const probe=window.transferTest={get:[],put:0,canceled:0,breaks:2,restore:()=>{window.fetch=fetch}}
+    window.fetch=(url,options)=>{
+      const body=options?.body
+      if(typeof body!=='string' || !body.startsWith('file_')) return fetch(url,options)
+      const [op,,,index]=body.split('\0')
+      if(op==='file_put') probe.put++
+      else probe.get.push(+index)
+      // Зависший первый блок и по одному обрыву после проверенного блока.
+      if(op==='file_put' || probe.get.length===1) {
+        return new Promise((resolve,reject)=>options.signal.addEventListener('abort',()=>{
+          probe.canceled++
+          reject(options.signal.reason)
+        },{once:true}))
+      }
+      if(+index===1 && probe.breaks>0) {
+        probe.breaks--
+        return Promise.reject(new TypeError('Offline'))
+      }
+      return fetch(url,options)
+    }
+  })
+  stage='Отмена отправки и скачивания сразу освобождает очередь'
+  await input(p).fill('Черновик при отмене')
+  await p.locator('#attachment').setInputFiles({name:'отмена.txt',mimeType:'text/plain',buffer:bytes})
+  await view.locator('button.primary').click()
+  await p.waitForFunction(()=>transferTest.put===1)
+  await view.locator('button.secondary').click()
+  await p.waitForFunction(()=>transferTest.canceled===1,null,{timeout:2500})
+  await card.click()
+  await p.waitForFunction(()=>transferTest.get.length===1)
+  await p.keyboard.press('Escape')
+  await p.waitForFunction(()=>transferTest.canceled===2,null,{timeout:2500})
+  assert.equal(await input(p).inputValue(),'Черновик при отмене')
+  assert.equal(await p.evaluate(()=>transferTest.put),1)
+  await input(p).fill('')
+
+  stage='Закрытие сбрасывает блоки, ручное продолжение берёт только недостающие'
+  const resume=view.getByRole('button',{name:'Продолжить'})
+  await card.click()
+  await resume.waitFor()
+  assert.equal(await view.locator('a[download]').count(),0)
+  await p.keyboard.press('Escape')
+  await card.click()
+  await resume.click()
+  const [download]=await Promise.all([p.waitForEvent('download'),view.locator('a[download]').click()])
+  const chunks=[]
+  for await(const part of await download.createReadStream()) chunks.push(part)
+  assert.ok(Buffer.concat(chunks).equals(bytes))
+  assert.deepEqual(await p.evaluate(()=>{transferTest.restore();return transferTest.get}),[0,0,1,0,1,1,2])
+  await p.keyboard.press('Escape')
+  await hidden(view)
+}
 async function scenario(browser) {
   const [a,b]=await Promise.all(['Лина','Иван'].map(name=>user(browser,name)))
   await a.click('#home [data-action=create]')
@@ -167,9 +224,11 @@ async function scenario(browser) {
   await hidden(a.locator('#search'))
 
   stage='Безопасное превью вложения'
-  await a.locator('#attachment').setInputFiles({name:'список.txt',mimeType:'text/plain',buffer:Buffer.from('Привет')})
+  const bytes=Buffer.from('Привет'.repeat(5500))
+  await a.locator('#attachment').setInputFiles({name:'список.txt',mimeType:'text/plain',buffer:bytes})
   await a.click('.file-view button.primary')
   await copy(b,b.locator('#messages .file-card'),'список.txt',true)
+  await fileTransfer(b,bytes)
   await reply(b.locator('#messages .message').filter({has:b.locator('.file-card')}))
   await b.locator('#replying').filter({hasText:'список.txt'}).waitFor()
   assert.equal((await b.locator('#replying').innerHTML()).includes('mc-file-1:'),false)

@@ -79,6 +79,7 @@ function simulate(hz) {
 
   // Сохраняем только метаданные тестового звонка, без ключей и аудиоданных.
   const send = window.fetch
+  let releaseOld, oldSeq, oldStatus
   const frame = value => typeof value==='string' && value.length>=40 && value.length<=2048 &&
     value.length%4===0 && /^[a-zA-Z0-9+/]+={0,2}$/.test(value)
   window.fetch = async (url,options) => {
@@ -102,6 +103,14 @@ function simulate(hz) {
         return frame(data) && extra===undefined ? target : 'invalid'
       })
       stats.posts.push({channel,session,seq:+seq,targets,time:performance.now(),size:packets.length})
+      if (stats.reorder) {
+        oldStatus=stats.reorder
+        stats.reorder=false
+        oldSeq=+seq
+        // The server already accepted a newer packet. Model the late packet's
+        // rejection arriving first, while the newer reply is still in flight.
+        return new Promise(resolve=>{releaseOld=()=>resolve(Response.json({error:'Поздний ответ'},{status:oldStatus}))})
+      }
       if (stats.outage>0) {
         stats.outage--
         stats.outages++
@@ -114,11 +123,22 @@ function simulate(hz) {
       }
     }
     const response = await send(url,options)
+    if (op==='voice_media' && !response.ok) stats.rejections=[+seq,response.status]
     if (response.ok && op==='voice_join') {
       const data = await response.clone().json()
       stats.joins.push({channel,session:String(data.session),v6:session==='v6' && /^04[0-9a-f]{128}$/.test(seq)})
     }
     if (response.ok && op==='voice_media') {
+      if(releaseOld && +seq>oldSeq) {
+        const release=releaseOld
+        releaseOld=null
+        stats.newer=+seq
+        if(oldStatus===403) setTimeout(release,180)
+        else {
+          release()
+          await new Promise(resolve=>setTimeout(resolve,70))
+        }
+      }
       const data = await response.clone().json()
       for (const f of data.frames) {
         stats.frames.push({from:String(f.from),seq:f.seq,valid:frame(f.data)})
@@ -246,6 +266,12 @@ async function main() {
     await Promise.all(pages.map(p=>p.evaluate(()=>{relayTest.holdIncoming=false})))
     await relayed()
     await sound()
+    await owner.locator('#call [data-action=callHealth]').click()
+    const health=owner.locator('#callHealth')
+    await health.getByText('Через сервер',{exact:true}).waitFor()
+    assert.match(await health.locator('small').innerText(),/^Ответ сервера \d+ мс$/)
+    assert.doesNotMatch(await health.innerText(),/Пинг|Джиттер|Потери/)
+    await owner.keyboard.press('Escape')
     await Promise.all(pages.map(p=>p.waitForFunction(()=>relayTest.posts.length>=8)))
     const initial = await Promise.all(pages.map(stats))
     assert.ok(initial.some(s=>s.blocked))
@@ -309,6 +335,12 @@ async function main() {
     assert.equal(repaired.filter(p=>p.size>normal*1.5).length,1)
     assert.ok(repaired.every((p,i)=>!i || p.seq===repaired[i-1].seq+1))
     await sound()
+    stage = 'Запоздалый пакет не разрывает исправный маршрут'
+    await owner.evaluate(()=>{relayTest.reorder=400})
+    await owner.waitForFunction(()=>relayTest.newer && relayTest.posts.at(-1).seq>=relayTest.newer+5,null,{timeout:3500})
+    await relayed()
+    await sound()
+    assert.equal((await stats(owner)).joins.length,1)
     stage = 'Повреждённые пакеты не воспроизводятся'
     await peer.evaluate(()=>{relayTest.corrupt=true})
     await sound(false,true)
@@ -341,6 +373,15 @@ async function main() {
     await delay(1500)
     assert.equal((await stats(peer)).posts.length,blocked)
     await peer.evaluate(()=>{relayTest.deny=false})
+    await call(peer,'retryVoice')
+    await relayed()
+    await sound(true,false)
+    stage = 'Поздний отказ в доступе останавливает передачу даже после нового ответа'
+    await peer.evaluate(()=>{relayTest.reorder=403})
+    await peer.locator('#call [data-action=retryVoice]').waitFor()
+    const stoppedAt=(await stats(peer)).posts.length
+    await delay(650)
+    assert.equal((await stats(peer)).posts.length,stoppedAt)
     await call(peer,'retryVoice')
     await relayed()
     await sound(true,false)
@@ -432,7 +473,7 @@ async function main() {
         level:document.querySelector('#listenVolume')?.value, sound:window.measure?.(),
         v6:window.relayTest?.joins.map(j=>j.v6), blocked:window.relayTest?.blocked,
         changes:window.relayTest?.fallback.length,posts:window.relayTest?.posts.length,
-        frames:window.relayTest?.frames.length
+        frames:window.relayTest?.frames.length, rejected:window.relayTest?.rejections
       })).catch(()=>null))
     }
     console.error(errors)

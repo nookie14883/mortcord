@@ -1,5 +1,5 @@
 import {icon} from './icons.js';
-import {wheelVoices} from './audio.js';
+import {volumeStep, wheelVoices} from './audio.js';
 
 // Only transform the existing playback surface. No new capture, decoder,
 // canvas copy or network request when zooming or moving around the picture.
@@ -63,32 +63,43 @@ export function viewerControls(dialog, tile, voice, move, pin) {
   }
 
   const steps = [1,1.25,1.5,2,2.5,3,4];
-  let step = 0, x = 0, y = 0, drag, timer, fittedWidth, fittedHeight;
+  let step = 0, x = 0, y = 0, drag, frame, fittedWidth, fittedHeight;
   const remote = !root.classList.contains('video-self');
-  let sample, statsTimer, fps;
+  const idleMs = 2600;
+  let timer, hideAt, sample, statsTimer, fps;
   function measure() {
-    statsTimer = null;
-    if (dialog.classList.contains('idle') || document.hidden) {
-      sample = fps = null;
-    } else {
-      const {totalVideoFrames,droppedVideoFrames} = video.getVideoPlaybackQuality();
-      const frames = totalVideoFrames - droppedVideoFrames;
-      const now = performance.now();
-      fps = sample && Math.round(1000*(frames-sample.frames)/(now-sample.now));
-      sample = {frames,now};
-      statsTimer = setTimeout(measure,1200);
-    }
+    const {totalVideoFrames,droppedVideoFrames} = video.getVideoPlaybackQuality();
+    const frames = totalVideoFrames - droppedVideoFrames;
+    const now = performance.now();
+    fps = sample && Math.round(1000*(frames-sample.frames)/(now-sample.now));
+    sample = {frames,now};
+    statsTimer = setTimeout(measure,1200);
     size();
   }
   function size() {
-    if (remote && video.videoWidth) caption.dataset.size = video.videoWidth+'×'+video.videoHeight+
-      (fps>0 ? ' · '+fps+' FPS' : '');
+    if (!remote || !video.videoWidth) return;
+    const label = video.videoWidth+'×'+video.videoHeight+(fps>0 ? ' · '+fps+' FPS' : '');
+    if (caption.dataset.size !== label) caption.dataset.size = label;
+  }
+  function sleep() {
+    clearTimeout(timer);
+    clearTimeout(statsTimer);
+    timer = statsTimer = sample = fps = null;
+    dialog.classList.add('idle');
+  }
+  function checkIdle() {
+    const wait = hideAt - performance.now();
+    if (wait > 0) timer = setTimeout(checkIdle,Math.ceil(wait));
+    else sleep();
   }
   function wake() {
+    if (document.hidden) return;
+    // Mouse movement extends a single deadline instead of creating a timer per event.
+    hideAt = performance.now()+idleMs;
+    if (timer) return;
+    timer = setTimeout(checkIdle,idleMs);
     dialog.classList.remove('idle');
-    if (remote && !statsTimer && video.getVideoPlaybackQuality) measure();
-    clearTimeout(timer);
-    timer = setTimeout(()=>dialog.classList.add('idle'),2600);
+    if (remote && video.getVideoPlaybackQuality) measure();
   }
   function position() {
     const w = view.clientWidth, h = view.clientHeight;
@@ -132,8 +143,10 @@ export function viewerControls(dialog, tile, voice, move, pin) {
     wake();
   }
   listen(view,'wheel',e=>{
+    // Match the headphones' trackpad threshold, using only the direction here.
+    const direction = Math.sign(volumeStep(e,view));
     e.preventDefault();
-    if (e.deltaY) zoom(-Math.sign(e.deltaY),e);
+    if (direction) zoom(direction,e);
   });
   listen(audio,'wheel',e=>{
     wheelVoices(e,voice);
@@ -144,14 +157,26 @@ export function viewerControls(dialog, tile, voice, move, pin) {
     drag = {id:e.pointerId,x:e.clientX-x,y:e.clientY-y};
     view.setPointerCapture(e.pointerId);
   });
-  listen(view,'lostpointercapture',()=>{ drag = null; });
+  listen(view,'lostpointercapture',()=>{
+    drag = null;
+    if (frame) {
+      cancelAnimationFrame(frame);
+      frame = null;
+      position();
+    }
+  });
   listen(view,'pointermove',e=>{
     if (drag?.id !== e.pointerId) return;
     x = e.clientX-drag.x;
     y = e.clientY-drag.y;
-    position();
+    if (!frame) frame = requestAnimationFrame(()=>{ frame = null; position(); });
   });
-  listen(view,'click',()=>{ if (!step && !compact()) dialog.close(); });
+  // A single click wakes the controls. Keyboard activation zooms about the centre.
+  listen(view,'click',e=>{
+    if (!e.detail) zoom(step ? -step : steps.indexOf(2));
+  });
+  listen(view,'dblclick',e=>zoom(step ? -step : steps.indexOf(2),e));
+  listen(document,'visibilitychange',()=>document.hidden ? sleep() : wake());
   listen(dialog,'pointermove',wake);
   listen(dialog,'pointerdown',wake);
   listen(dialog,'keydown',e=>{
@@ -178,6 +203,7 @@ export function viewerControls(dialog, tile, voice, move, pin) {
     sync,
     navigation(count) { previous.hidden = next.hidden = count < 2; },
     destroy() {
+      cancelAnimationFrame(frame);
       clearTimeout(timer);
       clearTimeout(statsTimer);
       events.abort();

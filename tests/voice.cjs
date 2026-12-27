@@ -335,6 +335,19 @@ async function checkListenerVolume(owner,peer) {
   await owner.locator('#actions .listen-reset').click()
   await owner.waitForFunction(r=>level()>r*.9 && level()<r*1.1,normal)
   assert.equal(await level.inputValue(),'100')
+    await level.fill('65')
+    await muted.click()
+    await owner.waitForFunction(()=>level()===0)
+    await owner.keyboard.press('Escape')
+    await owner.locator('#call [data-action=callHealth]').click()
+    await owner.locator('#callHealth [data-action=restoreListener]').click()
+    await owner.waitForFunction(r=>level()>r*.57 && level()<r*.73,normal)
+    assert.equal(await owner.evaluate(()=>voiceStatuses.length),reports)
+    assert.equal(await owner.isVisible('#callHealth [data-action=restoreListener]'),false)
+    await owner.keyboard.press('Escape')
+    await listener.click({button:'right'})
+    assert.equal(await level.inputValue(),'65')
+    await owner.locator('#actions .listen-reset').click()
   await owner.keyboard.press('Escape')
 }
 
@@ -860,6 +873,7 @@ async function main() {
     await owner.waitForFunction(() => !window.denyNext)
     await owner.locator('#call [data-action=reconnectMic]').waitFor()
     await link(owner,'waiting')
+    assert.equal(await owner.locator('#call [data-action=callHealth]').count(),0)
     await checkCues(owner,'join')
     const otherTab = await open(first)
     await owner.evaluate(()=>{window.dropSignal=true})
@@ -889,6 +903,31 @@ async function main() {
     for (const page of [owner,peer]) assert.equal(await page.evaluate(()=>window.hasMix),true)
     assert.equal(await owner.evaluate(()=>descriptions),2,'Одна повторная доставка предложения')
     assert.equal(await peer.evaluate(()=>descriptions),1)
+    const health=owner.locator('#callHealth')
+    await owner.getByRole('button',{name:'Качество связи'}).click()
+    await health.getByText('Борис',{exact:true}).waitFor()
+    await health.getByText('Напрямую',{exact:true}).waitFor()
+    await health.locator('small').filter({hasText:'Потери'}).waitFor()
+    // A changed measurement must not replace active controls or the focused dialog.
+    await owner.evaluate(()=>{
+      window.controlsBefore=document.querySelector('#call .controls')
+      const read=call.getStats.bind(call)
+      call.getStats=async (...args)=>{
+        const rows=new Map(await read(...args))
+        for(const [key,row] of rows) {
+          if(row.type==='inbound-rtp' && row.kind==='audio') rows.set(key,{...row,jitter:.077})
+          if(row.type==='candidate-pair') rows.set(key,{...row,currentRoundTripTime:.128})
+        }
+        return rows
+      }
+    })
+    await health.locator('[data-state=weak] small').filter({hasText:'Джиттер 77 мс'}).waitFor()
+    assert.match(await health.locator('small').innerText(),/Пинг 128 мс/)
+    assert.ok(await owner.evaluate(()=>{
+      delete call.getStats
+      return controlsBefore===document.querySelector('#call .controls') &&
+        !!document.querySelector('#call .quality.weak') && document.querySelector('#dialog').contains(document.activeElement)
+    }))
     const interrupted = await owner.evaluate(()=>{
       window.beforeDrop=window.call
       call.interrupted=true
@@ -897,12 +936,15 @@ async function main() {
     })
     assert.equal(interrupted,'recovering','В момент обрыва статус должен сразу смениться')
     await owner.locator('#call .relay-status').filter({hasText:'Восстанавливаем'}).waitFor()
+    assert.equal(await health.locator('[data-state=recovering] small').innerText(),'Напрямую')
     await owner.evaluate(()=>{
       call.interrupted=false
       call.dispatchEvent(new Event('connectionstatechange'))
     })
     await waitForAudio(owner)
     await link(owner,'ready')
+    await health.locator('[data-state=ready] small').filter({hasText:'Потери'}).waitFor()
+    await owner.keyboard.press('Escape')
     assert.equal(await owner.evaluate(()=>call===beforeDrop && descriptions===2),true)
     for (const page of [owner,peer]) {
       assert.equal(await page.evaluate(() => window.call.getConfiguration().iceServers.length), 0)
@@ -988,10 +1030,13 @@ async function main() {
     await click(peer, 'deafen')
     await peer.waitForFunction(()=>window.remoteGain.value===0 && window.level()===0)
     await silent(owner,'Отключение звука не выключило микрофон')
+    await owner.locator('#call [data-action=callHealth]').click()
+    await health.getByText('Микрофон выключен').waitFor()
     await room(peer, 'Переговорная').click()
     await owner.waitForFunction(() => window.call.connectionState === 'closed')
     await peer.locator('[data-action=voice][aria-current=true]').filter({hasText:'Переговорная'}).waitFor()
     await Promise.all(clients.map(p=>link(p,'waiting')))
+    await health.waitFor({state:'detached'})
     await checkCues(peer,'mute','unmute','deafen')
     await checkCues(owner,'peerOut')
     await click(peer, 'deafen')

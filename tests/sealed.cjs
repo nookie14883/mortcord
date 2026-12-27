@@ -146,7 +146,8 @@ async function attachments() {
   }
 
   const dialog=new EventTarget()
-  let elements,text,chunks,cancel,unavailable
+  let elements,text,chunks,cancel,unavailable,failLast
+  const reads=[]
   const element=()=>({
     removeAttribute(name){delete this[name]},
     setAttribute(name,value){this[name]=value},
@@ -180,7 +181,11 @@ async function attachments() {
       }
       else if(cancel) dialog.close()
       else if(unavailable) throw Error('Нет связи')
-      else return {chunk:chunks[index]}
+      else {
+        reads.push(index)
+        if(index===1 && failLast) throw Object.assign(Error('Загрузка недоступна'),{status:failLast})
+        return {chunk:chunks[index]}
+      }
     }
   })
   async function check(name,bytes,preview) {
@@ -254,6 +259,22 @@ async function attachments() {
   assert.equal(elements.a.download,'архив.zip')
   assert.equal(elements.progress.value,32769)
   dialog.close()
+    // Потеря прав после обрыва не должна оставлять кнопку докачки или ссылку на файл.
+    reads.length=0
+    failLast=503
+    await files.open({text})
+    assert.equal(elements.button.textContent,'Продолжить')
+    failLast=403
+    await elements.button.onclick()
+    assert.equal(elements.button.hidden,true)
+    assert.equal(elements.button.onclick,null)
+    assert.equal(elements.a,undefined)
+    dialog.close()
+    failLast=0
+    await files.open({text})
+    assert.deepEqual(reads,[0,1,1,0,1])
+    assert.equal(elements.a.download,'архив.zip')
+    dialog.close()
   chunks[1]=chunks[0]
   await files.open({text})
   assert.match(elements['[role=alert]'].textContent,/Не удалось проверить файл/)

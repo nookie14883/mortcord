@@ -112,12 +112,13 @@ export function fileCard(m,meta,escape) {
 
 // Каждый файл получает новый случайный ключ. Номер блока уникален внутри файла.
 // Ключ и имя передаются только внутри обычного сообщения, зашифрованного в бете.
-async function transfer(api,network,channel,meta,file,active,progress) {
+async function transfer(api,network,channel,meta,file,pieces,active,progress) {
   const {id,size}=meta
   const key=await crypto.subtle.importKey('raw',decode(meta.key,32),'AES-GCM',false,[file?'encrypt':'decrypt'])
-  const pieces=[]
   const context=new TextEncoder().encode(`mortcord/file/1/${channel}/${id}/${size}`)
-  for(let offset=0;offset<size;offset+=step) {
+  // Продолжать можно только скачивание в том же окне. В массив попадают
+  // только целые блоки после проверки, отправка всегда начинается с нуля.
+  for(let offset=pieces.length*step;offset<size;offset+=step) {
     const index=offset/step
     const iv=new Uint8Array(12)
     new DataView(iv.buffer).setUint32(8,index)
@@ -137,6 +138,7 @@ async function transfer(api,network,channel,meta,file,active,progress) {
       if(!active()) return
       try {
         const bytes=await crypto.subtle.decrypt(params,key,decode(response?.chunk,end-offset+16))
+        if(!active()) return
         if(bytes.byteLength!==end-offset) throw new Error()
         pieces.push(bytes)
       } catch {throw new Error(invalid)}
@@ -147,7 +149,6 @@ async function transfer(api,network,channel,meta,file,active,progress) {
     const wait=50-(performance.now()-start)
     if(network && end<size && wait>0) await new Promise(resolve=>setTimeout(resolve,wait))
   }
-  return pieces
 }
 
 // WebView2 обычно принимает только PNG. Используем уже загруженный кадр,
@@ -166,8 +167,11 @@ async function asPng(image) {
   } finally {canvas.width=canvas.height=0}
 }
 
-export function fileControls({api,modal,dialog,notify,network,current,destination,send}) {
-  let url,view,previewButton,copyImage,copyTimer
+export function fileControls({api,request=(op,args)=>api(op,...args),modal,dialog,notify,network,current,destination,send}) {
+  let url,view,previewButton,copyImage,copyTimer,controller
+  // Окно может сменить содержимое без события close.
+  const cleanup=()=>{if(!dialog.open || !view?.isConnected) release()}
+  const observer=globalThis.MutationObserver && new MutationObserver(cleanup)
   function expand(on) {
     previewButton.setAttribute('aria-expanded',String(on))
     previewButton.title=on?'Уменьшить изображение (Esc)':'Увеличить изображение'
@@ -187,6 +191,10 @@ export function fileControls({api,modal,dialog,notify,network,current,destinatio
     if(e.isTrusted && !e.repeat) copyImage()
   })
   function release() {
+    observer?.disconnect()
+    controller?.abort()
+    controller=null
+    if(previewButton) previewButton.onclick=null
     previewButton=null
     copyImage=null
     clearTimeout(copyTimer)
@@ -204,7 +212,7 @@ export function fileControls({api,modal,dialog,notify,network,current,destinatio
     if(url) URL.revokeObjectURL(url)
     url=null
   }
-  dialog.addEventListener('close',()=>{if(!dialog.open || !view?.isConnected) release()})
+  dialog.addEventListener('close',cleanup)
   globalThis.addEventListener?.('pagehide',()=>{
     if(view?.isConnected && dialog.open) dialog.close()
     release()
@@ -234,6 +242,12 @@ export function fileControls({api,modal,dialog,notify,network,current,destinatio
       </div></section>`)
     const box=dialog.querySelector('.file-view')
     view=box
+    observer?.observe(dialog,{childList:true,attributeFilter:['open']})
+    controller=new AbortController()
+    const {signal}=controller
+    const block=(op,...args)=>request(op,args,signal)
+    const data=[]
+    signal.addEventListener('abort',()=>{data.length=0},{once:true})
     box.querySelector('strong').textContent=meta.name
     if(upload) box.querySelector('bdi').textContent=destination()
     const button=box.querySelector('button.primary')
@@ -243,7 +257,7 @@ export function fileControls({api,modal,dialog,notify,network,current,destinatio
     const label=box.querySelector('.file-status span')
     const alert=box.querySelector('[role=alert]')
     const progress=box.querySelector('progress')
-    const active=()=>dialog.open && view===box && box.isConnected && channel===current()
+    const active=()=>!signal.aborted && dialog.open && view===box && box.isConnected && channel===current()
     function preview(blob) {
       url=URL.createObjectURL(blob)
       const image=new Image()
@@ -309,11 +323,12 @@ export function fileControls({api,modal,dialog,notify,network,current,destinatio
       button.onclick=null
       alert.textContent=''
       status.hidden=false
-      update(0)
+      update(data.length*step)
       try {
-        const data=await transfer(api,network(),channel,meta,file,active,update)
+        await transfer(block,network(),channel,meta,file,data,active,update)
         if(!active()) return
         if(upload) {
+          // Отмена блоков не затрагивает уже начатую публикацию сообщения.
           label.textContent='Публикация в чате…'
           cancel.hidden=true
           await send(channel,prefix+JSON.stringify(meta))
@@ -337,12 +352,13 @@ export function fileControls({api,modal,dialog,notify,network,current,destinatio
         actions.append(link)
       } catch(error) {
         if(!active()) return
-        alert.textContent=error instanceof TypeError || error.name==='TimeoutError'?
-          'Связь прервалась. Проверьте подключение к интернету.':error.message
+        const interrupted=error instanceof TypeError || error.name==='TimeoutError'
+        if(!interrupted && error.status!==429 && !(error.status>=500 && error.status<600)) data.length=0
+        alert.textContent=interrupted?'Связь прервалась. Проверьте подключение к интернету.':error.message
         cancel.hidden=false
         cancel.textContent='Закрыть'
-        if(!upload && error.message!==invalid) {
-          button.textContent='Повторить'
+        if(!upload && error.message!==invalid && ![401,403,404,410].includes(error.status)) {
+          button.textContent=data.length?'Продолжить':'Повторить'
           button.hidden=false
           button.onclick=run
         }

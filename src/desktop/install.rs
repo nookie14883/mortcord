@@ -106,13 +106,18 @@ pub(super) fn open_locked(path: &Path) -> io::Result<File> {
 }
 
 fn locked_copy(path: &Path, expected: &[u8]) -> io::Result<File> {
-    let file = open_locked(path)?;
-    let mut actual = Vec::new();
-    (&file)
-        .take(expected.len() as u64 + 1)
-        .read_to_end(&mut actual)?;
-    if actual != expected {
+    let mut file = open_locked(path)?;
+    if file.metadata()?.len() != expected.len() as u64 {
         return Err(io::ErrorKind::InvalidData.into());
+    }
+    // Проверенный EXE уже в памяти. Сверяем файл под блокировкой без второй копии.
+    let mut buffer = [0; 32 * 1024];
+    for part in expected.chunks(buffer.len()) {
+        let chunk = &mut buffer[..part.len()];
+        file.read_exact(chunk)?;
+        if chunk != part {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
     }
     Ok(file)
 }
@@ -218,6 +223,25 @@ mod tests {
             other[index] = value;
             assert!(!x64(&other));
         }
+    }
+
+    #[test]
+    fn locked_copy_checks_length_and_partial_last_block() {
+        let dir = test_dir("blocks");
+        let path = dir.join("synthetic.part");
+        let mut bytes = vec![0x5a; 64 * 1024 + 3];
+        fs::write(&path, &bytes).unwrap();
+        drop(locked_copy(&path, &bytes).unwrap());
+        for index in [0, 32 * 1024 - 1, 32 * 1024, bytes.len() - 1] {
+            bytes[index] ^= 1;
+            assert!(locked_copy(&path, &bytes).is_err());
+            bytes[index] ^= 1;
+        }
+        assert!(locked_copy(&path, &bytes[1..]).is_err());
+        bytes.push(0x5a);
+        assert!(locked_copy(&path, &bytes).is_err());
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 
     #[test]

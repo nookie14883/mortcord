@@ -75,14 +75,18 @@ const roles=roleControls({dialog,modal,avatar,escape,api,refresh,notify,cards,
   context:()=>({server,users,me:rights?.member,
     inVoice:id=>state.voice.members.some(p=>p.id===id && server.channels.some(c=>c.id===p.channel))})
 })
-const files=fileControls({api,modal,dialog,notify,network,current:()=>channel?.id,
+const files=fileControls({api,request:requestApi,modal,dialog,notify,network,current:()=>channel?.id,
   destination:()=>channel.name+' · '+server.name,
   send:postMessageToChat
 })
 const listenerAvatar='#channels .listener .avatar'
+voice.onQualityChange=syncCallHealth
 voice.onVolumeChange=id=>{
   if(!id) renderCall()
-  else if(server) renderChannels()
+  else if(server) {
+    renderChannels()
+    syncCallHealth()
+  }
 }
 voice.onSpeakingChange=(id,speaking)=>{
   for(const node of document.querySelectorAll(`${listenerAvatar}[data-user-id="${id}"]`))
@@ -126,13 +130,19 @@ async function sha256(value) {
   return Array.from(new Uint8Array(hash),b=>b.toString(16).padStart(2,'0')).join('')
 }
 function api(op,...args) {
+  return requestApi(op,args)
+}
+function requestApi(op,args,signal) {
   async function request() {
+    signal?.throwIfAborted()
     if(args.some(v=>String(v).includes('\0'))) throw new Error('В поле есть недопустимый символ.')
     if(ring && op==='state' && snapshot) args.push('if-'+snapshot.hash)
+    const deadline=AbortSignal.timeout(7000)
     const response = await fetch(client.api, {
       redirect:'error', credentials:'omit', referrerPolicy:'no-referrer',
       method:'POST', headers:{'X-Mortcord':profile.token},
-      body:[op,...args].join('\0'), keepalive:op==='voice_leave', signal:AbortSignal.timeout(7000)
+      body:[op,...args].join('\0'), keepalive:op==='voice_leave',
+      signal:signal && AbortSignal.any?AbortSignal.any([signal,deadline]):deadline
     })
     if(!response.ok) {
       let reason
@@ -296,6 +306,67 @@ async function leaveCall() {
   await voice.leave()
   await refresh()
 }
+
+const linkLabels={checking:'Проверяем звук…',waiting:'Ждём звук…',recovering:'Восстанавливаем…',failed:'Нет связи'}
+const weakLink=p=>p.lossPercent>3 || p.jitterMs>60 || p.roundTripMs>250 || p.serverMs>250
+function connectionText(p) {
+  const route=p.relay?'Через сервер':'Напрямую'
+  if(p.state!=='ready') return {label:linkLabels[p.state],detail:route}
+  const metrics=[]
+  if(p.roundTripMs!=null) metrics.push('Пинг '+p.roundTripMs+' мс')
+  if(p.serverMs!=null) metrics.push('Ответ сервера '+p.serverMs+' мс')
+  if(p.jitterMs!=null) metrics.push('Джиттер '+p.jitterMs+' мс')
+  if(p.lossPercent!=null) metrics.push('Потери '+String(p.lossPercent).replace('.',',')+' %')
+  const label=p.mutedHere?'Звук выключен у вас':p.mutedThere?'Микрофон выключен':
+    weakLink(p)?'Нестабильно':route
+  return {label,detail:metrics.join(' · ') || (label===route?'На связи':route)}
+}
+// Only change the indicator and the visible readings. Network samples must
+// not recreate the microphone, screen share or hang-up buttons under the pointer.
+function syncCallHealth() {
+  const button=$('#call [data-action=callHealth]')
+  const panel=dialog.open && dialog.querySelector('#callHealth')
+  if(panel && (!button || panel.dataset.session!==String(voice.session))) dialog.close()
+  if(!button) return
+  const peers=voice.connections
+  const ready=peers.filter(p=>p.state==='ready')
+  button.classList.toggle('weak',peers.some(weakLink))
+  const single=peers.length===1 && connectionText(peers[0])
+  const hint=single ? single.label+' · '+single.detail : `На связи ${ready.length} из ${peers.length}`
+  const title='Качество связи · '+hint
+  if(button.title!==title) button.title=title
+  if(!panel || !dialog.open) return
+  const ids=peers.map(p=>p.id).join(',')
+  if(panel.dataset.ids!==ids) {
+    panel.dataset.ids=ids
+    panel.innerHTML=peers.map(p=>`<div class="link-peer" role="listitem" data-id="${p.id}">
+      <div class="link-face"></div><div class="link-info"><div><strong class="cut"></strong><span></span>
+      <button data-action="restoreListener" data-id="${p.id}" hidden>Вернуть звук</button></div>
+      <small></small></div></div>`).join('')
+  }
+  for(const [index,p] of peers.entries()) {
+    const row=panel.children[index], user=users?.get(p.id), name=row.querySelector('strong')
+    if(name.textContent!==(user?.name || 'Участник') || row.picture!==user?.avatar) {
+      name.title=name.textContent=user?.name || 'Участник'
+      row.picture=user?.avatar
+      const face=row.firstElementChild
+      face.innerHTML=user?avatar(p.id):icon('volume')
+      paintAvatars(face)
+    }
+    const {label,detail}=connectionText(p)
+    const status=row.querySelector('.link-info span'), metrics=row.querySelector('small')
+    const restore=row.querySelector('button')
+    const personal=!voice.deafened && voice.volume(0)>0 && voice.volume(p.id)===0
+    status.hidden=personal
+    restore.hidden=!personal
+    if(personal) restore.title=`Вернуть звук · ${name.textContent} · ${voice.previousVolume(p.id)} %`
+    if(status.textContent!==label) status.textContent=label
+    if(metrics.textContent!==detail) metrics.textContent=detail
+    row.classList.toggle('silenced',p.state==='ready' && !!(p.mutedHere || p.mutedThere))
+    const tone=weakLink(p)?'weak':p.state
+    if(row.dataset.state!==tone) row.dataset.state=tone
+  }
+}
 let lastStatus
 function renderCall() {
   syncTray()
@@ -307,7 +378,7 @@ function renderCall() {
   const origin=voice.channelId && state.servers.find(s=>s.channels.some(c=>c.id===voice.channelId))
   const room=origin?.channels?.find(c=>c.id===voice.channelId)
   const active = voice.connecting || room
-  const q=link==='ready' && voice.quality
+  const showHealth=room && !['idle','joining','waiting'].includes(link)
   const retry=voice.retry
   const notice=link==='waiting'?'Ждём собеседника':
     link==='joining' && room?'Подключение…':
@@ -338,7 +409,7 @@ function renderCall() {
   put('#call',active?`<div class="call-name">${icon('volume',18)}${back?
     `<button data-action="returnCall" title="${title}" aria-label="${title}"><strong class="cut">${escape(room.name)}</strong>${icon('right',15)}</button>`:
     `<strong class="cut">${voice.connecting?'Подключение…':escape(room.name)}</strong>`}
-    ${q?`<span class="quality ${q.lossPercent>3||q.jitterMs>60?'weak':''}" title="Джиттер ${q.jitterMs} мс · Потери ${q.lossPercent}%">${icon('bars',16)}</span>`:''}
+    ${showHealth?`<button class="quality" data-action="callHealth" aria-label="Качество связи" aria-haspopup="dialog">${icon('bars',18)}</button>`:''}
     ${btn('leave','phone','Отключиться','','end')}</div>
     ${retry?`<button class="relay-status retry" data-action="retryVoice">${escape(notice)} · Повторить</button>`:
       notice?`<span class="relay-status" role="status">${escape(notice)}</span>`:''}
@@ -346,6 +417,7 @@ function renderCall() {
     ${room?`<div class="transmission" id="transmission"></div><div class="controls">
     ${mic}${phones}
     ${state.voice.video?share('screen','Показать экран','Остановить показ')+share('camera','Включить камеру','Выключить камеру'):''}</div>`:''}`:'')
+  syncCallHealth()
   audio.sync()
 }
 const resources=()=>`<div class="resources">
@@ -605,6 +677,7 @@ async function refresh() {
     if(state.me) voice.update(state.me,state.voice)
     else if(voice.session || voice.connecting) voice.leave(true)
     if(changed) render()
+    else if(voice.session && voice.relayActive) syncCallHealth()
     if(changed) peek.sync()
     if(changed) updatePreview()
     cards.presence()
@@ -876,6 +949,12 @@ async function action(button) {
       break
     case 'channel': manage.channel(0,id==='voice'?'voice':'text',false,n||0); break
     case 'profile': cards.edit(); break
+    case 'callHealth':
+      if(!voice.session || !voice.connections.length) break
+      modal('Качество связи',`<div id="callHealth" data-session="${voice.session}" role="list"></div>`+
+        option('audio','headphones','Микрофон и звук'))
+      syncCallHealth()
+      break
     case 'audio': audio.show(); break
     case 'updates': updates.show(); break
     case 'dismissUpdate': updates.dismiss(); break
@@ -950,6 +1029,13 @@ async function action(button) {
       break
     case 'reconnectMic': audio.show();break
     case 'restoreVoices': voice.setVolume(0,voice.previousVolume(0),true);break
+    case 'restoreListener':
+      if(button.closest('#callHealth')?.dataset.session===String(voice.session) &&
+          !voice.deafened && voice.volume(0) && voice.volume(n)===0 && voice.connections.some(p=>p.id===n)) {
+        voice.setVolume(n,voice.previousVolume(n),true)
+        dialog.querySelector('[data-action=close]')?.focus({preventScroll:true})
+      }
+      break
     case 'mute': voice.toggleMute(); break
     case 'camera':
     case 'screen':

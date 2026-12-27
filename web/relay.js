@@ -88,7 +88,7 @@ export function createRelay({session, channel, privateKey, context, stream, exch
   const track = stream.getAudioTracks()[0];
   let encoder, controller, sequence = 0, pending = 0, failures = 0, resume = 0;
   let nextTick = 0, closed = false, healthy = false;
-  let settled = 0, lastReply = 0, started = 0, rejected;
+  let settled = 0, lastReply = 0, started = 0, rejected, responseMs;
   let repair, nextRepair = 0;
 
   function stop() {
@@ -98,6 +98,7 @@ export function createRelay({session, channel, privateKey, context, stream, exch
     repair = null;
     rejected = null;
     lastReply = 0;
+    responseMs = undefined;
     healthy = false;
     pending = failures = resume = nextTick = 0;
   }
@@ -111,6 +112,7 @@ export function createRelay({session, channel, privateKey, context, stream, exch
   function offline() {
     const changed = healthy;
     healthy = false;
+    responseMs = undefined;
     settled = sequence;
     repair = null;
     for (const route of routes.values()) {
@@ -133,6 +135,9 @@ export function createRelay({session, channel, privateKey, context, stream, exch
 
   function confirm() {
     if (!rejected) return checkProgress(performance.now());
+    // At most two already issued requests can still confirm a newer packet.
+    // No new requests are sent until the rejection has been reconciled.
+    if (pending) return;
     // A listener can leave between a snapshot and an outgoing batch. The
     // server rejects the entire batch. Never repeat a rejected operation.
     const changed = rejected.some(route => !routes.has(route.to));
@@ -190,9 +195,17 @@ export function createRelay({session, channel, privateKey, context, stream, exch
       }));
       if (signal.aborted || rejected) return;
       const body = sending() && performance.now() - now < 200 ? packets.filter(Boolean).join(',') : '';
+      const requestStart = performance.now();
       const reply = await exchange(channel, session, seq, body, signal);
-      if (signal.aborted || rejected) return;
+      if (signal.aborted) return;
       if (!Array.isArray(reply?.frames) || reply.frames.length > 35) throw new Error();
+      if (rejected) {
+        // A late packet is refused if the server saw a higher sequence first.
+        // Only a newer success on these same routes supersedes that refusal.
+        if (seq <= settled || !rejected.every(route => body && targets.includes(route) &&
+            routes.get(route.to) === route)) return;
+        rejected = null;
+      }
       let changed = false;
       if (body) for (const route of targets) {
         if (!route.sent && seq > route.ignoreThrough && routes.get(route.to) === route) {
@@ -201,6 +214,9 @@ export function createRelay({session, channel, privateKey, context, stream, exch
         }
       }
       if (seq > settled) {
+        // Time to the relay and back, never an estimate of the other listener's latency.
+        const elapsed = performance.now() - requestStart;
+        responseMs = responseMs === undefined ? elapsed : .8 * responseMs + .2 * elapsed;
         settled = seq;
         failures = resume = 0;
         changed ||= !healthy;
@@ -224,7 +240,9 @@ export function createRelay({session, channel, privateKey, context, stream, exch
         await receive(frame, seq);
       }
     } catch (error) {
-      if (signal.aborted || rejected || seq <= settled) return;
+      if (signal.aborted) return;
+      if (error?.status === 401 || error?.status === 403) return interrupt(false);
+      if (rejected || seq <= settled) return;
       settled = seq;
       if (!temporary(error)) {
         if (error?.status === 400) {
@@ -300,6 +318,7 @@ export function createRelay({session, channel, privateKey, context, stream, exch
 
   return {
     add, confirm, get healthy() { return healthy; },
+    get responseMs() { return healthy && responseMs !== undefined ? Math.round(responseMs) : undefined; },
     close() {
       closed = true;
       for (const route of routes.values()) {

@@ -210,7 +210,7 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
       tile.dialog = dialog;
       tile.root.before(marker);
       dialog.setAttribute('aria-label',tile.caption.textContent);
-      tile.view.title = 'Масштаб колёсиком · Свернуть (Esc)';
+      tile.view.title = 'Двойной щелчок или Enter — 2× / 100% · Колесо — масштаб · Esc — свернуть';
       dialog.append(tile.root);
       controls = focused = viewerControls(dialog,tile,context().voice,move,host && pin);
       controls.sync();

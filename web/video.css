@@ -89,7 +89,7 @@ dialog.video-focus {
   overflow:hidden;
 }
 .video-focus .video-tile {width:100%;height:100%;border-radius:0}
-.video-focus .video-view {cursor:zoom-out;border-radius:0;touch-action:none;user-select:none}
+.video-focus .video-view {cursor:zoom-in;border-radius:0;touch-action:none;user-select:none}
 .video-focus .video-view:active {scale:1;opacity:1}
 .video-focus .video-view.zoomed {cursor:grab}
 .video-focus .video-view.zoomed:active {cursor:grabbing}
@@ -135,7 +135,6 @@ dialog.video-focus {
 .view-tools button:disabled {opacity:.42}
 .view-tools button:enabled:hover {background:#ffffff24;color:white}
 .view-tools .view-mini[aria-pressed=true] {background:#bcaaff;color:#1b1234}
-.video-focus.compact:not(.idle) .video-view:not(.zoomed) {cursor:default}
 .video-focus :is(.view-left,.view-right,.view-close):hover {background:#383849;color:white}
 .video-focus :is(.view-tools,.view-close,.view-left,.view-right,.video-caption) {transition:opacity .15s}
 .video-focus.idle .video-view {cursor:none}
