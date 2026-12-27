@@ -96,6 +96,7 @@ if (typeof registerProcessor === 'function') {
       this.power = new Float32Array(n/2 + 1);
       this.gain = new Float32Array(n/2 + 1);
       this.reference = new Float32Array(n/2 + 1);
+      this.keys = new Float32Array(n/2 + 1);
     }
 
     reset() {
@@ -106,6 +107,10 @@ if (typeof registerProcessor === 'function') {
       this.power.fill(0);
       this.gain.fill(1);
       this.reference.fill(0);
+      this.keys.fill(0);
+      this.hits = this.keyStrength = 0;
+      this.ambient = -100;
+      this.keyAge = sampleRate;
       this.impact = 0;
       this.shake = 0;
     }
@@ -133,8 +138,44 @@ if (typeof registerProcessor === 'function') {
       }
     }
 
+    // Learn the recurring resonances of isolated keystrokes, before the
+    // time-domain smoother changes them. Reuse the FFT and keep only power
+    // relative to the attack level. Reset on mute or after a long pause.
+    trackKey(delay, position, duration, level, isolated) {
+      if (isolated) {
+        const {size, real, imag, keys} = this;
+        const width = Math.min(duration, size);
+        real.fill(0);
+        imag.fill(0);
+        for (let j=0; j<width; j++) {
+          const x = delay[(position + delay.length - width + j) % delay.length];
+          real[j] = x * Math.min(1, (width-j) / (sampleRate * .003));
+        }
+        this.fft(-1);
+        this.hits = Math.min(8, this.hits + 1);
+        this.lastKey = currentTime;
+        for (let i=0; i<keys.length; i++) {
+          const p = (real[i] * real[i] + imag[i] * imag[i]) / level;
+          keys[i] += (p - keys[i]) / this.hits;
+        }
+      }
+      if (this.hits >= 3) {
+        // Time of the next analysis window's centre relative to the strike.
+        this.keyAge = duration - delay.length + this.size - this.position % (this.size/2);
+        this.keyStrength = level;
+      }
+    }
+
     process(learn) {
       const {size, position, input, output, real, imag, floor, power, gain} = this;
+      if (this.hits && currentTime - this.lastKey > 12) {
+        this.hits = 0;
+        this.keys.fill(0);
+      }
+      const t = this.keyAge / sampleRate;
+      const key = t < -.010 || t > .04 ? 0 : this.keyStrength *
+        (t < .006 ? (t+.010)/.016 : Math.exp(-150*(t-.006)));
+      this.keyAge += size / 2;
       let energy = 0;
       for (let i = 0; i < size; i++) {
         const value = input[(i + position) & (size - 1)] * this.window[i];
@@ -150,6 +191,9 @@ if (typeof registerProcessor === 'function') {
       }
       imag.fill(0);
       this.fft(-1);
+      // Repeated clicks may leave no full 80 ms gap for the room estimate.
+      // Use quiet windows between them only while speech is inactive.
+      if (!learn && this.ambient > -100 && db(energy * 2 / size) < this.ambient) learn = true;
       const impact = Math.min(1, this.impact / (sampleRate * .026));
       // Learn stationary background between phrases. Keep some ambience
       // below the floor to avoid isolated, metallic-sounding spectral holes.
@@ -169,7 +213,14 @@ if (typeof registerProcessor === 'function') {
         if (impact) {
           const cap = this.reference[i] * 2.5 + floor[i] + 1e-8;
           if (p > cap) gain[i] *= 1 - impact * (1 - Math.sqrt(cap / p));
-        } else this.reference[i] += .45 * (p - this.reference[i]);
+        }
+        // Preserve the fundamental and previously present harmonics.
+        // Subtract only peaks above the broadband power of a flat impulse.
+        if (key && i * sampleRate / size > 230) {
+          const estimate = key * Math.max(0, this.keys[i] - size);
+          gain[i] *= Math.max(.22, 1 - estimate / (p + 0.7 * this.reference[i] + 1e-10));
+        }
+        if (!impact) this.reference[i] += .45 * (p - this.reference[i]);
       }
       this.impact = Math.max(0, this.impact - size / 2);
       if (this.shake > sampleRate*.28) {
@@ -340,8 +391,32 @@ if (typeof registerProcessor === 'function') {
       // Allow for a running fan in the gap after a word. Never use a loud
       // room estimate to mask a consonant or the following voiced segment.
       const gap = !this.voiced && !this.hiss && previous < 6e-5 && db(previous) < this.floor + 3;
-      const isolated = decaying && !period && previous < this.strike * (gap ? .1 : .05) &&
+      // When a key lands on the first consonant, check that the preceding
+      // 10 ms actually carried bright speech, not a decaying keyboard tone.
+      let leading = false;
+      if (!this.hold && decaying && !period && this.filter.hits >= 3 &&
+          db(previous) > this.floor + 6 && previous < this.strike * .05) {
+        let earlier = 0, treble = 0;
+        for (let i=1; i<=10*fade; i++) {
+          const x = delay[(start+size-i)%size];
+          if (i > 5*fade) earlier += x*x;
+          treble += (x - delay[(start+size-i-1)%size]) ** 2;
+        }
+        earlier /= 5 * fade;
+        treble *= (sampleRate / 48000) ** 2 / (10*fade);
+        leading = db(earlier) > this.floor + 3 && db(treble) > this.trebleFloor + 2 &&
+          treble > .035 * (previous + earlier) && treble < .5 * (previous + earlier);
+      }
+      if (leading) {
+        this.peak = db(previous);
+        this.protect = sampleRate * .04;
+        this.candidate += 5 * fade;
+      }
+      const isolated = decaying && !period && !leading && previous < this.strike * (gap ? .1 : .05) &&
         (!this.hold || gap || previous < 1e-5);
+      if (!period && this.burst > 1e-5 && high < this.burst*.1) {
+        this.filter.trackKey(delay, position, duration, this.burst, isolated && this.strike > this.burst*.55);
+      }
       // A confirmed strike must not mask the quieter key-up a moment later.
       if (period || isolated) this.high = Math.min(this.high, Math.max(this.beforeClick, high));
       if (isolated || period) {
@@ -378,6 +453,27 @@ if (typeof registerProcessor === 'function') {
         return true;
       }
       const n = input.length;
+      // Private test only. Count repeated flat tops at the input, before
+      // Mortcord's filters and gain. Never keep a second copy of the audio.
+      if (p.clip && !p.inputClipped) {
+        if (!this.written) p.rail = p.over = p.spans = p.nextSpan = 0;
+        const plateau = Math.max(3, Math.ceil(sampleRate * .0001));
+        const end = Math.min(n, p.clip.length - this.written);
+        for (let i=0; i<end; i++) {
+          const x = input[i];
+          p.rail = x >= .99995 ? Math.max(0,p.rail)+1 : x <= -.99995 ? Math.min(0,p.rail)-1 : 0;
+          if (Math.abs(p.rail) < plateau) continue;
+          p.over++;
+          if (this.written+i >= p.nextSpan) {
+            p.spans++;
+            p.nextSpan = this.written+i + sampleRate*.05;
+          }
+          if (p.spans >= 3 && p.over >= sampleRate*.002) {
+            p.inputClipped = true;
+            break;
+          }
+        }
+      }
       if (n > this.frame.length) this.frame = new Float32Array(n);
       const frame = this.frame;
       if (p.noise) {
@@ -424,7 +520,7 @@ if (typeof registerProcessor === 'function') {
       const rising = p.noise && !this.ringing && sibilant && high < 1.15 * power &&
         raw > this.floor + 3 && treble > this.trebleFloor + 8;
       this.hiss = Math.max(0, Math.min(sampleRate*.095, this.hiss + (rising ? n : -2*n)));
-      const sustained = rising && this.hiss >= sampleRate*.024 && this.hiss < sampleRate*.095;
+      const sustained = rising && raw > signal - 12 && this.hiss >= sampleRate*.024 && this.hiss < sampleRate*.095;
       if (!this.burst && !this.voiced && !this.protect) {
         // A long hiss without a vowel is a new room sound. Learn its
         // level once so small fluctuations can't restart the onset timer.
@@ -496,7 +592,8 @@ if (typeof registerProcessor === 'function') {
       } else this.candidate = Math.max(0, this.candidate - 2 * n);
       // Low voices often fall well below the peak between pitch pulses.
       // Two independent pitch windows can confirm a phrase through those gaps.
-      const pitched = this.voicedFrames >= 2 && this.confidence > .72 && !this.ringing &&
+      const recentKey = !this.hold && this.filter.keyAge < sampleRate * .055;
+      const pitched = this.voicedFrames >= 2 && this.confidence > (recentKey ? .78 : .72) && !this.ringing &&
         !this.burst && raw > signal - 9;
       const confirmed = !p.noise || (this.motion > 0 && (pitched || sustained ||
         (this.candidate >= sampleRate * .026 && (this.voiced || signal >= this.floor + 8))));
@@ -505,10 +602,16 @@ if (typeof registerProcessor === 'function') {
         // Keep enough time for a vowel after "sh", but don't prolong a
         // noise-only onset by the full hangover of an established phrase.
         const onset = (consonant || this.hiss > 0) && !this.voiced && !this.protect;
-        this.hold = Math.max(this.hold, sampleRate * (onset ? .09 : .24));
+        // A key between closely spaced words can mask the next attack.
+        // Bridge that pause only after sustained pitch and recent typing.
+        const typing = p.calibrate && this.voicedFrames >= 2 && this.filter.hits >= 3 &&
+          currentTime - this.filter.lastKey < 1;
+        this.hold = Math.max(this.hold, sampleRate * (onset ? .09 : typing ? .36 : .24));
       }
       const gate = !p.automatic || this.hold > 0;
       const open = !p.testing && gate;
+      this.filter.ambient = this.filter.hits && !this.hold && !this.voiced && !this.protect
+        ? Math.min(-40, this.floor + 3) : -100;
       const target = gate ? gain : 0;
       const rate = target > this.volume ? this.attack : this.release;
       // Share the same 40 ms lookahead between click suppression and the
@@ -553,7 +656,7 @@ if (typeof registerProcessor === 'function') {
       }
       if (p.clip && this.written === p.clip.length) {
         p.enabled = false;
-        this.port.postMessage({epoch:p.epoch, clip:p.clip, hot:this.hot}, [p.clip.buffer]);
+        this.port.postMessage({epoch:p.epoch, clip:p.clip, hot:this.hot, inputClipped:!!p.inputClipped}, [p.clip.buffer]);
         p.clip = null;
         return true;
       }
@@ -866,7 +969,7 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
       c.node.port.onmessage = ({data}) => {
         if (active !== c || c.epoch !== data.epoch) return;
         if (data.expired) return press(false);
-        if (data.clip) return playTest(c, data.clip, data.hot);
+        if (data.clip) return playTest(c, data.clip, data.hot, data.inputClipped);
         if (data.calibration) c.calibration = data.calibration;
         level = data.level;
         if (c.phase === 'recording' && Number.isFinite(level)) c.testLevels.push(level);
@@ -929,21 +1032,22 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
     sync();
   }
 
-  function playTest(c, clip, hot) {
+  function playTest(c, clip, hot, inputClipped) {
     if (c.phase !== 'recording') return;
     clearTimeout(c.watchdog);
     c.phase = 'playing';
     sync();
     if (c.standalone) stopTracks(c.raw);
+    const warning = inputClipped ? 'Перегрузка на входе. Убавьте уровень микрофона в Windows или на устройстве.' : '';
     if (!clip.some(value => Math.abs(value) > 0.0003)) {
-      const result = checkSilence(c.testLevels,settings);
+      const result = warning ? {text:warning} : checkSilence(c.testLevels,settings);
       if (result.threshold) report = result;
       else testWarning = result.text;
       return cancelTest();
     }
     try {
       const ctx = c.context;
-      const result = checkLevel(clip,ctx.sampleRate,hot,settings);
+      const result = warning ? null : checkLevel(clip,ctx.sampleRate,hot,settings);
       const buffer = ctx.createBuffer(1,clip.length,ctx.sampleRate);
       const fade = ctx.sampleRate * 0.006;
       for (let i=0; i<clip.length; i++) {
@@ -956,6 +1060,7 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
       player.onended = () => {
         if (c.player !== player || active !== c) return;
         report = result;
+        testWarning = warning;
         cancelTest();
       };
       c.started = ctx.currentTime;

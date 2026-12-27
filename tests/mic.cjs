@@ -400,6 +400,51 @@ async function checkFilter(browser,rate) {
     const hissNoise=bandNoise(2700,.98)
     const air=clean.map((_,i)=>.057*hissNoise()*Math.max(0,Math.min(1,(i/rate-.51)/.015)))
     const newHiss=await render(air,true,true)
+    // Быстрый набор и ровный фон без длинных пауз между нажатиями.
+    // Тихие шипящие попадают прямо на удары клавиш.
+    let keySeed=4142, airState=0
+    const noiseSample=()=>((keySeed=Math.imul(keySeed,1664525)+1013904223>>>0)/2147483648)-1
+    const keyboard=new Float32Array(length)
+    for(let i=0;i<length;i++) {
+      airState=.977*airState+.023*noiseSample()
+      keyboard[i]=.047*airState+.002*noiseSample()+.004*sine(50*i/rate)+.002*sine(140*i/rate)
+    }
+    for(let at=.15;at<2.8;at+=.127+noiseSample()*.04) {
+      for(let j=0;j<rate*.085;j++){
+        const t=j/rate
+        keyboard[Math.round(at*rate)+j]+=.07*sine(530*t)*Math.exp(-85*t)+.03*sine(1750*t)*Math.exp(-155*t)+
+          .1*noiseSample()*Math.exp(-375*t)+(t>.049?.058*noiseSample()*Math.exp(-350*(t-.049)):0)
+      }
+    }
+    const shNoise=bandNoise(4100,.91)
+    const syllable=keyboard.map((_,i)=>{
+      const t=i/rate
+      const x=.08*shNoise()
+      return t<1 || t>=2.6 || (t-1)%.18>.10 ? 0 : x*(.8+.2*sine(t*4))
+    })
+    // В рации тракт открыт. Отдельно проверяем фон, амплитуду и сходство
+    // с чистой речью, чтобы тишина сама по себе не считалась улучшением.
+    const tapping=await render(keyboard,true,false,false)
+    // Короткое начало следующего слова через 300 мс после гласной.
+    // Щелчки перед фразой дают автокалибровке профиль клавиатуры.
+    const counting=keyboard.map((x,i)=>{
+      const t=i/rate
+      if(t<.78) return x
+      if(t>=.88 && t<1.28) return .064*sine(t*184)
+      if(t>=1.58 && t<1.6) return .008*sine(t*1800)
+      if(t>=1.645 && t<1.85) return .044*sine(t*198)
+      if(t>=2.5 && t<2.515) return .004*sine(t*1800)
+      return 0
+    })
+    const words=await render(counting,true,true)
+    const combined=await render(keyboard.map((x,i)=>x+syllable[i]),true,false,false)
+    let hissPower=0, mixPower=0, common=0
+    for(let i=Math.round(rate*1.1);i<rate*2.56;i++){
+      const sample=combined[i+Math.round(.04*rate)]
+      hissPower+=syllable[i]**2
+      mixPower+=sample**2
+      common+=sample*syllable[i]
+    }
     let sin=0,cos=0
     for(let i=rate;i<2*rate;i++) {
       const phase=84*(i/rate-.04)
@@ -447,6 +492,9 @@ async function checkFilter(browser,rate) {
       lowStart:pulseGain(.7,.81),lowBody:pulseGain(.81,2),
       rapidKeys:rms(rapidKeys,0,2.95),startSh:startSh.gain,matchSh:startSh.match,
       newHiss:rms(newHiss,.83,2.95),
+      tapping:rms(tapping,1.14,2.60),retained:common/hissPower,
+      withKeys:common/Math.sqrt(hissPower*mixPower||1),
+      nextWord:rms(words,1.62,1.64),afterWords:rms(words,2.4,2.85),
     }
   },rate)
   console.log('RMS',rate,Object.fromEntries(Object.entries(result).map(([k,v])=>[k,+v.toFixed(5)])))
@@ -455,6 +503,9 @@ async function checkFilter(browser,rate) {
   assert.ok(result.rapidKeys<.00005,'Хвост предыдущего нажатия пропускает клавиши')
   assert.ok(result.startSh>.7 && result.matchSh>.86,'Теряется низкая шипящая в начале фразы')
   assert.ok(result.newHiss<.00005,'Резкое появление шипящего фона удерживает передачу')
+  assert.ok(result.tapping<.0008,'Повторные удары клавиш и шум комнаты слышны в рации')
+  assert.ok(result.retained>.74 && result.withKeys>.77,'Фильтр искажает шипящие поверх стука клавиатуры')
+  assert.ok(result.nextWord>.007 && result.afterWords<.00005,'Потеряно начало следующего слова или передача не завершилась')
   assert.ok(result.onset>.02 && result.speech>.05,'Потеряно начало фразы или голос')
   assert.ok(result.reduced<result.mixed*.15,'Щелчки поверх речи почти не ослаблены')
   assert.ok(result.paused<.00005 && result.held<result.fan*.2,'Постоянный фон в паузе или на рации')
@@ -486,6 +537,50 @@ async function checkFilter(browser,rate) {
   await page.close()
 }
 
+async function checkInputClipping(browser) {
+  const page=await fixture(browser,'<p>Проверка уровня входа</p>')
+  const results=await page.evaluate(async()=>{
+    const url=URL.createObjectURL(await (await fetch('/mic.js')).blob())
+    const cases=[]
+    for (const rate of [44100,48000]) {
+      for (const kind of ['clean','click','gain','clipped']) {
+        const n=3*rate, ctx=new OfflineAudioContext(1,n,rate)
+        await ctx.audioWorklet.addModule(url)
+        const source=ctx.createBufferSource(), gain=kind==='gain'?2:.1
+        const node=new AudioWorkletNode(ctx,'mortcord-mic',{processorOptions:{
+          reset:true,enabled:true,testing:true,automatic:false,noise:kind==='clipped',
+          gain,gainDb:20*Math.log10(gain),threshold:-45,clip:new Float32Array(n)
+        }})
+        const clip=new Promise((resolve,reject)=>{
+          const timer=setTimeout(()=>reject(Error('Не получен результат проверки входа')),3000)
+          node.port.onmessage=({data})=>{
+            if(!data.clip)return
+            clearTimeout(timer)
+            resolve([data.inputClipped,data.hot>0])
+          }
+        })
+        source.buffer=ctx.createBuffer(1,n,rate)
+        const samples=source.buffer.getChannelData(0)
+        for(let i=0;i<n;i++) {
+          const wave=Math.sin(2*Math.PI*180*i/rate)
+          samples[i]=kind==='clipped'?Math.max(-1,Math.min(.999969,1.3*wave)):
+            kind==='click'?(i<rate*.006?1:0):kind==='gain'?.7*wave:wave
+        }
+        source.connect(node).connect(ctx.destination)
+        source.start()
+        const output=await ctx.startRendering()
+        if(output.getChannelData(0).some(x=>x!==0))throw Error('Проверка попала в канал')
+        cases.push(await clip)
+      }
+    }
+    URL.revokeObjectURL(url)
+    return cases
+  })
+  const expected=[[false,false],[false,false],[false,true],[true,false]]
+  assert.deepEqual(results,[...expected,...expected])
+  await page.close()
+}
+
 async function main() {
   const browser = await chromium.launch({
     executablePath:process.env.MORTCORD_CHROMIUM || undefined, chromiumSandbox:true,
@@ -497,6 +592,7 @@ async function main() {
       return
     }
     await checkMeter(browser)
+    await checkInputClipping(browser)
     for (const rate of [44100,48000]) await checkFilter(browser,rate)
     const page=await fixture(browser,'<button>Test</button>')
     await page.click('button')
@@ -640,6 +736,18 @@ async function main() {
     await page.evaluate(() => mic.configure({gain:50,threshold:-45}))
     await assert.rejects(page.evaluate(() => mic.configure({deviceId:'missing'})))
     assert.equal(await page.evaluate(() => create().mic.settings.deviceId),'second')
+    // A clipped source can sound quiet after software gain. It needs a
+    // device-level adjustment, never a suggestion to raise Mortcord's gain.
+    await page.evaluate(async()=>{
+      ctl.allow(false)
+      await mic.configure({mode:'ptt',gain:1,noise:false,agc:false})
+      gain.gain.value=1.6
+      await mic.test(true)
+    })
+    await wait(()=>mic.testPhase==='playing' && !raw.enabled && !sent.enabled)
+    await wait(()=>!mic.testing)
+    assert.ok(await page.evaluate(()=>!mic.testReport && mic.testWarning.includes('Windows') &&
+      mic.settings.gain===1 && !sent.enabled && !raw.enabled))
     // Exercise Chromium's real sink selection with a nonexistent device. No
     // fallback to another output and no open microphone after a failed start.
     await page.evaluate(async () => {
