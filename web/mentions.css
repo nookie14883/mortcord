@@ -28,6 +28,7 @@ button.mention:is(:hover,:focus-visible) {background:var(--active);text-decorati
 .channel[data-action=open]:not(.selected,.has-unread,:hover) {color:var(--muted)}
 .channel.has-unread {color:var(--fg);font-weight:700}
 .channel.has-unread>svg {color:var(--soft)}
+.channel[data-favorite]>svg:first-child {color:var(--accent);fill:var(--active)}
 .unread-badge,.mention-badge {margin-left:auto;flex:none;pointer-events:none}
 .unread-badge {width:7px;height:7px;background:var(--accent);border-radius:50%}
 .mention-badge {

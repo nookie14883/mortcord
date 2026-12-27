@@ -167,15 +167,113 @@ async function asPng(image) {
   } finally {canvas.width=canvas.height=0}
 }
 
+// Transform the decoded preview only. Neither zoom nor pan needs a new canvas.
+function magnify(dialog,button) {
+  const image=button.querySelector('img')
+  const reset=document.createElement('button')
+  reset.type='button'
+  reset.className='file-scale'
+  reset.title='Вписать изображение (0) · Масштаб: колесо или + и −'
+  dialog.querySelector('header h2').after(reset)
+  const events=new AbortController()
+  const listen=(target,type,fn)=>target.addEventListener(type,fn,{signal:events.signal})
+  let scale=1,x=0,y=0,frame,drag,moved=false
+  function draw() {
+    frame=null
+    const w=button.clientWidth,h=button.clientHeight
+    const iw=image.naturalWidth,ih=image.naturalHeight
+    if(!iw || !ih || !w || !h) return
+    // The bitmap can be narrower or shorter than the object-fit box.
+    const fit=Math.min(w/iw,h/ih)*scale
+    const limit=(v,d)=>Math.sign(v)*Math.min(Math.abs(v),Math.max(0,d/2))
+    x=limit(x,iw*fit-w)
+    y=limit(y,ih*fit-h)
+    image.style.transform=scale===1?'':`translate(${x}px,${y}px) scale(${scale})`
+  }
+  function schedule() {
+    if(!frame) frame=requestAnimationFrame(draw)
+  }
+  function zoom(next,event) {
+    next=Math.min(8,Math.max(1,next))
+    if(next<1.005) next=1
+    const ratio=next/scale,box=button.getBoundingClientRect()
+    const px=event?event.clientX-box.left-box.width/2:0
+    const py=event?event.clientY-box.top-box.height/2:0
+    x=px-(px-x)*ratio
+    y=py-(py-y)*ratio
+    scale=next
+    button.classList.toggle('zoomed',scale>1)
+    reset.textContent=Math.round(scale*100)+'%'
+    reset.setAttribute('aria-label','Масштаб '+reset.textContent+' · Вписать изображение')
+    schedule()
+  }
+  listen(reset,'click',()=>{zoom(1);button.focus({preventScroll:true})})
+  listen(button,'wheel',e=>{
+    if(e.ctrlKey || e.metaKey || e.altKey || !e.deltaY || drag) return
+    e.preventDefault()
+    const ticks=e.deltaMode?Math.sign(e.deltaY):Math.max(-1,Math.min(e.deltaY/100,1))
+    zoom(scale*1.25**(-ticks),e)
+  })
+  listen(dialog,'keydown',e=>{
+    if(e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || e.isComposing || drag) return
+    if(e.key==='+' || e.key==='=') zoom(scale*1.25)
+    else if(e.key==='-') zoom(scale/1.25)
+    else if(e.key==='0') zoom(1)
+    else if(scale>1 && e.key.startsWith('Arrow')) {
+      if(e.key==='ArrowLeft') x+=48
+      if(e.key==='ArrowRight') x-=48
+      if(e.key==='ArrowUp') y+=48
+      if(e.key==='ArrowDown') y-=48
+      schedule()
+    } else return
+    e.preventDefault()
+  })
+  listen(button,'pointerdown',e=>{
+    if(e.button || !e.isPrimary) return
+    moved=false
+    if(scale===1) return
+    drag={id:e.pointerId,x:e.clientX,y:e.clientY}
+    button.setPointerCapture(e.pointerId)
+  })
+  listen(button,'pointermove',e=>{
+    if(drag?.id!==e.pointerId) return
+    const dx=e.clientX-drag.x,dy=e.clientY-drag.y
+    if(!moved && Math.abs(dx)+Math.abs(dy)<4) return
+    moved=true
+    x+=dx
+    y+=dy
+    drag.x=e.clientX
+    drag.y=e.clientY
+    schedule()
+  })
+  listen(button,'lostpointercapture',()=>{drag=null})
+  const observer=new ResizeObserver(schedule)
+  observer.observe(button)
+  zoom(1)
+  return {
+    dragged:e=>moved && e?.detail,
+    close() {
+      events.abort()
+      observer.disconnect()
+      cancelAnimationFrame(frame)
+      button.classList.remove('zoomed')
+      image.style.transform=''
+      reset.remove()
+    }
+  }
+}
+
 export function fileControls({api,request=(op,args)=>api(op,...args),modal,dialog,notify,network,current,destination,send}) {
-  let url,view,previewButton,copyImage,copyTimer,controller
+  let url,view,previewButton,copyImage,copyTimer,controller,magnifier
   // Окно может сменить содержимое без события close.
   const cleanup=()=>{if(!dialog.open || !view?.isConnected) release()}
   const observer=globalThis.MutationObserver && new MutationObserver(cleanup)
   function expand(on) {
     previewButton.setAttribute('aria-expanded',String(on))
-    previewButton.title=on?'Уменьшить изображение (Esc)':'Увеличить изображение'
+    previewButton.title=on?'Колесо или + и − для масштаба · 0 для сброса · Esc свернуть':'Увеличить изображение'
     previewButton.setAttribute('aria-label',previewButton.title)
+    magnifier?.close()
+    magnifier=on && previewButton.isConnected?magnify(dialog,previewButton):null
   }
   dialog.addEventListener('cancel',e=>{
     if(!view?.isConnected || previewButton?.getAttribute('aria-expanded')!=='true') return
@@ -194,6 +292,8 @@ export function fileControls({api,request=(op,args)=>api(op,...args),modal,dialo
     observer?.disconnect()
     controller?.abort()
     controller=null
+    magnifier?.close()
+    magnifier=null
     if(previewButton) previewButton.onclick=null
     previewButton=null
     copyImage=null
@@ -266,10 +366,11 @@ export function fileControls({api,request=(op,args)=>api(op,...args),modal,dialo
       zoom.className='file-preview'
       zoom.innerHTML=icon('expand',17)
       expand(false)
-      zoom.onclick=()=>{
-        if(active()) expand(zoom.getAttribute('aria-expanded')!=='true')
+      zoom.onclick=e=>{
+        if(active() && !magnifier?.dragged(e)) expand(zoom.getAttribute('aria-expanded')!=='true')
       }
       image.alt='Предпросмотр вложения'
+      image.draggable=false
       const copy=box.querySelector('.file-copy')
       const note=box.querySelector('.file-copy-note')
       function feedback(text) {
@@ -302,6 +403,7 @@ export function fileControls({api,request=(op,args)=>api(op,...args),modal,dialo
       }
       image.onerror=()=>{
         if(!active()) return
+        expand(false)
         copy.hidden=true
         copyImage=copy.onclick=null
         zoom.remove()

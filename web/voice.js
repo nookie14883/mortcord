@@ -597,20 +597,22 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
     return endSession(previous);
   }
 
-  async function join(channelId, supported = false, magicEnabled = false, videoEnabled = false, screenEnabled = false) {
+  async function join(channelId, supported = false, magicEnabled = false, videoEnabled = false, screenEnabled = false, listenOnly = false) {
     if (!validId(channelId)) return onError('Неверный голосовой канал.');
     if (voice.connecting) return;
     if (voice.channelId === channelId) {
       if (voice.retry) return retryFailed();
       if (!peers.size || [...peers.values()].some(p => !p.failed)) return;
     }
+    // A channel switch or a retry is not permission to open a microphone.
+    const listen = listenOnly || voice.mic.missing;
     endSession(session);
     reset();
     const attempt = generation;
     voice.connecting = true;
     onChange();
     try {
-      if (!navigator.mediaDevices?.getUserMedia || (!window.RTCPeerConnection && !supported)) {
+      if ((!listen && !navigator.mediaDevices?.getUserMedia) || (!window.RTCPeerConnection && !supported)) {
         throw new Error('Для голосовых каналов нужен браузер с WebRTC и доступ через localhost или HTTPS.');
       }
       let ice;
@@ -624,7 +626,7 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
       const keys = supported && exchange ? await voiceKeys() : null;
       if (attempt !== generation) return;
       if (!keys && !window.RTCPeerConnection) throw new Error('Для звонков обновите WebView2.');
-      const processed = await capture.start();
+      const processed = await (listen ? capture.listen() : capture.start());
       if (attempt !== generation || !processed) return;
       const output = await playback(capture.context,balance).catch(() => null);
       if (attempt !== generation) return output?.close();
@@ -650,7 +652,7 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
       voice.connecting = false;
       joinCue = true;
       syncAudio();
-      if (voice.mic.missing) onError('Вы вошли слушателем. Нажмите на значок микрофона, чтобы подключить его.');
+      if (voice.mic.missing && !listen) onError('Вы вошли слушателем. Нажмите на значок микрофона, чтобы подключить его.');
     } catch (error) {
       if (attempt !== generation) return;
       endSession(session);

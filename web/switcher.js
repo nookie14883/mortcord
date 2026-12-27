@@ -12,8 +12,38 @@ function match(query,words,channel,server) {
   return -1
 }
 
-export function channelSwitcher({context,dialog,modal,escape,mentions,go,hasDraft=()=>false}) {
+export function channelSwitcher({context,dialog,modal,escape,mentions,go,storage,notify,hasDraft=()=>false}) {
   let recent=[],update
+  const favorites=new Set()
+  let slot
+  function persist() {
+    try {
+      if(favorites.size)localStorage.setItem(slot,JSON.stringify([...favorites]))
+      else localStorage.removeItem(slot)
+      return true
+    } catch {notify('Не удалось сохранить избранное на этом компьютере.');return false}
+  }
+  function syncFavorites(visible) {
+    const {state,client,profile}=context()
+    if(!state.me)return
+    const key=storage+'favorites.'+profile.id+'.'+state.me+(client.api==='/api'?'.local':'.beta')
+    if(key!==slot) {
+      slot=key
+      favorites.clear()
+      try {
+        const ids=JSON.parse(localStorage.getItem(slot))
+        if(Array.isArray(ids))for(const id of ids)if(Number.isSafeInteger(id) && id>0)favorites.add(id)
+      } catch {}
+    }
+    const before=favorites.size
+    for(const id of favorites)if(!visible.has(id))favorites.delete(id)
+    if(favorites.size!==before)persist()
+  }
+  function toggleFavorite(id) {
+    if(!slot || !context().server?.channels.some(c=>c.id===id && c.kind==='text'))return
+    if(!favorites.delete(id))favorites.add(id)
+    if(persist())notify(favorites.has(id)?'Чат в избранном · Ctrl+J':'Чат убран из избранного')
+  }
   // Channel IDs only. A trip back keeps the forward path until another chat is chosen.
   const visits=[]
   let position=-1
@@ -32,15 +62,16 @@ export function channelSwitcher({context,dialog,modal,escape,mentions,go,hasDraf
   function sync() {
     const {state,channel}=context()
     const id=channel?.id
+    // Drop inaccessible channels, including after leaving the last server.
+    const visible=new Set()
+    for(const s of state.servers||[])for(const c of s.channels)if(c.kind==='text')visible.add(c.id)
+    syncFavorites(visible)
     if(!id) {
       visits.length=0
       position=-1
       recent=[]
       return
     }
-    // Drop inaccessible channels even if permissions return later.
-    const visible=new Set()
-    for(const s of state.servers)for(const c of s.channels)if(c.kind==='text')visible.add(c.id)
     for(let i=visits.length-1;i>=0;i--) {
       if(visible.has(visits[i]))continue
       visits.splice(i,1)
@@ -65,7 +96,8 @@ export function channelSwitcher({context,dialog,modal,escape,mentions,go,hasDraf
         <button type="button" data-filter="all">Все</button>
         <button type="button" data-filter="unread" title="Чаты с непрочитанными сообщениями">Новые <span></span></button>
         <button type="button" data-filter="mentions" title="Чаты с упоминаниями вас или вашей роли">${icon('mention',15)}<span></span></button>
-        <button type="button" data-filter="drafts" title="Чаты с черновиками">${icon('pencil',14)}Черновики <span></span></button>
+        <button type="button" data-filter="favorites" title="Избранные чаты" hidden>${icon('star',15)}<span></span></button>
+        <button type="button" data-filter="drafts" title="Чаты с черновиками">${icon('pencil',14)}<b>Черновики</b> <span></span></button>
       </div>
       <div id="switchList" role="listbox" aria-label="Текстовые чаты"></div>
       <div id="switchEmpty" role="status" hidden>Чатов не найдено</div>
@@ -79,12 +111,13 @@ export function channelSwitcher({context,dialog,modal,escape,mentions,go,hasDraf
     let active,previous
     let scope='all'
     function updateFilters(totals) {
-      filters.hidden=scope==='all' && !totals.unread && !totals.mentions && !totals.drafts
+      filters.hidden=scope==='all' && !totals.unread && !totals.mentions && !totals.drafts && !totals.favorites
       for(const button of filters.children) {
         const key=button.dataset.filter
         button.setAttribute('aria-pressed',String(key===scope))
         if(key==='all')continue
         const count=totals[key]
+        if(key==='favorites')button.hidden=!count && key!==scope
         button.querySelector('span').textContent=count>99?'99+':count
         button.setAttribute('aria-label',button.title+' · '+count)
         button.disabled=!count && key!==scope
@@ -103,7 +136,7 @@ export function channelSwitcher({context,dialog,modal,escape,mentions,go,hasDraf
       const {state,channel}=context()
       const q=fold(input.value), words=q.split(' ')
       const rows=[]
-      const totals={unread:0,mentions:0,drafts:0}
+      const totals={unread:0,mentions:0,drafts:0,favorites:favorites.size}
       const names=new Set(),duplicates=new Set()
       for(const s of state.servers) {
         if(avatars.get(s.id)!==s.avatar) {
@@ -115,24 +148,25 @@ export function channelSwitcher({context,dialog,modal,escape,mentions,go,hasDraf
         names.add(name)
         for(const c of s.channels) {
           if(c.kind!=='text')continue
-          const count=mentions.channel(c.id), draft=hasDraft(c.id)
+          const count=mentions.channel(c.id), draft=hasDraft(c.id), favorite=favorites.has(c.id)
           if(count.unread)totals.unread++
           if(count.mentions)totals.mentions++
           if(draft)totals.drafts++
           if(scope==='drafts' && !draft)continue
+          if(scope==='favorites' && !favorite)continue
           if((scope==='unread'||scope==='mentions') && !count[scope])continue
           const score=match(q,words,fold(c.name),name)
           if(score<0)continue
-          const priority=count.mentions?0:count.unread?1:2
+          const priority=count.mentions?0:count.unread?1:favorite?2:3
           const index=recent.indexOf(c.id)
           const age=index>0?index:recent.length+(c.id===channel.id?1:0)
-          rows.push({s,c,name,score,priority,age,count,draft})
+          rows.push({s,c,name,score,priority,age,count,draft,favorite})
         }
       }
       rows.sort((a,b)=>a.score-b.score||a.priority-b.priority||a.age-b.age)
       updateFilters(totals)
-      empty.textContent=q?'Чатов не найдено':({unread:'Всё прочитано',mentions:'Нет новых упоминаний',drafts:'Нет черновиков'})[scope]||'Чатов не найдено'
-      const html=rows.map(({s,c,name,count,draft})=>{
+      empty.textContent=q?'Чатов не найдено':({unread:'Всё прочитано',mentions:'Нет новых упоминаний',favorites:'Нет избранных чатов',drafts:'Нет черновиков'})[scope]||'Чатов не найдено'
+      const html=rows.map(({s,c,name,count,draft,favorite})=>{
         const server=escape(s.name)+(duplicates.has(name)?' · №'+s.id:'')
         const face=s.avatar?'<img loading="lazy" decoding="async" alt="">':escape(Array.from(s.name)[0].toUpperCase())
         return `<button type="button" id="switch-${c.id}" data-channel="${c.id}" data-server="${s.id}"
@@ -140,6 +174,7 @@ export function channelSwitcher({context,dialog,modal,escape,mentions,go,hasDraf
           <span class="switch-face" aria-hidden="true">${face}</span>
           <span class="switch-name"><strong>${icon(c.private?'lock':'hash',15)}<span class="cut">${escape(c.name)}</span></strong>
           <small class="cut">${server}</small></span>
+          ${favorite?`<span class="switch-star" role="img" aria-label="В избранном" title="В избранном">${icon('star',15)}</span>`:''}
           ${draft?`<span class="switch-draft" role="img" aria-label="Черновик" title="Черновик">${icon('pencil',15)}</span>`:''}
           ${mentions.badge(count)}
           ${c.id===channel.id?'<small>Открыт</small>':''}
@@ -200,5 +235,5 @@ export function channelSwitcher({context,dialog,modal,escape,mentions,go,hasDraf
     update=render
     sync()
   }
-  return {show,sync,move}
+  return {show,sync,move,favorite:id=>favorites.has(id),toggleFavorite}
 }

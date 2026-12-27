@@ -463,8 +463,21 @@ async function main() {
     assert.deepEqual(await counts(),stopped)
     assert.equal((await stats(peer)).joins.length,2)
     assert.equal((await stats(peer)).captures,2)
+
+    stage = 'Слушатель принимает резервный голос без доступа к микрофону'
+    await Promise.all(pages.map(p=>p.evaluate(()=>{relayTest.hang=false;relayTest.cleanStart=true})))
+    await join(owner)
+    await owner.locator('#call [data-action=leave]').waitFor()
+    await peer.locator('#channels [data-action=voice]').filter({hasText:'Лобби'}).click({button:'right'})
+    await peer.click('#actions [data-action=listenVoice]')
+    await relayed()
+    await Promise.all([sound(true,false),listenOnly(peer),status(owner,'Борис','mic')])
+    const listening=await stats(peer)
+    assert.equal(listening.captures,2)
+    assert.ok(listening.posts.slice(stopped[1]).every(p=>!p.targets.length))
+    await Promise.all(pages.map(p=>call(p,'leave')))
     assert.deepEqual(errors,[])
-    console.log('OK: резервный голос, потеря POST, восстановление, лимит попыток, мут, выход и исключение')
+    console.log('OK: резервный голос, потеря POST, восстановление, лимит попыток, мут, выход, исключение и слушатель')
   } catch (error) {
     for (const ctx of browser.contexts()) for (const p of ctx.pages()) {
       console.error(await p.evaluate(()=>({

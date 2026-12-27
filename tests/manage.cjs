@@ -76,6 +76,15 @@ async function main() {
       await img.decode()
       return img.naturalWidth
     }),192)
+    const tile=await peer.locator('.server-tile img').elementHandle()
+    const first=await tile.getAttribute('src')
+    const replacement=await peer.locator('.server-tile').screenshot()
+    await menu(owner,cover,'avatar')
+    await owner.locator('#avatarFile').setInputFiles({name:'second.png',mimeType:'image/png',buffer:replacement})
+    await save(owner)
+    await peer.waitForFunction(({tile,first})=>tile.isConnected && tile.src!==first &&
+      document.querySelector('.cover img')?.src===tile.src,{tile,first})
+    await tile.dispose()
 
     stage='Отключение и возврат голоса без диалога'
     const voice=peer.locator('#channels .channel[data-action=voice]').first()
@@ -86,6 +95,16 @@ async function main() {
     await owner.locator('#actions [data-action=member]').waitFor()
     assert.equal(await owner.locator('#actions :is(#listenVolume,[data-action=muteVoice],[data-action=disconnect])').count(),0)
     await owner.keyboard.press('Escape')
+    stage='Меню участника закрывается при выходе из разговора'
+    await listener.click({button:'right'})
+    await owner.locator('#actions [data-action=disconnect]').waitFor()
+    await peer.click('#call [data-action=leave]')
+    await hidden(listener)
+    await hidden(owner.locator('#actions'))
+    assert.equal(await owner.locator('#actions').getAttribute('aria-label'),null)
+    await voice.click()
+    await listener.waitFor()
+    stage='Отключение и возврат голоса без диалога'
     for(const muted of [true,false]) {
       await menu(owner,listener,'muteVoice')
       const state=muted?'[data-listen-only=true]':':not([data-listen-only=true])'
@@ -206,6 +225,13 @@ async function main() {
     for(const rule of ['use','view']) {
       await menu(owner,room,'accessChannel')
       if(rule==='use') {
+        await message(peer).click({button:'right'})
+        await peer.locator('#actions [data-action=reply]').waitFor()
+      } else {
+        await chat(peer,'заметки').click({button:'right'})
+        await peer.locator('#actions [data-action=favoriteChannel]').waitFor()
+      }
+      if(rule==='use') {
         await news.click()
         assert.equal(await owner.textContent('.audience strong:last-child'),'Владелец, Админ')
         await owner.click('#edit [data-preset=public]')
@@ -218,6 +244,8 @@ async function main() {
         assert.ok(await owner.isDisabled('#edit input[name=use][value=moderator]'))
       }
       await save(owner)
+      await hidden(peer.locator('#actions'))
+      assert.equal(await peer.locator('#actions button').count(),0)
       if(rule==='use') {
         await peer.locator('#readonly').waitFor()
         assert.equal(await composer(peer).isVisible(),false)

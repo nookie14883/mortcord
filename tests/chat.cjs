@@ -119,6 +119,56 @@ async function fileTransfer(p,bytes) {
   await p.keyboard.press('Escape')
   await hidden(view)
 }
+async function imageZoom(p) {
+  stage='Масштаб под курсором, границы перетаскивания и сброс'
+  const png=await p.evaluate(()=>{
+    const canvas=document.createElement('canvas')
+    canvas.width=2048
+    canvas.height=512
+    canvas.getContext('2d').fillText('Мелкий текст',1434,256)
+    return canvas.toDataURL().split(',')[1]
+  })
+  await p.locator('#attachment').setInputFiles({name:'макет.png',mimeType:'image/png',buffer:Buffer.from(png,'base64')})
+  const preview=p.locator('.file-preview')
+  const image=preview.locator('img')
+  const scale=p.locator('#dialog .file-scale')
+  await image.evaluate(el=>el.decode())
+  await preview.click()
+  await scale.filter({hasText:'100%'}).waitFor()
+  const box=await preview.boundingBox()
+  const x=Math.round(box.x+box.width*.7),y=Math.round(box.y+box.height*.5)
+  await p.mouse.move(x,y)
+  await p.mouse.wheel(0,-100)
+  await p.waitForFunction(()=>document.querySelector('.file-preview img').style.transform.includes('scale(1.25)'))
+  const large=await image.boundingBox()
+  assert.ok(Math.abs((x-large.x)/large.width-(x-box.x)/box.width)<.005)
+  assert.ok(Math.abs(large.y+large.height/2-y)<2,'Широкая картинка остаётся по центру по вертикали')
+  assert.equal(await scale.innerText(),'125%')
+  await p.mouse.down()
+  await p.mouse.move(x-50,y-10,{steps:4})
+  await p.mouse.up()
+  await p.waitForFunction(left=>document.querySelector('.file-preview img').getBoundingClientRect().left<left-40,large.x)
+  assert.equal(await preview.getAttribute('aria-expanded'),'true')
+  await p.keyboard.press('ArrowLeft')
+  await p.waitForFunction(left=>document.querySelector('.file-preview img').getBoundingClientRect().left>left-8,large.x)
+  await p.keyboard.press('0')
+  await scale.filter({hasText:'100%'}).waitFor()
+  await p.keyboard.press('Equal')
+  await scale.filter({hasText:'125%'}).waitFor()
+  await p.setViewportSize({width:360,height:480})
+  await scale.click()
+  assert.ok(await preview.evaluate(el=>document.activeElement===el))
+  assert.equal(await scale.innerText(),'100%')
+  assert.ok(await p.locator('#dialog').evaluate(el=>el.scrollWidth===el.clientWidth))
+  await p.keyboard.press('Equal')
+  await p.keyboard.press('Escape')
+  await p.locator('.file-preview[aria-expanded=false]:focus').waitFor()
+  assert.equal(await scale.count(),0)
+  assert.equal(await image.evaluate(el=>el.style.transform),'')
+  await p.keyboard.press('Escape')
+  await hidden(preview)
+  await p.setViewportSize({width:1360,height:820})
+}
 async function scenario(browser) {
   const [a,b]=await Promise.all(['Лина','Иван'].map(name=>user(browser,name)))
   await a.click('#home [data-action=create]')
@@ -223,6 +273,7 @@ async function scenario(browser) {
   await a.locator('#messages .reply-target').filter({hasText:first}).waitFor()
   await hidden(a.locator('#search'))
 
+  await imageZoom(a)
   stage='Безопасное превью вложения'
   const bytes=Buffer.from('Привет'.repeat(5500))
   await a.locator('#attachment').setInputFiles({name:'список.txt',mimeType:'text/plain',buffer:bytes})

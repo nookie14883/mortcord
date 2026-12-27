@@ -65,7 +65,7 @@ export function serverPreview({context,avatar,escape,paintAvatars}) {
   return ()=>{if(tile && !timer)update()}
 }
 
-export function management({context,dialog,modal,api,refresh,notify,escape,action,select,mentions,bookmarks}) {
+export function management({context,dialog,modal,api,refresh,notify,escape,action,select,mentions,bookmarks,switcher}) {
   const menu=document.querySelector('#actions')
   const edit=()=>dialog.querySelector('#edit')
   const target=(id,server)=>{
@@ -86,28 +86,27 @@ export function management({context,dialog,modal,api,refresh,notify,escape,actio
         aria-label="${id?'Громкость участника':'Громкость голосов'}" aria-valuetext="${level}%">
     </div>`
   }
-  let origin
+  let origin,trigger,signature
   function close(focus=false) {
     if(menu.hidden) return
     menu.hidden=true
     menu.replaceChildren()
+    menu.removeAttribute('aria-label')
+    delete menu.dataset.server
     if(focus && origin?.isConnected) origin.focus({preventScroll:true})
-    origin=null
+    origin=trigger=signature=null
   }
-  function open(e) {
-    // Windows may fire a second contextmenu on the focused row at keyup.
-    if(menu.contains(e.target)) return e.preventDefault()
-    close()
-    const {state,server,rights,users,voice}=context()
-    if(!server || dialog.open || e.target.closest('input,textarea,select')) return
-    const node=e.target.closest(':is(#call,#quickCall) [data-action=deafen]')||e.target.closest('.channel-line')?.querySelector('.channel')||
-      e.target.closest('.server-tile,.cover,.channel,.group-head,.listener,[data-action=member],.message .avatar,#channels,#servers,#profile,.message[data-message]')
-    if(!node) return
+  function describe(node) {
+    const {state,server,channel,rights,users,voice}=context()
+    if(!server || dialog.open) return
     const id=Number(node.dataset.id||node.dataset.userId)
-    let rows='',heading='',sid=server.id
+    let rows='',heading='',sid=server.id,volume,session
     if(node.matches('[data-action=deafen]')) {
+      if(!voice.channelId) return
       heading='Громкость голосов'
-      rows=volumeMenu(voice,0)+item('audio','audio','Микрофон и звук')
+      volume=0
+      session=voice.session
+      rows=item('audio','audio','Микрофон и звук')
     } else if(node.matches('.server-tile,.cover')) {
       const current=node.matches('.cover')?server:state.servers.find(s=>s.id===id)
       if(!current) return
@@ -126,12 +125,19 @@ export function management({context,dialog,modal,api,refresh,notify,escape,actio
       if(!users.has(who)) return
       heading=users.get(who).name
       const inVoice=node.matches('.listener')
+      if(inVoice) {
+        const peer=state.voice.members.find(p=>p.id===who)
+        if(!person || !peer || !server.channels.some(c=>c.id===peer.channel)) return
+        session=peer.session
+      }
       if(who===state.me) {
         rows=item('profile','settings','Мой профиль')+item('userAvatar','image','Изменить аватар')+item('audio','audio','Микрофон и звук')
         rows+=item('searchUser','search','Мои сообщения',who)
-        if(inVoice && voice.channelId) rows+=item('mute','muted',voice.muted?'Включить микрофон':'Отключить микрофон')
+        if(inVoice && voice.channelId && !voice.serverMuted)
+          rows+=voice.mic.missing?item('reconnectMic','mic','Подключить микрофон'):
+            item('mute','muted',voice.muted||voice.deafened?'Включить микрофон':'Отключить микрофон')
       } else {
-        if(inVoice) rows=volumeMenu(voice,who)
+        if(inVoice) volume=who
         if(person && rights.write) rows+=item('mention','mention','Упомянуть',who)
         if(person) rows+=item('member','people','Профиль',who)
         if(person) rows+=item('searchUser','search','Найти сообщения',who)
@@ -148,9 +154,7 @@ export function management({context,dialog,modal,api,refresh,notify,escape,actio
       }
     } else if(node.matches('.message')) {
       const mid=Number(node.dataset.message)
-      const selection=getSelection()
-      if(!selection.isCollapsed && selection.containsNode(node,true)) return
-      const message=context().channel?.messages.find(m=>m.id===mid)
+      const message=channel?.messages.find(m=>m.id===mid)
       if(!message) return
       heading='Сообщение'
       rows=(rights.write?item('reply','reply','Ответить',mid):'')+
@@ -160,16 +164,21 @@ export function management({context,dialog,modal,api,refresh,notify,escape,actio
     } else if(node.matches('.channel')) {
       const c=server.channels.find(c=>c.id===id)
       if(!c) return
+      if(c.kind==='voice') session=voice.session
       heading=c.name
       if(c.kind==='text') rows=item('open','hash','Открыть чат',id)
       else if(c.id===voice.channelId) rows=item('leave','phone','Отключиться',id)
-      else if(c.canUse) rows=item('voice','volume','Подключиться',id)
+      else if(c.canUse && rights.allowed('voice') && !voice.connecting) {
+        if(!rights.member.voiceMuted && !voice.mic.listener) rows=item('voice','volume','Подключиться',id)
+        rows+=item('listenVoice','headphones','Войти слушателем',id)
+      }
       if(mentions.channel(id).unread) rows+=item('readChannel','check','Отметить прочитанным',id)
       if(c.canManage) {
         rows+=item('editChannel','settings','Настроить канал',id)+item('accessChannel','shield','Доступ по ролям',id)
         if(c.kind==='voice' && admin(rights)) rows+=item('magicSettings','magic','Настроить Магию',id)
-        rows+=item('deleteChannel','trash','Удалить канал',id,true)
       }
+      if(c.kind==='text') rows+=item('favoriteChannel','star',switcher.favorite(id)?'Убрать из избранного':'В избранное',id)
+      if(c.canManage) rows+=item('deleteChannel','trash','Удалить канал',id,true)
     } else if(node.id==='servers') rows=item('homeMenu','compass','Меню Mortcord')
     else if(rights.allowed('channels')) {
       const section=server.sections?.find(s=>s.id===Number(node.dataset.section))
@@ -179,12 +188,39 @@ export function management({context,dialog,modal,api,refresh,notify,escape,actio
       else rows+=item('section','folder','Создать раздел')
     }
     if(!rows) return
+    // Keep an open volume slider stable while its value changes. Bind actions
+    // to the current chat, command labels, permissions and voice session.
+    const key=JSON.stringify([server.id,channel.id,sid,heading,rows,session])
+    return {heading,sid,rows,volume,key}
+  }
+  function sync() {
+    if(menu.hidden) return false
+    if(describe(trigger)?.key===signature) return true
+    close()
+    return false
+  }
+  function open(e) {
+    // Windows may fire a second contextmenu on the focused row at keyup.
+    if(menu.contains(e.target)) return e.preventDefault()
+    close()
+    if(e.target.closest('input,textarea,select')) return
+    const node=e.target.closest(':is(#call,#quickCall) [data-action=deafen]')||e.target.closest('.channel-line')?.querySelector('.channel')||
+      e.target.closest('.server-tile,.cover,.channel,.group-head,.listener,[data-action=member],.message .avatar,#channels,#servers,#profile,.message[data-message]')
+    if(!node) return
+    const selection=getSelection()
+    if(node.matches('.message') && !selection.isCollapsed && selection.containsNode(node,true)) return
+    const result=describe(node)
+    if(!result) return
+    const {heading,sid,rows,volume,key}=result
+    trigger=node
+    signature=key
     e.preventDefault()
     // The trigger can be a nested gear or fold button, not the row itself.
     origin=e.target.closest('button')||node
     menu.dataset.server=sid
     menu.setAttribute('aria-label',heading||'Mortcord')
-    menu.innerHTML=(heading?`<strong class="cut">${escape(heading)}</strong>`:'')+rows
+    const slider=volume==null?'':volumeMenu(context().voice,volume)
+    menu.innerHTML=(heading?`<strong class="cut">${escape(heading)}</strong>`:'')+slider+rows
     menu.hidden=false
     menu.scrollTop=0
     const box=node.getBoundingClientRect()
@@ -241,6 +277,7 @@ export function management({context,dialog,modal,api,refresh,notify,escape,actio
   })
   menu.addEventListener('click',async e=>{
     e.stopPropagation()
+    if(!sync()) return
     const button=e.target.closest('button')
     if(e.target.closest('.listen')) {
       if(button?.matches('.listen-reset,.listen-mute')) {
@@ -553,5 +590,5 @@ export function management({context,dialog,modal,api,refresh,notify,escape,actio
     }
     return form.withInterval?form.withInterval(saveChannel):saveChannel()
   }
-  return {section,channel,removeChannel,magic,submit,close}
+  return {section,channel,removeChannel,magic,submit,close,sync}
 }

@@ -57,11 +57,11 @@ const peek=memberPreview({context,cards,avatar,paintAvatars,escape,api,refresh,n
 const chat=chatControls({context,draft,feed,escape,notify,api,refresh,syncDraft,onReply:()=>drafts.edited()})
 const drafts=createDrafts({draft,context,chat,mentionInput,notify})
 const mentions=readReceipts({feed,context,renderNav,storage})
-const switcher=channelSwitcher({context,dialog,modal,escape,mentions,go:goToChat,hasDraft:drafts.has})
+const switcher=channelSwitcher({context,dialog,modal,escape,mentions,storage,notify,go:goToChat,hasDraft:drafts.has})
 const bookmarks=createBookmarks({context,dialog,modal,escape,notify,storage,mentions,
   go(sid,cid,id,match){goToChat(sid,cid);chat.jump(id,match)},onChange:()=>renderMessages()})
 const links=invitationsUI({context,dialog,modal,api,refresh,notify,escape})
-const manage=management({context,dialog,modal,api,refresh,notify,escape,action,mentions,bookmarks,
+const manage=management({context,dialog,modal,api,refresh,notify,escape,action,mentions,bookmarks,switcher,
   select(id){ serverId=id;render() }})
 let serverId = Number(localStorage.getItem(storage+'server'))
 let channelId = Number(localStorage.getItem(storage+'channel'))
@@ -220,6 +220,13 @@ function paintAvatars(root) {
 }
 const initial=name=>escape(Array.from(name)[0].toUpperCase())
 const serverImage=img=>img?`<img alt="" src="data:image/jpeg;base64,${escape(img)}">`:''
+// Keep the full image data out of the navigation markup and its diff.
+const serverFaces=new WeakMap()
+function paintServerFace(image,data) {
+  if(!image || serverFaces.get(image)===data) return
+  image.src='data:image/jpeg;base64,'+data
+  serverFaces.set(image,data)
+}
 const title = (name, count) => `<h3>${name} <span>${count}</span></h3>`
 const narrowWindow=matchMedia('(max-width: 760px)')
 const overlayMembers=matchMedia('(max-width: 1070px)')
@@ -265,8 +272,16 @@ function voiceStatus(p,blocked=false) {
   const label=deaf?'Звук и микрофон выключены':mic?(blocked||p?.muted?'Микрофон отключён на сервере':'Микрофон выключен'):''
   return {status,html:label?`<span class="restriction" role="img" aria-label="${label}" title="${label}">${icon(deaf?'deaf':'muted',16)}</span>`:''}
 }
-function renderGroup(kind,section) {
-  const group=server.channels.filter(c=>section?c.section===section.id:!c.section && c.kind===kind)
+function grouped(items,key) {
+  const groups=new Map()
+  for(const item of items) {
+    const id=key(item)
+    if(!groups.has(id)) groups.set(id,[])
+    groups.get(id).push(item)
+  }
+  return groups
+}
+function renderGroup(kind,section,group,listeners) {
   const title=section?.name||(kind==='text'?'Текстовые':'Голосовые')
   if(!group.length && !section && !rights.allowed('channels'))return ''
   const id=section?.id||kind
@@ -279,13 +294,15 @@ function renderGroup(kind,section) {
       const locked=!text && (!rights.allowed('voice') || c.canUse===false)
       const listenOnly=!text && !locked && rights.member.voiceMuted
       const selected=text ? c.id===channel.id : c.id===voice.channelId
-      const symbol=!text?'volume':c.name==='анонсы'?'announcement':'hash'
-      const inCall=state.voice.members.filter(p=>p.channel===c.id)
+      const favorite=text && switcher.favorite(c.id)
+      const symbol=!text?'volume':favorite?'star':c.name==='анонсы'?'announcement':'hash'
+      const inCall=listeners.get(c.id)||[]
       const saved=text && !selected && drafts.has(c.id)
-      const hint=locked?'Недоступно для вашей роли':listenOnly?'Только прослушивание':c.name+(saved?' · Черновик':'')
+      const hint=locked?'Недоступно для вашей роли':listenOnly?'Только прослушивание':
+        c.name+(favorite?' · В избранном':'')+(saved?' · Черновик':'')
       const count=mentions.channel(c.id)
       return `<div class="channel-line"><button class="row channel ${selected?'selected':''}${count.unread?' has-unread':''}" data-id="${c.id}" data-action="${text?'open':'voice'}" aria-current="${selected}" title="${escape(hint)}"
-        ${locked?'aria-disabled="true"':''} ${listenOnly?'data-listen-only="true"':''}>
+        ${locked?'aria-disabled="true"':''} ${listenOnly?'data-listen-only="true"':''} ${favorite?'data-favorite':''}>
         ${icon(listenOnly?'muted':symbol)}<span class="cut">${escape(c.name)}</span>
         ${saved?`<span class="draft" role="img" aria-label="Черновик">${icon('pencil',15)}</span>`:''}${c.private||locked?icon('lock',15):''}
         ${server.magic===c.id?`<span class="magic-flag" title="Открыт для Магии">${icon('magic',15)}</span>`:''}
@@ -300,8 +317,13 @@ function renderGroup(kind,section) {
     }).join('')}</section>`
 }
 const collapsed=new Set()
+let lastStatus
 function renderChannels(){
-  put('#channels',renderGroup('text')+renderGroup('voice')+(server.sections||[]).map(s=>renderGroup('section',s)).join(''))
+  const channels=grouped(server.channels,c=>c.section||c.kind)
+  const listeners=grouped(state.voice.members,p=>p.channel)
+  const group=(kind,section)=>renderGroup(kind,section,channels.get(section?.id||kind)||[],listeners)
+  put('#channels',group('text')+group('voice')+(server.sections||[]).map(s=>group('section',s)).join(''))
+  lastStatus=voice.status
 }
 async function leaveCall() {
   await voice.leave()
@@ -368,9 +390,9 @@ function syncCallHealth() {
     if(row.dataset.state!==tone) row.dataset.state=tone
   }
 }
-let lastStatus
 function renderCall() {
   syncTray()
+  manage.sync()
   const link=voice.link
   for(const root of [$('#call'),$('#channels')]) {
     if(root.dataset.link!==link) root.dataset.link=link
@@ -394,16 +416,12 @@ function renderCall() {
     const hint=on || waiting?' · Ctrl+Shift+E':''
     return `<button class="icon share" data-action="${kind}" data-paused="${paused}" aria-pressed="${on}" aria-busy="${waiting}" title="${label}${hint}" aria-label="${label}">${icon(paused?'pause':kind)}</button>`
   }
-  if(lastStatus!==voice.status && server && channel) {
-    lastStatus=voice.status
-    renderChannels()
-    renderPeople()
-  }
+  if(lastStatus!==voice.status && server && channel) renderChannels()
   const back=room && !voice.connecting && origin.id!==server?.id
   const title=back?`Вернуться к звонку · ${escape(origin.name)}`:''
   const muted=voice.muted||voice.deafened
   const mic=voice.serverMuted?`<button class="icon off" disabled title="Микрофон отключён на сервере" aria-label="Микрофон отключён на сервере">${icon('muted')}</button>`:
-    voice.mic.missing?btn('reconnectMic','muted','Переподключить микрофон','','off'):
+    voice.mic.missing?btn('reconnectMic','muted',voice.mic.listener?'Подключить микрофон':'Переподключить микрофон','','off'):
     btn('mute',muted?'muted':'mic',muted?'Включить микрофон':'Отключить микрофон','',muted?'off':'')
   const phones=btn('deafen',voice.deafened?'deaf':'headphones',(voice.deafened?'Включить звук':'Отключить звук')+' · Громкость колёсиком или ПКМ','',voice.deafened?'off':'')
   if($('#quickCall')) put('#quickCall',mobile() && active?
@@ -459,9 +477,10 @@ function renderPeople() {
   const list=server.members.slice().sort((a,b)=>Number(users.get(b.id).online)-Number(users.get(a.id).online)||
     (b.id===state.me)-(a.id===state.me)||users.get(a.id).name.localeCompare(users.get(b.id).name,'ru'))
   const roleOrder=r=>({owner:0,admin:1,moderator:2,member:4,guest:5,none:6})[r.id]??3
+  const byRole=grouped(list,m=>m.role)
   const parts=[...server.roles].sort((a,b)=>roleOrder(a)-roleOrder(b)).map(role=>{
-    const people=list.filter(m=>m.role===role.id)
-    if(!people.length)return ''
+    const people=byRole.get(role.id)
+    if(!people)return ''
     return `<section class="group" data-role="${role.id}">${title(escape(role.name),people.length)}
       ${people.map(({id})=>{
         return `<button class="row member ${users.get(id).online?'':'away'}" data-action="member" data-id="${id}" title="${escape(users.get(id).name)} · ${escape(role.name)}">
@@ -495,13 +514,17 @@ function renderPeople() {
 }
 function renderNav() {
   const brand = '<span class="brand"><img src="/mark.svg" alt="">mortcord</span>'
+  const face='<img decoding="async" alt="">'
   put('#servers',`<button class="home-button" data-action="homeMenu" aria-label="Меню Mortcord" title="Открыть меню Mortcord"><img class="mark" src="/mark.svg" alt=""></button><span class="divider"></span>
     <div class="server-list">${state.servers.map(s=>`<button class="server-tile ${s.id===server.id?'current':''}" data-action="server" data-id="${s.id}" aria-label="${escape(s.name)}">
-      ${serverImage(s.avatar)||initial(s.name)}${mentions.badge(mentions.server(s.id))}</button>`).join('')}</div>
+      ${s.avatar?face:initial(s.name)}${mentions.badge(mentions.server(s.id))}</button>`).join('')}</div>
     ${state.canCreateServer===false?'':btn('create','plus','Создать сервер')}${btn('join','compass','Войти на сервер')}${btn('theme','palette','Оформление')}`)
   put('#server',`<div class="brand-row">${brand}${btn('switchChat','switchChat','Перейти к чату (Ctrl+J)')}</div>
     <button class="cover" data-server="${server.id}" data-version="${Number(server.banner)||0}" data-action="settings" title="${escape(server.name)} · Настройки сервера">
-      ${serverImage(server.avatar)}<span class="cut">${escape(server.name)}</span>${icon('down',18)}</button>`)
+      ${server.avatar?face:''}<span class="cut">${escape(server.name)}</span>${icon('down',18)}</button>`)
+  const tiles=$('#servers .server-list').children
+  state.servers.forEach((s,i)=>{if(s.avatar)paintServerFace(tiles[i].firstElementChild,s.avatar)})
+  if(server.avatar)paintServerFace($('#server .cover img'),server.avatar)
   renderChannels()
   put('#profile',`<button class="row" data-action="profile" title="Настройки профиля">
     ${avatar(state.me,true)}<span class="bio"><strong class="cut">${escape(users.get(state.me).name)}</strong><small>${offline?'Нет связи':statusLabel(users.get(state.me))}</small></span>${icon('settings',19)}</button>${btn('audio','audio','Микрофон и звук')}`)
@@ -622,6 +645,7 @@ function render() {
     $('#app').classList.remove('members-open','nav-open')
   }
   if(start) {
+    manage.close()
     switcher.sync()
     if(!onboarding) rememberChats()
     return startScreen(onboarding)
@@ -745,7 +769,7 @@ async function findConversation(button) {
     await refresh()
     if(server?.id!==result.id || !server.channels.some(c=>c.id===result.channel && c.kind==='voice' && c.canUse))
       throw new Error('Вступление завершено. Проверьте доступ к голосовому каналу.')
-    await voice.join(result.channel,state.voice.relay===true,state.voice.magic===true,state.voice.video===true,state.voice.videoRelay===true)
+    await joinVoice(result.channel)
     await refresh()
   } catch(error) {
     if(dialog.open) dialog.close()
@@ -822,9 +846,16 @@ function leaveDialog() {
   modal('Покинуть «'+server.name+'»?',`<p>${info}</p>`+successor,'leave','Покинуть сервер')
   $('#edit .primary').classList.add('danger')
 }
+async function joinVoice(id,listener=false) {
+  const target=server?.channels.find(c=>c.id===id && c.kind==='voice')
+  if(!target || !rights.allowed('voice') || target.canUse===false)
+    return notify('Канал недоступен для вашей роли')
+  const {relay,magic,video,videoRelay}=state.voice
+  await voice.join(id,relay===true,magic===true,video===true,videoRelay===true,listener || !!rights.member.voiceMuted)
+}
 async function action(button) {
   const {action:a,id,emoji}=button.dataset
-  if(matching && ['voice','homeMenu','create','join','restore','settings','server'].includes(a)) return
+  if(matching && ['voice','listenVoice','homeMenu','create','join','restore','settings','server'].includes(a)) return
   const n=Number(id)
   switch(a) {
     case 'homeMenu':
@@ -872,6 +903,10 @@ async function action(button) {
       }
       break
     case 'switchChat': drawer();switcher.show();break
+    case 'favoriteChannel':
+      switcher.toggleFavorite(n)
+      renderChannels()
+      break
     case 'bookmarks': drawer();bookmarks.show();break
     case 'inbox': drawer();bookmarks.inbox();break
     case 'bookmark': bookmarks.toggle(n);break
@@ -1034,8 +1069,8 @@ async function action(button) {
       await refresh()
       break
     case 'voice':
-      if(!rights.allowed('voice') || server.channels.find(c=>c.id===n)?.canUse===false) return notify('Канал недоступен для вашей роли')
-      await voice.join(n,state.voice.relay===true,state.voice.magic===true,state.voice.video===true,state.voice.videoRelay===true)
+    case 'listenVoice':
+      await joinVoice(n,a==='listenVoice')
       await refresh()
       break
     case 'retryVoice':

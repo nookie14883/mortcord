@@ -125,7 +125,9 @@ function observeAudio(synthetic) {
     Object.defineProperty(this,'sinkId',{value:id,configurable:true})
   }
   const request = media.getUserMedia.bind(media)
+  window.inputRequests=0
   media.getUserMedia = async constraints => {
+    if(constraints.audio) window.inputRequests++
     if(constraints.audio?.deviceId?.exact==='denied-input') {
       await new Promise(resolve=>{window.releaseInput=resolve})
       throw new DOMException('Нет доступа', 'NotAllowedError')
@@ -641,6 +643,32 @@ async function checkBuffer(page) {
   assert.deepEqual(steps,[null,100,100,100,100,100,55,55,55,null])
 }
 
+async function checkListenOnly(page,room) {
+  const before=await page.evaluate(()=>inputRequests)
+  await room(page,'Лобби').click({button:'right'})
+  await page.click('#actions [data-action=listenVoice]')
+  await page.locator('#transmission').filter({hasText:'Слушатель'}).waitFor()
+  await status(page,'Алиса','mic')
+  await page.keyboard.press('Control+Shift+KeyM')
+  await click(page,'reconnectMic')
+  await page.selectOption('#micDevice','denied-input')
+  await page.evaluate(()=>navigator.mediaDevices.dispatchEvent(new Event('devicechange')))
+  await page.click('#micReset')
+  await page.keyboard.press('Escape')
+  await room(page,'Переговорная').click()
+  await room(page,'Переговорная').and(page.locator('[aria-current=true]')).waitFor()
+  await page.locator('#transmission').filter({hasText:'Слушатель'}).waitFor()
+  await click(page,'leave')
+  await page.locator('#call [data-action=leave]').waitFor({state:'detached'})
+  assert.equal(await page.evaluate(()=>inputRequests),before,'Вход, настройки и переход слушателя не открывают устройство')
+  await room(page,'Лобби').click()
+  await page.waitForFunction(()=>mic.readyState==='live')
+  assert.equal(await page.evaluate(()=>inputRequests),before+1)
+  assert.equal(await page.evaluate(()=>mic.enabled),false,'Состояние мута сохраняется после выхода')
+  await click(page,'leave')
+  await page.waitForFunction(()=>mic.readyState==='ended')
+}
+
 async function checkDisconnectedMic(owner,peer) {
   await peer.evaluate(()=>{
     window.beforeUnplug=window.call
@@ -1053,12 +1081,25 @@ async function main() {
     await owner.waitForFunction(()=>window.call.connectionState==='closed')
     await checkCues(peer,'leave')
     await checkCues(owner,'peerOut')
+    const beforeListen=await peer.evaluate(()=>inputRequests)
+    await peer.locator('[data-action=voice][data-listen-only=true]').filter({hasText:'Лобби'}).waitFor()
     await room(peer,'Лобби').click()
     await waitForAudio(peer)
     await checkCues(peer,'join')
     await checkCues(owner,'peerIn')
+    await audioPanel(peer)
+    assert.ok(await peer.isDisabled('#micTest'),'При ограничении сервера слушатель не подключает микрофон')
+    await peer.keyboard.press('Escape')
     await setServerMute(owner,peer,false)
     await silent(owner,'Микрофон слушателя открылся без его участия')
+    await status(owner,'Борис','mic')
+    assert.equal(await peer.evaluate(()=>inputRequests),beforeListen)
+    await click(peer,'reconnectMic')
+    await peer.click('#micTest')
+    await peer.waitForFunction(()=>mic.readyState==='live' && !mic.enabled)
+    assert.equal(await peer.evaluate(()=>inputRequests),beforeListen+1)
+    await peer.keyboard.press('Escape')
+    await silent(owner,'Автоматическая передача после подключения микрофона слушателем')
     await click(peer,'mute')
     await checkCues(peer,'unmute')
     await audible(owner,'Не удалось включить микрофон после снятия ограничений')
@@ -1091,6 +1132,7 @@ async function main() {
     await click(owner, 'leave')
     assert.equal(await owner.evaluate(() => window.mic.readyState), 'ended')
     await checkCues(owner,'leave')
+    await checkListenOnly(owner,room)
     assert.deepEqual(errors, [])
     await checkMissingRtp(profile,open,enter)
     assert.deepEqual(errors, [])

@@ -101,6 +101,7 @@ export function audioControls(voice,dialog,modal,notify) {
   const panel=()=>byId('micPanel')
   const zeroGain=()=>!mic.settings.calibrate && mic.settings.gain===0
   const testBlocked=()=>!mic.testing && (voice.connecting || !!mic.switching || !!mic.routing ||
+    (mic.listener && voice.serverMuted) ||
     (!mic.missing && (zeroGain() || Boolean(voice.channelId && voice.deafened))))
   let cueContext
   function stopCue() {
@@ -174,7 +175,7 @@ export function audioControls(voice,dialog,modal,notify) {
     if(!row) return
     const s=mic.settings
     const muted=voice.muted||voice.deafened||voice.serverMuted
-    const label=voice.serverMuted?'Микрофон отключён на сервере':mic.missing?'Нет микрофона':mic.testing?'Проверка · звук только у вас':
+    const label=voice.serverMuted?'Микрофон отключён на сервере':mic.listener?'Слушатель':mic.missing?'Нет микрофона':mic.testing?'Проверка · звук только у вас':
       muted?'Микрофон выключен':zeroGain()?'Усиление 0 %':!ready?'':sending?'Передача голоса':
       s.mode==='ptt'?'Удерживайте '+keyLabel(s.key):'Связь готова'
     if(row.textContent!==label) row.textContent=label
@@ -358,7 +359,7 @@ export function audioControls(voice,dialog,modal,notify) {
     test.textContent=mic.missing?(mic.switching?'Подключение…':'Подключить'):mic.testing?'Остановить':'Проверить'
     byId('micReplay').hidden=!mic.canReplay || mic.testing || mic.missing
     byId('micReplay').disabled=test.disabled
-    byId('micDevice').disabled=mic.testing
+    byId('micDevice').disabled=mic.testing || (mic.listener && mic.switching)
     byId('micDevice').setAttribute('aria-busy',String(!!mic.switching && !mic.testing))
     byId('micOutput').disabled=mic.testing || voice.connecting || !!mic.routing
     byId('micOutput').setAttribute('aria-busy',String(!!mic.routing))
@@ -376,7 +377,9 @@ export function audioControls(voice,dialog,modal,notify) {
     else if(report?.threshold) fix.textContent='Снизить порог до '+report.threshold+' дБ'
     const pending=mic.routing?'Переключение звука…':mic.switching && !mic.testing?'Подключение микрофона…':''
     hint.classList.toggle('invalid',!pending && !mic.testing && (!!mic.testWarning || (!mic.missing && zeroGain())))
-    hint.textContent=pending || (mic.missing?'Выберите устройство или подключите прежнее. После подключения микрофон останется выключенным.':
+    hint.textContent=pending || (mic.listener && voice.serverMuted?'Включить микрофон можно после снятия ограничения.':
+      mic.listener?'Микрофон не используется. После подключения включите его в звонке.':
+      mic.missing?'Выберите устройство или подключите прежнее. После подключения микрофон останется выключенным.':
       zeroGain()?'Увеличьте усиление выше 0 % или включите автокалибровку.':
       phase==='playing'?'Звук только у вас. Запись не сохраняется на диск.':
       mic.testWarning || report?.text || (voice.channelId && voice.deafened?'Для проверки включите звук в звонке.':
@@ -429,7 +432,7 @@ export function audioControls(voice,dialog,modal,notify) {
     }
     const label=phase==='starting'?'Подключение…':phase==='recording'?'Запись · '+left+' с':
       phase==='playing'?'Прослушивание':!voice.channelId?'Микрофон не активен':
-      mic.missing?'Устройство отключено':voice.serverMuted?'Микрофон отключён на сервере':
+      voice.serverMuted?'Микрофон отключён на сервере':mic.listener?'Слушатель':mic.missing?'Устройство отключено':
       voice.deafened||voice.muted?'Микрофон выключен':zeroGain()?'Усиление 0 %':
       sending?(ready?'Передача голоса':'Микрофон активен'):
       mic.settings.mode==='ptt'?'Рация на паузе':'Ожидание голоса'
@@ -537,6 +540,7 @@ export function audioControls(voice,dialog,modal,notify) {
           echo:true,agc:false,calibrate:false,deviceId:'',global:false})
       }
       if(button.id==='micTest' || button.id==='micReplay') {
+        if(testBlocked()) return
         stopCue()
         error('')
         try {

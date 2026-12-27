@@ -1361,6 +1361,13 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
     closeCapture(tail);
   }
 
+  function stopSilence(c) {
+    if (!c.silence) return;
+    c.silence.stop();
+    c.silence.disconnect();
+    c.silence = null;
+  }
+
   function closeCapture(tail) {
     const c = active;
     active = null;
@@ -1369,6 +1376,7 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
     speech(false);
     if (!c) return;
     clearPreview(c);
+    stopSilence(c);
     stopTracks(c.output?.stream);
     stopTracks(c.raw);
     c.source?.disconnect();
@@ -1417,6 +1425,10 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
     sync();
     let raw;
     try {
+      if (!c.node) {
+        await prepareProcessor(c);
+        if (!current()) return;
+      }
       raw = await navigator.mediaDevices.getUserMedia({video:false, audio:{
         channelCount:1, echoCancellation:prefs.echo, noiseSuppression:prefs.noise,
         autoGainControl:agc(prefs),
@@ -1432,10 +1444,11 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
       track.enabled = false;
       const source = c.context.createMediaStreamSource(raw);
       source.connect(c.node);
+      stopSilence(c);
       c.source?.disconnect();
       stopTracks(c.raw);
       const restored = c.missing;
-      Object.assign(c, {raw, source, prefs, switching:false, missing:false, flowing:false});
+      Object.assign(c, {raw, source, prefs, switching:false, missing:false, listener:false, flowing:false});
       track.onended = () => disconnected(c,raw);
       track.onmute = track.onunmute = () => {
         if (c !== active || c.raw !== raw) return;
@@ -1477,44 +1490,68 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
     persist();
     const reset = ['mode','key','global','calibrate'].some(k => previous[k] !== settings[k]);
     if (reset || (!settings.calibrate && !settings.gain)) held = false;
+    // Choosing an input or resetting settings is not consent to capture.
+    if (active?.listener) {
+      active.prefs = settings;
+      return;
+    }
     if ((active?.raw || active?.missing) && changed(previous,settings) &&
         (!active.missing || previous.deviceId!==settings.deviceId)) return replaceInput(active);
     if (active?.raw && !active.switching) active.prefs = settings;
     sync(reset || (!settings.calibrate && (!settings.gain || !previous.gain)));
   }
 
-  async function start(testing = false, keep = false) {
+  async function prepareProcessor(c) {
+    const {context} = c;
+    await context.audioWorklet.addModule(import.meta.url);
+    if (active !== c) return;
+    c.node = new AudioWorkletNode(context,'mortcord-mic',{
+      channelCount:1, channelCountMode:'explicit', outputChannelCount:[1],
+    });
+    c.node.connect(c.output);
+    c.node.onprocessorerror = () => fail(c);
+    c.node.port.onmessage = ({data}) => {
+      if (active !== c || c.epoch !== data.epoch) return;
+      if (data.expired) return press(false);
+      if (data.clip) return playTest(c, data.clip, data.hot, data.inputClipped);
+      if (!c.flowing && !c.phase && Number.isFinite(data.level)) {
+        c.flowing = true;
+        onInput();
+      }
+      if (data.calibration) c.calibration = data.calibration;
+      level = data.level;
+      if (c.phase === 'recording' && Number.isFinite(level)) c.testLevels.push(level);
+      transmitting = data.open;
+      speech(data.speaking);
+    };
+  }
+
+  async function start(testing = false, keep = false, listener = false) {
     stop();
-    if (!navigator.mediaDevices?.getUserMedia || !window.AudioWorkletNode) {
+    if (!listener && (!navigator.mediaDevices?.getUserMedia || !window.AudioWorkletNode)) {
       throw new Error('Для микрофона нужны Web Audio и доступ через localhost или HTTPS.');
     }
     const context = new AudioContext({latencyHint:'interactive'});
     const c = active = {context, standalone:testing, phase:testing ? 'starting' : '', request:0, epoch:0};
     try {
-      await Promise.all([context.resume(), context.audioWorklet.addModule(import.meta.url)]);
-      if (active !== c) return;
-      c.node = new AudioWorkletNode(context,'mortcord-mic',{
-        channelCount:1, channelCountMode:'explicit', outputChannelCount:[1],
-      });
       c.output = context.createMediaStreamDestination();
       c.output.stream.getAudioTracks()[0].enabled = false;
-      c.node.connect(c.output);
-      c.node.onprocessorerror = () => fail(c);
-      c.node.port.onmessage = ({data}) => {
-        if (active !== c || c.epoch !== data.epoch) return;
-        if (data.expired) return press(false);
-        if (data.clip) return playTest(c, data.clip, data.hot, data.inputClipped);
-        if (!c.flowing && !c.phase && Number.isFinite(data.level)) {
-          c.flowing = true;
-          onInput();
-        }
-        if (data.calibration) c.calibration = data.calibration;
-        level = data.level;
-        if (c.phase === 'recording' && Number.isFinite(level)) c.testLevels.push(level);
-        transmitting = data.open;
-        speech(data.speaking);
-      };
-      await replaceInput(c);
+      // Negotiate a disabled audio track without opening any physical input.
+      // Defer even the input worklet until the explicit Connect action.
+      if (listener) {
+        Object.assign(c,{listener:true,missing:true,prefs:settings});
+        // An unconnected destination can stop producing frames in Chromium.
+        // Keep RTP flowing for the peer's two-way transport check while muted.
+        c.silence = context.createConstantSource();
+        c.silence.offset.value = 0;
+        c.silence.connect(c.output);
+        c.silence.start();
+        await context.resume();
+      } else {
+        await Promise.all([context.resume(), prepareProcessor(c)]);
+        if (active !== c) return;
+        await replaceInput(c);
+      }
       if (active !== c) return;
       await route(context);
       if (active !== c) return;
@@ -1523,7 +1560,7 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
     } catch (error) {
       if (active !== c) return;
       stop();
-      if (!c.node) throw new Error('Не удалось запустить обработку микрофона.');
+      if (!listener && !c.node) throw new Error('Не удалось запустить обработку микрофона.');
       throw error;
     }
   }
@@ -1676,7 +1713,7 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
   });
   window.addEventListener('pagehide',stop);
 
-  return {start, stop, allow, get context() { return active?.context; },
+  return {start, listen:() => start(false,false,true), stop, allow, get context() { return active?.context; },
     get ready() {
       const c = active;
       if (!c?.output || c.output.stream.getAudioTracks()[0]?.readyState !== 'live') return false;
@@ -1691,6 +1728,7 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
     get outputId() { return outputId; },
     get routing() { return routing; },
     get missing() { return !!active?.missing; },
+    get listener() { return !!active?.listener; },
     get switching() { return !!active?.switching; },
     get settings() { return settings; },
     get level() { return level; },

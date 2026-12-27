@@ -11,6 +11,7 @@
   font-size:13px;font-weight:600;color:var(--soft);white-space:nowrap;
 }
 #switchFilters span {font-size:12px;font-variant-numeric:tabular-nums;color:var(--muted)}
+#switchFilters b {font-weight:inherit}
 :is(#switchFilters,#allFilters) button[aria-pressed=true] {background:var(--active);color:var(--accent)}
 #switchFilters button[aria-pressed=true] span {color:inherit}
 #switchFilters button:disabled {color:var(--muted);background:none;opacity:.65}
@@ -46,6 +47,8 @@
 #switchList [aria-selected=true] :is(small,.switch-name svg) {color:var(--soft)}
 #switchList :is(.mention-badge,.unread-badge) {margin:0}
 .switch-draft {display:flex;color:var(--accent)}
+.switch-star {display:flex;color:var(--crown)}
+.switch-star svg,#switchFilters [data-filter=favorites][aria-pressed=true] svg {fill:currentColor}
 #switchEmpty {padding:32px 12px;text-align:center;color:var(--muted);font-size:14px}
 :is(#switcher,.message-picker) footer {
   display:flex;align-items:center;gap:6px;border-top:1px solid var(--line);margin:8px 3px 0;
@@ -61,9 +64,11 @@
 }
 @media(max-width:440px) {
   :is(#switchFilters,#allFilters) button {gap:3px;padding:4px 6px;font-size:12px}
-  #switchFilters [data-filter=drafts] svg {display:none}
+  #switchFilters:not(:has([data-filter=favorites]:not([hidden]))) [data-filter=drafts] svg {display:none}
+  #switchFilters:has([data-filter=favorites]:not([hidden])) [data-filter=drafts] b {display:none}
 }
 @media(max-width:320px) {
+  #switchFilters button {padding-inline:4px}
   #allFilters svg {display:none}
 }
 .message[data-bookmarked]>.copy::before {
