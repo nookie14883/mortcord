@@ -13,6 +13,7 @@ button[data-wheel-level]::after {content:attr(data-wheel-level);font:700 11px/1 
 #micPanel .mic-result button[hidden] {display:none}
 #micPanel .mic-result button:enabled:hover {background:var(--accent);color:var(--accent-ink)}
 #micPanel #micLevel {color:var(--soft)}
+#micPanel #micMeter:not(.sending)::-webkit-meter-optimum-value {background:var(--muted)}
 #micPanel .mic-scale {position:relative;display:block}
 #micPanel #micGate {position:absolute;top:-2px;bottom:-2px;width:3px;margin-left:-1.5px;border-radius:4px;background:var(--accent);box-shadow:0 0 0 1px var(--panel);cursor:help}
 #micPanel #micTest,#micPanel #cuePreview {background:var(--active)}

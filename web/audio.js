@@ -162,10 +162,11 @@ export function audioControls(voice,dialog,modal,notify) {
     const live=voice.channelId && !mic.missing && !mic.testing && !voice.muted && !voice.deafened && !voice.serverMuted &&
       (mic.settings.calibrate || mic.settings.gain) && (mic.settings.mode!=='ptt' || localDown || nativeDown)
     // renderCall обновляет состояние по событию. Не опрашиваем соединения на каждом отсчёте шкалы.
-    const ready=(byId('call')?.dataset.link ?? voice.link ?? 'ready')==='ready'
+    const link=byId('call')?.dataset.link ?? voice.link ?? 'ready'
+    const ready=link==='ready'
     const sending=live && mic.transmitting && (mic.speaking || mic.settings.mode==='ptt')
     if(voice.channelId) status(ready,sending)
-    if(el) meter(el,ready,sending)
+    if(el) meter(el,link,sending)
     // AudioWorklet выдаёт уровень до 30 раз/с независимо от частоты экрана.
     // Вне настроек нужен лишь статус звонка, а при простое достаточно событий.
     schedule(el && (live || mic.testing) ? 34 : live && ready ? 100 : 0)
@@ -398,20 +399,20 @@ export function audioControls(voice,dialog,modal,notify) {
     draw()
     sync()
   }
-  function meter(el,ready,sending) {
+  function meter(el,link,sending) {
     if(el.dataset.phase!==mic.testPhase || byId('micTest').disabled!==testBlocked() ||
       el.dataset.missing!==String(!!mic.missing) || el.dataset.replay!==String(!!mic.canReplay)) preview(el)
     const hint=byId('autoHint'), ptt=mic.settings.mode==='ptt'
     const auto=mic.settings.calibrate && mic.calibration
+    // Both the readout and marker use the post-gain scale. The DSP gates before gain.
+    const gate=mic.settings.calibrate ? (auto?auto.threshold+auto.gain:null) : mic.settings.threshold
     const summary=auto?
-      (ptt?'':'Порог '+auto.threshold+' дБ · ')+'Усиление '+(auto.gain>0?'+':'')+auto.gain+' дБ':
+      (ptt?'':'Порог '+gate+' дБ · ')+'Усиление '+(auto.gain>0?'+':'')+auto.gain+' дБ':
       ptt?'Подстраивает усиление под голос':'Подстраивает порог и усиление под голос'
     if(hint.textContent!==summary) hint.textContent=summary
     const phase=mic.testPhase
     const progress=phase?mic.testProgress:0
-    // The meter includes gain. Auto-calibration reports its gate before gain.
     const mark=byId('micGate')
-    const gate=mic.settings.calibrate ? (auto?auto.threshold+auto.gain:null) : mic.settings.threshold
     const hide=ptt || phase==='playing' || !Number.isFinite(gate)
     if(mark.hidden!==hide) mark.hidden=hide
     if(!hide && mark.style.left!==(gate+100)+'%') {
@@ -426,6 +427,7 @@ export function audioControls(voice,dialog,modal,notify) {
       readout=left+' с'
     } else {
       const meter=byId('micMeter'), value=mic.level
+      meter.classList.toggle('sending',!!sending && (link==='ready' || link==='partial'))
       const level=Number.isFinite(value)?Math.max(-100,Math.min(value,0)):-100
       if(meter.value!==level) meter.value=level
       readout=level<=-99?'−∞ дБ':Math.round(level)+' дБ'
@@ -434,7 +436,8 @@ export function audioControls(voice,dialog,modal,notify) {
       phase==='playing'?'Прослушивание':!voice.channelId?'Микрофон не активен':
       voice.serverMuted?'Микрофон отключён на сервере':mic.listener?'Слушатель':mic.missing?'Устройство отключено':
       voice.deafened||voice.muted?'Микрофон выключен':zeroGain()?'Усиление 0 %':
-      sending?(ready?'Передача голоса':'Микрофон активен'):
+      sending?(link==='ready'?'Передача голоса':link==='partial'?'Связь не со всеми':
+        link==='waiting'?'Вы одни в канале':'Сигнал на входе'):
       mic.settings.mode==='ptt'?'Рация на паузе':'Ожидание голоса'
     const status=byId('micStatus'), level=byId('micLevel')
     if(status.textContent!==label) status.textContent=label
@@ -454,7 +457,7 @@ export function audioControls(voice,dialog,modal,notify) {
       <div class="mic-monitor"><div class="mic-readout">
           <div><span id="micStatus"></span><span id="micLevel"></span></div>
           <span class="mic-scale">
-            <meter id="micMeter" aria-label="Уровень микрофона" min="-100" max="0" value="-100"></meter>
+            <meter id="micMeter" aria-label="Уровень входа после усиления" title="Вход после усиления. Зелёный цвет означает передачу голоса." min="-100" max="0" value="-100"></meter>
             <span id="micGate" hidden></span>
           </span>
           <progress id="micProgress" aria-label="Прослушивание" max="1" value="0" hidden></progress>

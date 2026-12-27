@@ -684,12 +684,54 @@ if (typeof registerProcessor === 'function') {
     }
   }
 
+  // Pitch alone also matches motors. Track a quiet peak that stays in the
+  // same FFT bins, with little energy in the upper speech harmonics.
+  class RoomTone {
+    reset() {
+      this.centre = this.duration = this.missed = 0;
+      this.level = -100;
+    }
+
+    observe(filter, seconds) {
+      const {power,size} = filter, step = sampleRate / size;
+      let total = 0, upper = 0, peak = 1;
+      for (let k=1; k<power.length; k++) {
+        total += power[k];
+        if (k*step < 500 && power[k] > power[peak]) peak = k;
+        if (k*step > 670) upper = Math.max(upper,power[k]);
+      }
+      const band = power[peak-1] + power[peak] + power[peak+1];
+      const level = db(4 * total / (size*size));
+      // Avoid learning a clean note or a vowel with prominent overtones.
+      if (level < -63 || level > -30 || band < .6*total || band > .99*total || upper > .006*total) {
+        // A single noisy frame must not restart learning a known motor.
+        this.missed += seconds;
+        if (this.missed > .045) this.duration = 0;
+        return;
+      }
+      this.missed = 0;
+      const centre = step * (peak + (power[peak+1] - power[peak-1]) / band);
+      if (centre < 108) {
+        this.duration = 0;
+        return;
+      }
+      if (!this.duration || Math.abs(centre-this.centre) > 15 || Math.abs(level-this.level) > 6) {
+        this.centre = centre;
+        this.level = level;
+        this.duration = 0;
+      }
+      this.level += .18 * (level-this.level);
+      this.duration = Math.min(1,this.duration + seconds);
+    }
+  }
+
   registerProcessor('mortcord-mic', class extends AudioWorkletProcessor {
     constructor(options) {
       super();
       this.delay = new Float32Array(Math.round(sampleRate * 0.04));
       this.smoothed = new Float32Array(this.delay.length);
       this.filter = new NoiseFilter();
+      this.roomTone = new RoomTone();
       this.tone = new ToneFilter();
       this.mains = new Mains();
       this.slopes = new Float32Array(Math.max(2,Math.round(sampleRate*.016/128)));
@@ -710,6 +752,9 @@ if (typeof registerProcessor === 'function') {
           this.delay.fill(0);
           this.smoothed.fill(0);
           this.filter.reset();
+          this.roomTone.reset();
+          this.keyUntil = this.air = 0;
+          this.lastDiff = this.firstPower = this.secondPower = 0;
           this.frame.fill(0);
           this.mains.reset();
           this.slopes.fill(0);
@@ -926,6 +971,7 @@ if (typeof registerProcessor === 'function') {
         this.filter.impact = Math.max(this.filter.impact, sampleRate * .046);
       }
       if (isolated) {
+        this.keyUntil = currentTime + .095;
         this.ringing = sampleRate * .03;
         this.tail = Math.round(sampleRate * .018);
         this.candidate = 0;
@@ -982,14 +1028,28 @@ if (typeof registerProcessor === 'function') {
         this.mains.clean(input,frame);
         input = frame;
       }
-      let sum = 0, diff = 0, last = this.last;
+      const auto = p.calibrate && p.automatic && p.noise;
+      let sum = 0, diff = 0, last = this.last, second = 0, delta = this.lastDiff;
       for (let i = 0; i < n; i++) {
         const x = input[i];
+        const d = x - last;
         sum += x * x;
-        diff += (x - last) * (x - last);
+        diff += d*d;
+        if (auto) second += (d-delta)*(d-delta);
+        delta = d;
         last = x;
       }
+      this.lastDiff = delta;
       this.last = last;
+      // Broad air noise has much more energy at the very top of the
+      // spectrum than a voiced onset or a band-limited "sh".
+      if (auto) {
+        const follow = 1 - Math.exp(-n/(sampleRate*.009));
+        this.firstPower += follow * (diff/n-this.firstPower);
+        this.secondPower += follow * (second/n-this.secondPower);
+      }
+      const air = auto && this.secondPower > 1.93*this.firstPower;
+      this.air = air && !this.voiced ? Math.min(sampleRate*.1,this.air+n) : 0;
       const power = sum / n, high = diff / n * (sampleRate / 48000) ** 2;
       // A low-frequency wave alone is too slow to count as speech.
       this.slopes[this.slopeIndex] = high - .000088*power;
@@ -1013,6 +1073,10 @@ if (typeof registerProcessor === 'function') {
       const smoothing = Math.exp(-n / (sampleRate * (power > this.power ? 0.006 : 0.025)));
       this.power = power + (this.power - power) * smoothing;
       const signal = db(this.power);
+      this.peak = Math.max(raw, this.peak - 420 * n / sampleRate);
+      // The slow meter can still be high while the actual key resonance
+      // is fading by more than 10 dB. A fresh syllable lifts the peak again.
+      const keyTail = auto && currentTime < this.keyUntil && this.peak < signal - 6;
       if (signal < this.floor + 4 && !this.fricative) this.quiet = true;
       // Typing can keep the broad-band envelope above the "quiet" line.
       // A sustained increase in the sibilant band still marks an onset.
@@ -1038,8 +1102,9 @@ if (typeof registerProcessor === 'function') {
       if (p.calibrate || p.noise) {
         this.measured += n;
         if (this.measured >= sampleRate * .016) {
+          if (auto) this.roomTone.observe(this.filter,this.measured/sampleRate);
           this.measured = 0;
-          this.voiced = !this.ringing && raw > -65 && this.period() > 0;
+          this.voiced = !keyTail && !this.ringing && raw > -65 && this.period() > 0;
           this.voicedFrames = this.voiced ? this.voicedFrames+1 : 0;
           if (this.voiced && this.motion > 0 && signal > this.floor + 5) this.protect = sampleRate * .135;
           if (!this.voiced && !this.burst && !this.ringing && !consonant) {
@@ -1052,6 +1117,17 @@ if (typeof registerProcessor === 'function') {
       }
       this.freeze = this.voiced || this.protect || this.burst || this.ringing || consonant || signal > this.floor + 8
         ? sampleRate * .08 : Math.max(0,this.freeze - n);
+      // When speech starts on top of a fan, the pitch can briefly be
+      // ambiguous. Require several matching spectra before bridging it.
+      const overlap = auto && !air && !this.ringing && !this.burst && !this.filter.impact &&
+        currentTime >= this.keyUntil && this.filter.neural?.support >= 3 && signal >= this.floor+3;
+      const drone = auto && !overlap && this.roomTone.duration >= .32 && signal < this.roomTone.level+6 &&
+        raw < this.roomTone.level+9 && !consonant && !this.burst;
+      if (drone) {
+        this.freeze = 0;
+        this.floor += (this.roomTone.level-this.floor)*(1-Math.exp(-n/(sampleRate*.08)));
+        if (this.gainDb > 0) this.gainDb *= Math.exp(-n/(sampleRate*.12));
+      }
       if (p.calibrate) {
         // Measure the gate before gain. Amplifying a quiet speaker must
         // not recursively amplify background noise or keep the gate open.
@@ -1059,10 +1135,10 @@ if (typeof registerProcessor === 'function') {
         if (sustained) threshold = Math.max(-59, threshold - 3);
         // A quieter speaker can enter before the room estimate settles.
         // Two matching pitch windows let us lower the gate, within bounds.
-        if (this.voicedFrames >= 2 && this.confidence > .72) {
+        if (!drone && !keyTail && this.voicedFrames >= 2 && this.confidence > .72) {
           threshold = Math.max(-59, Math.min(threshold, signal - 3));
         }
-        if (this.voiced && !this.burst && signal >= threshold) {
+        if (!drone && !keyTail && this.voiced && !this.burst && signal >= threshold) {
           const target = Math.max(-12, Math.min(6, -21 - signal));
           // Don't let a previous loud phrase attenuate the next quiet one.
           // Recover only on confirmed, sustained speech above the local floor,
@@ -1087,7 +1163,6 @@ if (typeof registerProcessor === 'function') {
       // Require ~26 ms of sustained energy before opening on a new sound.
       // Use short-window power here so an impulse's meter tail never counts
       // as speech. The 40 ms delay retains the start of the first syllable.
-      this.peak = Math.max(raw, this.peak - 420 * n / sampleRate);
       const limit = threshold - (this.hold ? 3 : 0);
       const evidence = p.calibrate && this.voiced ? Math.min(signal - 6, limit - 2) : limit - 2;
       if (!this.ringing && raw >= Math.max(evidence, this.peak - 9) && (!bright || consonant || this.voiced && !this.burst)) {
@@ -1101,7 +1176,10 @@ if (typeof registerProcessor === 'function') {
       const confirmed = !p.noise || (this.motion > 0 && (pitched || sustained ||
         (this.candidate >= sampleRate * .026 && (this.voiced || signal >= this.floor + 8))));
       this.hold = Math.max(0, this.hold - n);
-      if (signal >= limit && confirmed) {
+      if (drone || (keyTail && !this.filter.neural?.hasSpeech(this.power))) {
+        this.candidate = 0;
+        if (drone) this.hold = Math.min(this.hold,sampleRate*.03);
+      } else if (signal >= limit && confirmed && !(air && !this.voiced)) {
         // Keep enough time for a vowel after "sh", but don't prolong a
         // noise-only onset by the full hangover of an established phrase.
         const onset = (consonant || this.hiss > 0) && !this.voiced && !this.protect;
@@ -1113,7 +1191,7 @@ if (typeof registerProcessor === 'function') {
         // A confirmed phrase gives the model a short window to bridge a
         // missed syllable. Outside it require both spectral and input evidence.
         if (this.voicedFrames >= 2 && p.calibrate) this.grace = currentTime + .45;
-      } else if (p.calibrate && this.filter.hits >= 3 && this.motion > 0 && this.filter.neural?.hasSpeech(this.power)) {
+      } else if (overlap || (p.calibrate && this.filter.hits >= 3 && this.motion > 0 && this.filter.neural?.hasSpeech(this.power))) {
         // A later click in the input ring can obscure the pitch detector
         // even while the delayed spectrum still carries a quiet word.
         this.hold = Math.max(this.hold, sampleRate * .105);
@@ -1125,11 +1203,15 @@ if (typeof registerProcessor === 'function') {
           this.hold = Math.max(this.hold, sampleRate * .085);
         }
       }
+      // Duck fresh room noise during a pause, but keep the release window
+      // for a quiet next syllable. A recognised consonant takes precedence.
+      const gap = auto && currentTime < this.grace && !this.voiced &&
+        this.air >= sampleRate*.048 && !this.filter.neural?.sibilant;
       const gate = !p.automatic || this.hold > 0;
       const open = !p.testing && gate;
       this.filter.ambient = this.filter.hits && !this.hold && !this.voiced && !this.protect
         ? Math.min(-40, this.floor + 3) : -100;
-      const target = gate ? gain : 0;
+      const target = gate ? (gap ? Math.min(gain,.32) : gain) : 0;
       const rate = target > this.volume ? this.attack : this.release;
       // Share the same 40 ms lookahead between click suppression and the
       // spectral filter. No extra block delay on voice activation.

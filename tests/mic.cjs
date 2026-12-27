@@ -107,7 +107,8 @@ async function checkMeter(browser) {
   await click('#micCalibrate')
   for (const id of ['#micGain','#micThreshold','#micAgc']) assert.equal(await page.isVisible(id),false)
   await page.evaluate(()=>{voice.mic.calibration={gain:4,threshold:-41};ui.sync()})
-  assert.equal(await page.textContent('#autoHint'),'Порог -41 дБ · Усиление +4 дБ')
+  assert.equal(await page.textContent('#autoHint'),'Порог -37 дБ · Усиление +4 дБ')
+  assert.equal(await page.locator('#micGate').evaluate(el=>el.style.left),'63%')
   await click('[data-mode=ptt]')
   assert.equal(await page.textContent('#autoHint'),'Усиление +4 дБ')
   assert.equal(await page.isVisible('#micKey'),true)
@@ -161,15 +162,27 @@ async function checkMeter(browser) {
   const stable=await measure()
   assert.ok(stable.level>=20 && stable.level<=30)
   assert.equal(stable.writes,0)
+  assert.equal(await page.textContent('#micStatus'),'Ожидание голоса')
+  assert.equal(await page.locator('#micMeter.sending').count(),0)
   await page.evaluate(()=>{window.db=-22;voice.mic.speaking=true})
   await page.clock.runFor(50)
   assert.equal(await page.textContent('#micLevel'),'-22 дБ')
   assert.ok(await page.locator('#transmission.speaking').count())
+  assert.equal(await page.textContent('#micStatus'),'Передача голоса')
+  assert.equal(await page.locator('#micMeter.sending').count(),1)
+  await page.evaluate(()=>{voice.link='waiting';ui.sync()})
+  assert.equal(await page.textContent('#micStatus'),'Вы одни в канале')
+  assert.equal(await page.locator('#micMeter.sending').count(),0)
+  await page.evaluate(()=>{voice.link='partial';ui.sync()})
+  assert.equal(await page.textContent('#micStatus'),'Связь не со всеми')
+  assert.equal(await page.locator('#micMeter.sending').count(),1)
+  await page.evaluate(()=>{voice.link='ready';ui.sync()})
   await page.evaluate(()=>hidden(true))
   assert.deepEqual(await measure(),idle)
   await page.evaluate(()=>{window.db=-45;hidden(false)})
   assert.equal(await page.textContent('#micLevel'),'-45 дБ')
   await page.evaluate(()=>{voice.muted=true;window.db=-100;ui.sync()})
+  assert.equal(await page.locator('#micMeter.sending').count(),0)
   assert.deepEqual(await measure(),idle)
   await page.evaluate(()=>{document.querySelector('#micTest').click();window.db=-27})
   for (const id of ['#micNeural','#micTone']) assert.ok(await page.isDisabled(id))
@@ -315,6 +328,46 @@ async function checkFilter(browser,rate,neural=false) {
     })
     const adjusted=await render(change,true,true)
     const loudRoom=await render(fan.map(x=>8*x),true,true)
+    // Ускорение вентилятора, гул с плавающей частотой и долгий звон корпуса
+    // клавиатуры. Независимый шумовой фон для сравнения с тихой речью.
+    async function checkRoomNoise() {
+      const ramp=new Float32Array(length), motor=new Float32Array(length), clicks=new Float32Array(length)
+      const blend=new Float32Array(length), reference=new Float32Array(length)
+      let state=421, slow=0, fast=0
+      for(let i=0;i<length;i++) {
+        const t=i/rate, x=((state=Math.imul(state,1664525)+1013904223>>>0)/2147483648)-1
+        slow=.982*slow+.018*x
+        fast=.86*fast+.14*x
+        const air=slow*.085+fast*.009+.0007*x, rise=Math.max(0,Math.min(1,(t-.6)/.32))
+        ramp[i]=air*(.26+rise*(2.3+.6*sine(1.14*t)+.45*sine(4.5*t)))
+        const rpm=172*t+.37*sine(1.31*t)
+        const hum=.009*(sine(rpm)+.34*sine(2*rpm)+.11*sine(3*rpm))
+        motor[i]=air*.22+hum*(.32+.8*rise)
+        const key=(t-.66)%.165
+        clicks[i]=.22*air+(t<=.66?0:.21*x*Math.exp(-460*key)+.088*sine(460*key)*Math.exp(-51*key)
+          +.07*sine(1620*key)*Math.exp(-121*key))
+        const p=t*139+3.1*sine(t*.78)+1.2*sine(t*2.7)
+        if(t>1.5) reference[i]=.017*(.82+.15*sine(4*t)+.06*sine(6.7*t))*
+          (sine(p)+.31*sine(2*p)+.24*sine(4*p)+.17*sine(11*p))
+        blend[i]=air*.32+hum*(.8+.12*sine(t*.8))+reference[i]
+      }
+      const speech=await render(blend,true,true)
+      const delay=Math.round(.04*rate)
+      let cross=0, ref=0, energy=0
+      for(let i=Math.round(rate*1.5);i<rate*2.9;i++) {
+        const y=speech[i+delay]
+        cross+=reference[i]*y
+        ref+=reference[i]**2
+        energy+=y*y
+      }
+      return {
+        fanRamp:rms(await render(ramp,true,true),.6,2.95),
+        motor:rms(await render(motor,true,true),.7,2.95),
+        keyRing:rms(await render(clicks,true,true),.6,2.95),
+        motorVoice:cross/ref, motorMatch:cross/Math.sqrt(energy*ref||1),
+      }
+    }
+    const roomNoise=await checkRoomNoise()
     // Условные «ш» и «с» до появления основного тона. Полосовой шум
     // с плавным фронтом, затем гласная. Считаем долю исходного сигнала
     // в первых 65 мс, чтобы громкий фон не выдавать за сохранённую речь.
@@ -553,6 +606,7 @@ async function checkFilter(browser,rate,neural=false) {
       keys:rms(keys,0,2.9), typing:rms(typing,0,2.9), radio:rms(radio,0,2.9),
       autoTyping:rms(automatic,0,2.9), desk:rms(desk,.4,2.9),
       typingVoice:rms(talk,.8,2,speech), newRoom:rms(adjusted,.75,1),
+      ...roomNoise,
       afterLoud:rms(adjusted,1.9,2.15), settled:rms(adjusted,2.5,2.8),
       loudRoom:rms(loudRoom,.8,2.9), similarity:cross/Math.sqrt(signal*target||1),
       sh:sh.gain, shMatch:sh.match, hiss:hiss.gain, hissMatch:hiss.match,
@@ -598,6 +652,10 @@ async function checkFilter(browser,rate,neural=false) {
   assert.ok(result.autoTyping<.00005 && result.desk<.00005,'Клавиатура открывает микрофон при автокалибровке')
   assert.ok(result.typingVoice<result.keys*.38,'Резонанс клавиатуры во время разговора')
   assert.ok(result.newRoom<.001 && result.loudRoom<.001,'Изменившийся фон открывает передачу')
+  assert.ok(result.fanRamp<.00005,'Разгон вентилятора принят за речь')
+  assert.ok(result.motor<.00005,'Автокалибровка усиливает гул мотора')
+  assert.ok(result.keyRing<.00005,'Затухающий звон клавиатуры открывает микрофон')
+  assert.ok(result.motorVoice>.85 && result.motorMatch>.84,'Тихая речь теряется на фоне мотора')
   assert.ok(result.afterLoud>.008 && result.settled>.016 && result.similarity>.8,'После громкой фразы пропала тихая речь')
   assert.ok(result.shMatch>.93 && result.hissMatch>.93,'Обрезано начало шипящей или свистящей согласной')
   assert.ok([result.sh,result.hiss].every(g=>g>.9 && g<1.1),'Искажение уровня начальной согласной')
