@@ -82,6 +82,8 @@ async function checkMeter(browser) {
   assert.ok(await page.isDisabled('#micNeural'))
   assert.equal(await page.isChecked('#micNeural'),false)
   assert.ok(await page.evaluate(()=>voice.mic.settings.neural))
+  await page.selectOption('#micTone','studio')
+  assert.equal(await page.evaluate(()=>voice.mic.settings.tone),'studio')
   await page.selectOption('#micTone','warm')
   assert.equal(await page.evaluate(()=>voice.mic.settings.tone),'warm')
   await click('#micNoise')
@@ -502,6 +504,24 @@ async function checkFilter(browser,rate,neural=false) {
       mixPower+=sample**2
       common+=sample*syllable[i]
     }
+    // Measure the keyboard component during speech in 10 ms slices.
+    // Project the known clean consonant out of both signals first.
+    let leak=0, taps=0
+    for(let start=Math.round(rate*1.1);start<rate*2.55;start+=rate/100){
+      let voice=0, noise=0, cross=0, spoken=0, typed=0
+      for(let i=start;i<start+rate/100;i++){
+        const y=combined[i+Math.round(.04*rate)]
+        voice+=syllable[i]**2
+        noise+=keyboard[i]**2
+        cross+=keyboard[i]*syllable[i]
+        spoken+=y*syllable[i]
+        typed+=y*keyboard[i]
+      }
+      if(voice<.005 || noise<.005) continue
+      const key=noise-cross*cross/voice
+      taps+=key
+      leak+=(typed-cross*spoken/voice)**2/key
+    }
     let sin=0,cos=0
     for(let i=rate;i<2*rate;i++) {
       const phase=84*(i/rate-.04)
@@ -551,6 +571,7 @@ async function checkFilter(browser,rate,neural=false) {
       newHiss:rms(newHiss,.83,2.95),
       tapping:rms(tapping,1.14,2.60),retained:common/hissPower,
       withKeys:common/Math.sqrt(hissPower*mixPower||1),
+      keyLeak:Math.sqrt(leak/taps),
       quietS:firstSignal/firstPower,beforeS:rms(firstWord,0,.84),
       nextWord:rms(words,1.62,1.64),afterWords:rms(words,2.4,2.85),
     }
@@ -563,6 +584,7 @@ async function checkFilter(browser,rate,neural=false) {
   assert.ok(result.newHiss<.00005,'Резкое появление шипящего фона удерживает передачу')
   assert.ok(result.tapping<.0008,'Повторные удары клавиш и шум комнаты слышны в рации')
   assert.ok(result.retained>.74 && result.withKeys>.77,'Фильтр искажает шипящие поверх стука клавиатуры')
+  if(neural) assert.ok(result.keyLeak < (rate===44100 ? .17 : .21),'Стук клавиш проходит поверх согласных')
   if(neural) assert.ok(result.quietS>.6 && result.beforeS<.00005,'Слышны клавиши или потеряно начало тихой фразы')
   assert.ok(result.nextWord>.007 && result.afterWords<.00005,'Потеряно начало следующего слова или передача не завершилась')
   assert.ok(result.onset>.02 && result.speech>.05,'Потеряно начало фразы или голос')
@@ -737,7 +759,7 @@ async function main() {
       ctl.allow(true)
     })
     await wait(() => mic.transmitting && mic.speaking && amplitude() > 0.08)
-    for (const tone of ['lower','higher','natural']) {
+    for (const tone of ['studio','lower','higher','natural']) {
       assert.ok(await page.evaluate(async tone=>{
         const before=captures
         await mic.configure({tone})

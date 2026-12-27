@@ -165,7 +165,50 @@ if (typeof registerProcessor === 'function') {
     }
   }
 
-  // Two broad peaking biquads, with unity gain at DC and Nyquist.
+  // Downward compression and a split-band de-esser. The detectors see the
+  // requested gain, but the normal gate and peak limiter still own the output.
+  class Studio {
+    constructor() {
+      const step = seconds => 1 - Math.exp(-1 / (seconds * sampleRate));
+      this.detect = step(.004);
+      this.attack = step(.005);
+      this.release = step(.095);
+      this.soft = step(.002);
+      this.restore = step(.032);
+      this.interval = Math.round(sampleRate * .001);
+    }
+
+    reset() {
+      this.power = this.treble = this.until = 0;
+      this.trim = this.level = 1;
+      this.mix = this.presence = this.cut = this.sibilance = 0;
+    }
+
+    sample(x, colour, correction, gain) {
+      const y = x*gain, band = correction*gain;
+      this.power += (y*y - this.power) * this.detect;
+      this.treble += (band*band - this.treble) * this.detect;
+      if (--this.until <= 0) {
+        this.until = this.interval;
+        // 3:1 above -18 dBFS with an 8 dB knee and no makeup gain.
+        const rms = db(this.power), over = rms + 18;
+        const knee = over < -4 ? 0 : over > 4 ? over : (over + 4)**2 / 16;
+        this.level = 10 ** (-Math.min(12, knee * 2/3) / 20);
+        // Broad vowels should not trigger the cut. Lift presence only
+        // above the room floor and back off around bright consonants.
+        const ratio = this.treble / (this.power + 1e-10);
+        const bright = Math.max(0, Math.min(1, (ratio - .14) / .15));
+        this.sibilance = bright * Math.max(0, Math.min(1, (db(this.treble) + 36) / 12));
+        this.presence = (1 - bright) * Math.max(0, Math.min(1, (rms + 41) / 12));
+      }
+      this.trim += (this.level - this.trim) * (this.level < this.trim ? this.attack : this.release);
+      this.cut += (this.sibilance - this.cut) * (this.sibilance > this.cut ? this.soft : this.restore);
+      this.mix += (this.presence - this.mix) * this.attack;
+      return (x + (colour - x)*this.mix + correction*this.cut) * this.trim;
+    }
+  }
+
+  // Broad peaking biquads, with unity gain at DC and Nyquist.
   class ToneFilter {
     constructor() {
       this.low = {};
@@ -187,14 +230,23 @@ if (typeof registerProcessor === 'function') {
       this.shift = tone === 'lower' || tone === 'higher';
       if (this.shift) this.pitch ??= new PitchShift();
       this.pitch?.reset(tone === 'higher');
-      this.active = this.shift || tone === 'warm' || tone === 'clear';
-      if (tone === 'warm') {
+      this.studio = tone === 'studio';
+      this.active = this.shift || this.studio || tone === 'warm' || tone === 'clear';
+      if (this.studio) {
+        this.dynamics ??= new Studio();
+        this.ess ??= {};
+        this.peak(this.low, 185, .9, .8);
+        this.peak(this.high, 2600, .85, 1.4);
+        this.peak(this.ess, Math.min(6200, sampleRate*.33), .8, -7.5);
+      } else if (tone === 'warm') {
         this.peak(this.low, 200, .9, 1.8);
         this.peak(this.high, 3800, .8, -1.1);
       } else if (tone === 'clear') {
         this.peak(this.low, 300, .8, -1.6);
         this.peak(this.high, 2800, .85, 2);
       }
+      if (this.ess) this.ess.z1 = this.ess.z2 = 0;
+      this.dynamics?.reset();
     }
 
     apply(band, x) {
@@ -209,10 +261,12 @@ if (typeof registerProcessor === 'function') {
       return x + correction;
     }
 
-    sample(x) {
+    sample(x, gain = 1) {
       if (!this.active) return x;
       if (this.shift) return this.pitch.sample(x);
-      return this.apply(this.high, this.apply(this.low, x));
+      const colour = this.apply(this.high, this.apply(this.low, x));
+      if (this.studio) return this.dynamics.sample(x, colour, this.apply(this.ess, x) - x, gain);
+      return colour;
     }
   }
 
@@ -256,6 +310,10 @@ if (typeof registerProcessor === 'function') {
       this.current = new Float32Array(bins);
       this.previous = new Float32Array(bins);
       this.future = new Float32Array(bins);
+      this.beforeTap = new Float32Array(bins);
+      this.firstHigh = Math.ceil(13500 * size / sampleRate);
+      this.lastHigh = Math.min(bins, Math.ceil(24000 * size / sampleRate));
+      this.decay = Math.exp(-140 * size / (2 * sampleRate));
       this.ahead = new Float32Array(3);
       this.mask = new Float32Array(bins);
       this.result = new Float32Array(bins);
@@ -277,6 +335,8 @@ if (typeof registerProcessor === 'function') {
       this.previous.fill(0);
       this.current.fill(0);
       this.future.fill(0);
+      this.beforeTap.fill(0);
+      this.tap = this.remaining = 0;
       this.ahead.fill(0);
       this.past.fill(0);
       this.mask.fill(1);
@@ -307,7 +367,30 @@ if (typeof registerProcessor === 'function') {
         (this.body >= 2 && this.energy[1] > .012 * power * this.size ** 2);
     }
 
-    apply(real, imag, floor, gain, key, impact, isolated) {
+    // A loud consonant can hide a key from the time-domain detector.
+    // A brief rise far above the speech bands reveals its broadband attack.
+    // Only use this evidence after learning the user's keyboard in pauses.
+    detectTap(floor) {
+      const {current, previous, future, firstHigh, lastHigh, size} = this;
+      if (lastHigh - firstHigh < 16) return;
+      let wide = 0, later = 0, early = 0, room = 0;
+      for (let i=firstHigh; i<lastHigh; i++) {
+        wide += current[i];
+        early += previous[i];
+        later += future[i];
+        room += floor[i];
+      }
+      this.tap *= this.decay;
+      if (wide > Math.max(6*room, size*size*2e-7) && (wide > 1.8*later || wide > 4*early)) {
+        if (!this.remaining) this.beforeTap.set(previous);
+        this.tap = Math.max(this.tap, wide / (lastHigh-firstHigh));
+        this.remaining = sampleRate * .032;
+      } else {
+        this.remaining = Math.max(0, this.remaining - size/2);
+      }
+    }
+
+    apply(real, imag, floor, gain, key, impact, isolated, keys) {
       const {size, band, current, previous, mask, result, energy, ambient, past, x} = this;
       energy.fill(0);
       ambient.fill(0);
@@ -319,9 +402,12 @@ if (typeof registerProcessor === 'function') {
       // Avoid colouring clean input and wait for an actual room estimate.
       const total = energy[0] + energy[1] + energy[2];
       if (ambient[0] + ambient[1] + ambient[2] < size * size * 5e-8) {
+        this.tap = this.remaining = 0;
         this.support = this.strong = this.body = this.sibilant = 0;
         return gain;
       }
+      if (keys) this.detectTap(floor);
+      else this.tap = this.remaining = 0;
       // Relative level, spectral shape, three bands against the room and
       // against both neighbouring frames. See examples() in train-voice.py.
       x[5] = ratio(total, .0001 * size * size);
@@ -375,6 +461,14 @@ if (typeof registerProcessor === 'function') {
         const recover = i * sampleRate / size < 140 || key || (impact && (isolated || this.support < 2))
           ? 0 : Math.max(0, factor - .55);
         result[i] = gain[i] * keep + (1 - gain[i]) * recover;
+        if (this.remaining && i * sampleRate / size > 200) {
+          // Subtract the short broadband click and the learnt key resonances.
+          // Preserve energy that was already present before the attack.
+          const scale = 5 + 100*Math.max(0, keys[i]/size - 2);
+          const cut = 1 - scale*this.tap / (current[i] + .25*previous[i] + 1e-10);
+          const prior = Math.sqrt(1.4*this.beforeTap[i] / (current[i] + 1e-10));
+          result[i] *= Math.min(1, Math.max(.15, prior, cut));
+        }
       }
       return result;
     }
@@ -550,7 +644,8 @@ if (typeof registerProcessor === 'function') {
           const estimate = key * Math.max(0, this.keys[i] - size);
           gain[i] *= Math.max(.22, 1 - estimate / (p + 0.7 * this.reference[i] + 1e-10));
         }
-        if (!impact) this.reference[i] += .45 * (p - this.reference[i]);
+        // Between key-down and key-up the impact may never reach zero.
+        if (impact < .55) this.reference[i] += .45 * (1-impact) * (p - this.reference[i]);
       }
       this.impact = Math.max(0, this.impact - size / 2);
       if (this.shake > sampleRate*.28) {
@@ -558,7 +653,7 @@ if (typeof registerProcessor === 'function') {
         gain[1] *= .28;
       }
       if (this.neural) {
-        gain = this.neural.apply(real, imag, floor, gain, key, impact, this.isolated);
+        gain = this.neural.apply(real, imag, floor, gain, key, impact, this.isolated, this.hits >= 3 && this.keys);
       }
       // Real input has mirrored frequency bins. Smooth each pair just once.
       // DC and Nyquist have no imaginary component and only one neighbour.
@@ -604,6 +699,7 @@ if (typeof registerProcessor === 'function') {
       this.frame = new Float32Array(128);
       this.count = 0;
       const configure = data => {
+        if (data.reset || !data.noise) this.ringLeft = this.ringNow = this.ringPrev = 0;
         if (data.neural && data.noise) {
           this.filter.neural ??= new SpeechMask(this.filter.size);
           if (data.reset) this.filter.neural.reset();
@@ -688,6 +784,7 @@ if (typeof registerProcessor === 'function') {
     // Look ahead inside the existing pre-roll. Only soften a sharp treble
     // attack if it has also decayed within 12–15 ms. Leave sustained sounds alone.
     suppressClick(n, high, bright, power) {
+      if (this.ringLeft) this.removeRing(this.position + this.delay.length - n, n);
       if (!this.burst && bright && high > Math.max(1e-6, this.high * 9)) {
         this.beforeClick = this.high;
         this.burst = high;
@@ -707,6 +804,57 @@ if (typeof registerProcessor === 'function') {
       this.duration += n;
     }
 
+    // Fit only the learned mechanical resonance to the difference from
+    // the preceding pitch cycle. A vowel near the same frequency cancels
+    // in the difference. Skip broadband or poorly matched transients.
+    fitRing(start, period, count, attack) {
+      const {size, keys} = this.filter, {delay} = this;
+      let peak = Math.ceil(300 * size / sampleRate);
+      for (let k=peak+1; k*sampleRate < 930*size; k++) if (keys[k] > keys[peak]) peak = k;
+      const a = keys[peak-1], b = keys[peak], c = keys[peak+1];
+      if (b < size*2 || b <= a || b <= c) return;
+      const omega = 2*Math.PI * (peak + .5*(a-c)/(a-2*b+c)) / size;
+      const step = Math.max(1, Math.round(sampleRate / 16000));
+      const firstFit = Math.round(.0054*sampleRate);
+      let energy = 0, front = 0, u = 0, v = 0, ss = 0, cc = 0, sc = 0;
+      for (let j=firstFit; j<count; j+=step) {
+        const x = delay[(start+j)%delay.length] - delay[(start+j%period-period)%delay.length];
+        const t = j-count, scale = Math.exp(-85*t/sampleRate);
+        const s = scale*Math.sin(omega*t), c = scale*Math.cos(omega*t);
+        energy += x*x;
+        if (2*j < firstFit+count) front += x*x;
+        u += s*x; v += c*x; ss += s*s; cc += c*c; sc += s*c;
+      }
+      // Require a falling residual of plausible strength relative to
+      // the attack, and most of its energy explained by this one tone.
+      const ratio = energy*step / ((count-firstFit)*attack);
+      const det = ss*cc-sc*sc;
+      if (front < .64*energy || ratio < .04 || ratio > 1 || det <= 0) return;
+      const sine = (u*cc-v*sc)/det, cosine = (v*ss-u*sc)/det;
+      if (sine*u + cosine*v < .78*energy) return;
+
+      // Continue the damped sinusoid into subsequent blocks, fading to
+      // zero before 30 ms. No second delay line or per-sample trig.
+      const first = Math.round(.00375*sampleRate), t = first-count;
+      const decay = Math.exp(-85/sampleRate);
+      this.ringFactor = 2*decay*Math.cos(omega);
+      this.ringDecay = decay*decay;
+      this.ringNow = (sine*Math.sin(omega*t)+cosine*Math.cos(omega*t)) * decay**t;
+      this.ringPrev = (sine*Math.sin(omega*(t-1))+cosine*Math.cos(omega*(t-1))) * decay**(t-1);
+      this.ringLeft = Math.round(.029*sampleRate)-first;
+      this.removeRing(start+first, count-first);
+    }
+
+    removeRing(start, count) {
+      const {delay} = this;
+      for (let i=0; i<count && this.ringLeft; i++) {
+        const y = this.ringNow;
+        delay[(start+i)%delay.length] -= y*Math.min(1, this.ringLeft--/(sampleRate*.009));
+        this.ringNow = this.ringFactor*y-this.ringDecay*this.ringPrev;
+        this.ringPrev = y;
+      }
+    }
+
     // A centred moving average preserves low vocal harmonics under the
     // click. Crossfade into it for 1 ms and gradually restore the treble.
     soften(decaying, high) {
@@ -714,13 +862,6 @@ if (typeof registerProcessor === 'function') {
       const fade = Math.round(sampleRate * .001), radius = Math.round(sampleRate * .0006);
       const length = duration + fade - radius, start = position + size - duration - fade;
       if (start < radius || length > size) return;
-      let sum = 0;
-      for (let j = start - radius; j < start + radius; j++) sum += delay[j % size];
-      for (let i = 0; i < length; i++) {
-        sum += delay[(start + i + radius) % size];
-        smoothed[i] = sum / (2 * radius + 1);
-        sum -= delay[(start + i - radius) % size];
-      }
       // Protect ongoing speech. Only duck the resonating tail when there
       // was no comparable signal before the impact and it is already fading.
       let previous = 0;
@@ -729,6 +870,19 @@ if (typeof registerProcessor === 'function') {
       // The faint, periodic decay of a previous key can still correlate
       // strongly below −70 dBFS. Don't reconstruct a vowel from that tail.
       const period = previous > 1e-7 || this.hold ? this.period(duration + fade) : 0;
+      // The slope detector is scaled to 48 kHz. Above that rate, undo
+      // its boost before comparing a broadband attack with waveform power.
+      const attack = this.burst / Math.max(1, (sampleRate/48000)**2);
+      if (period && this.filter.hits >= 3 && this.burst > 1e-5 && high < this.burst*.1) {
+        this.fitRing(start, period, duration + fade, attack);
+      }
+      let sum = 0;
+      for (let j = start - radius; j < start + radius; j++) sum += delay[j % size];
+      for (let i = 0; i < length; i++) {
+        sum += delay[(start + i + radius) % size];
+        smoothed[i] = sum / (2 * radius + 1);
+        sum -= delay[(start + i - radius) % size];
+      }
       // Allow for a running fan in the gap after a word. Never use a loud
       // room estimate to mask a consonant or the following voiced segment.
       const gap = !this.voiced && !this.hiss && previous < 6e-5 && db(previous) < this.floor + 3;
@@ -756,7 +910,7 @@ if (typeof registerProcessor === 'function') {
       const isolated = decaying && !period && !leading && previous < this.strike * (gap ? .1 : .05) &&
         (!this.hold || gap || previous < 1e-5);
       if (!period && this.burst > 1e-5 && high < this.burst*.1) {
-        this.filter.trackKey(delay, position, duration, this.burst, isolated && this.strike > this.burst*.55);
+        this.filter.trackKey(delay, position, duration, this.burst, isolated && this.strike > attack*.55);
       }
       // A confirmed strike must not mask the quieter key-up a moment later.
       if (period || isolated) this.high = Math.min(this.high, Math.max(this.beforeClick, high));
@@ -764,6 +918,12 @@ if (typeof registerProcessor === 'function') {
         this.filter.isolated = isolated;
         this.filter.impact = sampleRate * (period ? .057 : .048);
         this.peak = db(previous);
+      } else if (decaying && !leading && this.hold && !this.voiced && !this.hiss &&
+                 this.filter.hits >= 3 && this.filter.neural?.support === 0 &&
+                 previous < Math.min(this.strike * .06, 1e-4) && db(previous) < this.floor + 5) {
+        // The gate stays open between words. Limit new spectral peaks
+        // without resetting its onset detector or cutting into the next word.
+        this.filter.impact = Math.max(this.filter.impact, sampleRate * .046);
       }
       if (isolated) {
         this.ringing = sampleRate * .03;
@@ -986,7 +1146,7 @@ if (typeof registerProcessor === 'function') {
           this.position = (this.position + 1) % this.delay.length;
         }
         if (p.noise) value = this.filter.sample(value, !this.freeze, this.delay, this.position);
-        if (this.colour) value = this.tone.sample(value);
+        if (this.colour) value = this.tone.sample(value, target);
         this.volume += (target - this.volume) * rate;
         const magnitude = Math.abs(frame[i] = value * this.volume);
         if (magnitude > .9) {
@@ -1080,7 +1240,7 @@ const stopTracks = stream => stream?.getTracks().forEach(track => {
 function normalize(current, patch) {
   const next = {...current};
   if (['voice','ptt'].includes(patch?.mode)) next.mode = patch.mode;
-  if (['natural','warm','clear','lower','higher'].includes(patch?.tone)) next.tone = patch.tone;
+  if (['natural','studio','warm','clear','lower','higher'].includes(patch?.tone)) next.tone = patch.tone;
   for (const [k,min,max] of [['threshold',-70,-15], ['gain',0,200]]) {
     if (Number.isFinite(patch?.[k])) next[k] = Math.min(max, Math.max(min, Math.round(patch[k])));
   }

@@ -474,8 +474,9 @@ export function audioControls(voice,dialog,modal,notify) {
         ${toggle('Echo','Подавление эха')}
         <label class="mic-tone">Звучание
           <select id="micTone">
-            <optgroup label="Тембр">
+            <optgroup label="Обработка голоса">
               <option value="natural">Естественный</option>
+              <option value="studio" title="Ровнее громкость и мягче свистящие звуки">Студия</option>
               <option value="warm">Тёплый</option>
               <option value="clear">Чёткий</option>
             </optgroup>

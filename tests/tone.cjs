@@ -98,11 +98,59 @@ function shifted(tone) {
   assert.equal(m.tone.sample(-.123456),-.123456)
 }
 
+function studio(quiet) {
+  const tone='studio'
+  const sine=(hz,amp)=>Float32Array.from(quiet,(_,i)=>amp*Math.sin(i*2*Math.PI*hz/sampleRate))
+  const start=quiet.length-sampleRate/20
+  function level(samples,hz) {
+    let re=0, im=0
+    for(let i=start;i<samples.length;i++) {
+      const phase=i*2*Math.PI*hz/sampleRate
+      re+=samples[i]*Math.cos(phase)
+      im+=samples[i]*Math.sin(phase)
+    }
+    return Math.hypot(re,im)*40/sampleRate
+  }
+  function change(hz,amp,gain=1) {
+    const m=new Mic({processorOptions:{...settings,tone,gain,gainDb:20*Math.log10(gain)}})
+    const output=render(m,sine(hz,amp))
+    return 20*Math.log10(level(output,hz)/(amp*gain))
+  }
+  const room=sine(2600,.004)
+  assert.deepEqual(render(mic(tone),room),render(mic(),room),'Студия не должна поднимать тихий фон')
+  const body=change(185,.08), presence=change(2600,.08), loud=change(900,.70)
+  assert.ok(body>.5 && body<1.2 && presence>1 && presence<1.6,'Умеренный акцент на голосе')
+  assert.ok(loud < -6 && loud > -9,'Компрессия громкого голоса')
+  assert.ok(Math.abs(change(900,.35,2)-loud)<.05,'Компрессор должен учитывать усиление')
+
+  // Резкий свист и основная частота звучат одновременно. Смягчить нужно
+  // только верх, не приглушая всю фразу вместе с согласной.
+  const high=Math.min(6200,sampleRate*.33)
+  const vowel=sine(200,.06), hiss=sine(high,.135)
+  const mixed=render(mic(tone),vowel.map((x,i)=>x+hiss[i]))
+  const top=20*Math.log10(level(mixed,high)/.135)
+  assert.ok(top < -2.5 && top > -7.5,'Умеренное подавление резких согласных')
+  assert.ok(Math.abs(20*Math.log10(level(mixed,200)/.06))<1,'Сохранить основную частоту')
+
+  const m=mic(tone), pulse=quiet.slice()
+  pulse[0]=.5
+  assert.ok(render(m,pulse)[0]>0,'Без дополнительного буфера')
+  const shout=sine(900,1)
+  assert.ok(render(m,shout).every(x=>Math.abs(x)<=.901))
+  m.port.onmessage({data:{...settings,tone,enabled:false}})
+  assert.ok(render(m,shout).every(x=>x===0))
+  m.port.onmessage({data:{...settings,tone}})
+  assert.deepEqual(render(m,vowel),render(mic(tone),vowel),'Сброс компрессии и фильтров после мута')
+  m.port.onmessage({data:{...settings,tone:'natural',reset:false}})
+  assert.deepEqual(render(m,vowel),vowel,'После отключения нет окраски и хвоста')
+}
+
 for(const rate of [16000,44100,48000,96000,192000]) {
   globalThis.sampleRate=rate
   shifted('lower')
   shifted('higher')
   const quiet=new Float32Array(128*Math.ceil(rate/1280))
+  studio(quiet)
   const speech=Float32Array.from(quiet,(_,i)=>.18*Math.sin(i*2*Math.PI*220/rate)+.05*Math.cos(i*2*Math.PI*2700/rate))
   const natural=mic('natural'), legacy=mic()
   assert.deepEqual(render(natural,speech),render(legacy,speech))
@@ -162,6 +210,7 @@ for(const rate of [16000,44100,48000,96000,192000]) {
   enhanced.port.onmessage({data:{...options,enabled:false}})
   assert.ok(enhanced.filter.neural.previous.every(x=>x===0))
   assert.ok(neural.future.every(x=>x===0) && neural.ahead.every(x=>x===0))
+  assert.ok(neural.beforeTap.every(x=>x===0) && !neural.tap && !neural.remaining)
   assert.equal(neural.body,0)
   assert.ok(render(enhanced,speech).every(x=>x===0))
   enhanced.port.onmessage({data:{...options,automatic:true,threshold:-15}})
@@ -172,3 +221,57 @@ for(const rate of [16000,44100,48000,96000,192000]) {
   console.log(rate+' Гц, дБ: тёплый',bass(200).toFixed(2),bass(3800).toFixed(2),
     'чёткий',presence(300).toFixed(2),presence(2800).toFixed(2))
 }
+
+// Первые нажатия звучат отдельно. Затем клавиши и их отпускания
+// накладываются на гласную с обертоном 520 Гц рядом с резонансом 530 Гц.
+function typing(rate) {
+  globalThis.sampleRate=rate
+  const sin=x=>Math.sin(2*Math.PI*x), times=Array.from({length:29},(_,i)=>.15+i*.092)
+  const speech=new Float32Array(128*Math.ceil(rate*3/128))
+  for(let i=Math.round(rate*.97);i<speech.length;i++) {
+    const p=130*i/rate
+    speech[i]=.04*(sin(p)+.42*sin(2*p)+.34*sin(3*p)+.3*sin(4*p)+.16*sin(6*p))
+  }
+  function strikes(hz,steady=false) {
+    let seed=1214141
+    const random=()=>((seed=Math.imul(seed,1664525)+1013904223>>>0)/2147483648)-1
+    const mixed=speech.slice()
+    for(const start of times)for(let i=0;i<rate*.085;i++) {
+      const t=i/rate
+      const freq=start<.97 ? 530 : hz
+      const ring=steady && start>=.97 ? .03*sin(freq*t)*(t<.046) : .07*sin(freq*t)*Math.exp(-85*t)
+      mixed[Math.round(start*rate)+i]+=ring+.03*sin(1750*t)*Math.exp(-155*t)+
+        .1*random()*Math.exp(-375*t)+(t>.049 ? .058*random()*Math.exp(-350*(t-.049)):0)
+    }
+    return mixed
+  }
+  function voice(input,disable=false) {
+    const m=new Mic({processorOptions:{...settings,noise:true}})
+    if(disable)m.fitRing=()=>{}
+    return render(m,input)
+  }
+  const clean=voice(speech)
+  function error(samples,from,to) {
+    let sum=0,n=0
+    for(const time of times) if(time>1.1) {
+      const begin=(time+.04)*rate
+      for(let i=Math.round(begin+from*rate);i<begin+to*rate;i++) {
+        sum+=(samples[i]-clean[i])**2
+        n++
+      }
+    }
+    return Math.sqrt(sum/n)
+  }
+  const typed=strikes(530), filtered=voice(typed), original=voice(typed,true)
+  assert.ok(error(filtered,.006,.014)<.007,'Стук в середине гласной')
+  assert.ok(error(filtered,.014,.025)<.0065,'Затухающий гул после удара')
+  const release=error(filtered,.075,.09)
+  assert.ok(release < (rate>96000 ? .002 : .001) && release <= error(original,.075,.09)+.0001,
+    'Изменение голоса после отпускания клавиши')
+  // Чужая частота и незатухающий обертон с той же частотой не должны вычитаться.
+  for(const other of [strikes(850),strikes(530,true)]) {
+    const reference=voice(other,true)
+    assert.ok(voice(other).every((x,i)=>x===reference[i]),'Ложная коррекция')
+  }
+}
+for(const rate of [44100,48000,96000,192000]) typing(rate)
