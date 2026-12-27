@@ -94,6 +94,17 @@ function observeAudio(synthetic) {
   }
   window.Audio = class extends window.Audio {
     constructor(...args) { super(...args); window.speaker = this }
+    play(...args) {
+      const started = super.play(...args)
+      const barrier = window.playBarrier
+      if (!barrier || !this.srcObject?.getAudioTracks().length) return started
+      // Chromium уже воспроизводит удалённую дорожку. Задерживаем только
+      // подтверждение для приложения, в том числе при повторном play().
+      return started.then(() => {
+        window.playPending = true
+        return barrier
+      })
+    }
   }
   const media = navigator.mediaDevices
   // Only virtual endpoints. The live WebRTC graph and its microphone must
@@ -127,7 +138,7 @@ function observeAudio(synthetic) {
     if (synthetic) {
       const source = new AudioContext()
       const tone = source.createOscillator()
-      tone.frequency.value = 550
+      tone.frequency.value = typeof synthetic==='number' ? synthetic : 550
       const gain = source.createGain()
       gain.gain.value = 0.15
       const output = source.createMediaStreamDestination()
@@ -146,6 +157,29 @@ function observeAudio(synthetic) {
     return stream
   }
 }
+
+// oldValue сохраняет и краткую смену статуса между двумя проверками Playwright.
+function traceLink(blockPlayback) {
+  const panel = document.querySelector('#call')
+  const seen = new Set([panel.dataset.link])
+  const collect = records => { for (const r of records) seen.add(r.oldValue) }
+  const observer = new MutationObserver(collect)
+  observer.observe(panel,{attributes:true,attributeFilter:['data-link'],attributeOldValue:true})
+  let release
+  if (blockPlayback) window.playBarrier = new Promise(resolve => { release = resolve })
+  window.finishLinkTrace = () => {
+    collect(observer.takeRecords())
+    observer.disconnect()
+    seen.add(panel.dataset.link)
+    if (release) {
+      window.playBarrier = null
+      window.playPending = false
+      release()
+    }
+    return [...seen]
+  }
+}
+const link = (page,state) => page.locator('#call[data-link="'+state+'"]').waitFor({state:'attached'})
 
 // Два соседних окна на приёмнике должны соответствовать ожидаемому уровню.
 // Chromium считает totalAudioEnergy по штатному проигрывателю, который теперь
@@ -677,6 +711,92 @@ async function waitForAudio(page) {
   throw new Error('Нет двустороннего звука '+JSON.stringify(info))
 }
 
+// Отдельная пара. Только первый клиент видит нулевые входящие счётчики.
+// Нативный WebRTC, подтверждение play(), кодеки и резервный тракт не заменяем.
+function monitorRtp(stalled) {
+  const probe=window.rtpProbe={joins:0,fallback:0,masked:0}
+  const send=window.fetch
+  window.fetch=(url,options)=>{
+    if(options?.body?.startsWith?.('voice_join\0')) probe.joins++
+    if(options?.body?.startsWith?.('voice_fallback\0')) probe.fallback++
+    return send(url,options)
+  }
+  const connect=AudioNode.prototype.connect
+  AudioNode.prototype.connect=function(node,...args) {
+    if(this instanceof AudioWorkletNode && this.numberOfInputs===7 && node===this.context.destination) {
+      const meter=window.mixMeter=this.context.createAnalyser()
+      meter.fftSize=2048
+      meter.smoothingTimeConstant=0
+      connect.call(this,meter)
+    }
+    // Звуки интерфейса выключены, после закрытия PC буферы играет декодер.
+    // Обработчик регистрируется до onended, подтверждающего вывод в приложении.
+    if(stalled && this instanceof AudioBufferSourceNode && window.call?.connectionState==='closed')
+      this.addEventListener('ended',()=>{probe.beforePlayback??=window.finishLinkTrace()},{once:true})
+    return connect.call(this,node,...args)
+  }
+  if(!stalled)return
+  const read=RTCPeerConnection.prototype.getStats
+  RTCPeerConnection.prototype.getStats=async function(...args) {
+    const report=new Map(await read.apply(this,args))
+    for (const [id,row] of report) {
+      if(row.kind!=='audio')continue
+      if(row.type==='outbound-rtp' && row.packetsSent>0)probe.sending=true
+      if(row.type!=='inbound-rtp')continue
+      if(this.connectionState==='connected' && window.speaker?.currentTime>0 && row.packetsReceived>0)
+        probe.masked++
+      report.set(id,{...row,packetsReceived:0,bytesReceived:0,jitterBufferEmittedCount:0})
+    }
+    return report
+  }
+}
+
+async function checkMissingRtp(profile,open,enter) {
+  const tones=[520,940]
+  const pages=await Promise.all(tones.map(async(hz,i)=>{
+    const p=await open(await profile(hz),i?'Денис':'Вера')
+    await p.evaluate(monitorRtp,i===0)
+    await p.click('#start-tools [data-action=audio]')
+    await p.fill('#micCues','0')
+    await p.keyboard.press('Escape')
+    return p
+  }))
+  const [a,b]=pages
+  await click(a,'create')
+  await enter(a,'Резерв')
+  await click(a,'invite')
+  await click(a,'newInvite')
+  const code=await a.locator('.invite-code input').first().inputValue()
+  await a.keyboard.press('Escape')
+  await click(b,'join')
+  await enter(b,code)
+  await a.evaluate(traceLink,false)
+  await click(a,'voice')
+  await link(a,'waiting')
+  await click(b,'voice')
+  await a.waitForFunction(()=>rtpProbe.masked && rtpProbe.sending)
+  await a.waitForFunction(()=>rtpProbe.fallback>0,null,{timeout:7500})
+  await Promise.all(pages.map(async(p,i)=>{
+    await p.locator('#call[data-link=ready] .relay-status').filter({hasText:'Через сервер'}).waitFor()
+    assert.equal(await p.evaluate(()=>window.call.connectionState),'closed')
+    assert.equal(await p.evaluate(()=>rtpProbe.joins),1,'Резерв не должен требовать повторного входа')
+    // Три непересекающихся окна на выходе микшера с частотой другого клиента.
+    await p.waitForFunction(hz=>{
+      const meter=window.mixMeter
+      const samples=new Float32Array(meter.fftSize), bins=new Float32Array(meter.frequencyBinCount)
+      meter.getFloatTimeDomainData(samples)
+      meter.getFloatFrequencyData(bins)
+      const peak=bins.indexOf(Math.max(...bins))*meter.context.sampleRate/samples.length
+      const energy=samples.reduce((sum,x)=>sum+x*x,0)/samples.length
+      rtpProbe.streak=energy>.025**2 && Math.abs(peak-hz)<70 ? (rtpProbe.streak||0)+1 : 0
+      return rtpProbe.streak>=3
+    },tones[1-i],{polling:70,timeout:6000})
+  }))
+  const before=await a.evaluate(()=>rtpProbe.beforePlayback)
+  assert.ok(before?.includes('checking') && !before.includes('ready'),'Готовность до первого блока резервного звука')
+  await Promise.all(pages.map(p=>click(p,'leave')))
+}
+
 async function main() {
   const browser = await chromium.launch({
     executablePath: process.env.MORTCORD_CHROMIUM || undefined,
@@ -733,17 +853,29 @@ async function main() {
     await room(peer, 'Переговорная').waitFor()
     await checkMicSetup(peer)
 
+    const clients = [owner,peer]
+    await Promise.all(clients.map(p=>p.evaluate(traceLink,true)))
     await owner.evaluate(() => { window.denyNext = true })
     await room(owner, 'Лобби').click()
     await owner.waitForFunction(() => !window.denyNext)
     await owner.locator('#call [data-action=reconnectMic]').waitFor()
+    await link(owner,'waiting')
     await checkCues(owner,'join')
     const otherTab = await open(first)
     await owner.evaluate(()=>{window.dropSignal=true})
     await room(peer, 'Лобби').click()
     await status(peer,'Алиса','mic')
+    await Promise.all(clients.map(async p=>{
+      await p.waitForFunction(()=>window.playPending && window.call?.connectionState==='connected')
+      await link(p,'checking')
+    }))
+    for (const p of clients) {
+      const states = await p.evaluate(()=>window.finishLinkTrace())
+      assert.ok(!states.includes('ready'),'Готовность до завершения воспроизведения: '+states.join(', '))
+    }
     await waitForAudio(owner)
     await silent(peer,'Передача без разрешения на захват')
+    await Promise.all(clients.map(p=>link(p,'ready')))
     await checkCues(owner,'peerIn')
     assert.ok(await owner.evaluate(()=>!window.mic && !call.getSenders()[0].track.enabled))
     await click(owner,'reconnectMic')
@@ -757,17 +889,20 @@ async function main() {
     for (const page of [owner,peer]) assert.equal(await page.evaluate(()=>window.hasMix),true)
     assert.equal(await owner.evaluate(()=>descriptions),2,'Одна повторная доставка предложения')
     assert.equal(await peer.evaluate(()=>descriptions),1)
-    await owner.evaluate(()=>{
+    const interrupted = await owner.evaluate(()=>{
       window.beforeDrop=window.call
       call.interrupted=true
       call.dispatchEvent(new Event('connectionstatechange'))
+      return document.querySelector('#call').dataset.link
     })
+    assert.equal(interrupted,'recovering','В момент обрыва статус должен сразу смениться')
     await owner.locator('#call .relay-status').filter({hasText:'Восстанавливаем'}).waitFor()
     await owner.evaluate(()=>{
       call.interrupted=false
       call.dispatchEvent(new Event('connectionstatechange'))
     })
     await waitForAudio(owner)
+    await link(owner,'ready')
     assert.equal(await owner.evaluate(()=>call===beforeDrop && descriptions===2),true)
     for (const page of [owner,peer]) {
       assert.equal(await page.evaluate(() => window.call.getConfiguration().iceServers.length), 0)
@@ -813,6 +948,7 @@ async function main() {
     await inactiveShortcuts(peer)
     const draft=peer.locator('#composer textarea')
     await draft.fill('Черновик звонка')
+    await Promise.all(clients.map(p=>p.evaluate(traceLink,false)))
     await heldShortcut(peer,'KeyM')
     assert.equal(await draft.inputValue(),'Черновик звонка')
     await draft.fill('')
@@ -820,6 +956,9 @@ async function main() {
     await silent(owner,'Микрофон не выключился')
     await status(owner,'Борис','mic')
     await Promise.all([speaking(peer,false),speaking(owner,false)])
+    for (const p of clients) {
+      assert.deepEqual(await p.evaluate(()=>window.finishLinkTrace()),['ready'],'Мут не прерывает связь')
+    }
     await setServerMute(owner,peer,true)
     await setServerMute(owner,peer,false)
     await silent(owner,'Снятие серверного мута включило локально выключенный микрофон')
@@ -852,12 +991,14 @@ async function main() {
     await room(peer, 'Переговорная').click()
     await owner.waitForFunction(() => window.call.connectionState === 'closed')
     await peer.locator('[data-action=voice][aria-current=true]').filter({hasText:'Переговорная'}).waitFor()
+    await Promise.all(clients.map(p=>link(p,'waiting')))
     await checkCues(peer,'mute','unmute','deafen')
     await checkCues(owner,'peerOut')
     await click(peer, 'deafen')
     await checkCues(peer,'undeafen')
     await room(peer, 'Лобби').click()
     await Promise.all([owner, peer].map(waitForAudio))
+    await Promise.all(clients.map(p=>link(p,'ready')))
     await checkCues(peer,'join')
     await checkCues(owner,'peerIn')
     await setServerMute(owner,peer,true)
@@ -905,6 +1046,8 @@ async function main() {
     await click(owner, 'leave')
     assert.equal(await owner.evaluate(() => window.mic.readyState), 'ended')
     await checkCues(owner,'leave')
+    assert.deepEqual(errors, [])
+    await checkMissingRtp(profile,open,enter)
     assert.deepEqual(errors, [])
     console.log('OK: WebRTC, приоритет голоса, вход слушателем, устройства, приватная проба, мут, порог, усиление, F8 и права')
   } finally { await browser.close() }

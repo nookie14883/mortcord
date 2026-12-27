@@ -88,7 +88,7 @@ export function createRelay({session, channel, privateKey, context, stream, exch
   const track = stream.getAudioTracks()[0];
   let encoder, controller, sequence = 0, pending = 0, failures = 0, resume = 0;
   let nextTick = 0, closed = false, healthy = false;
-  let settled = 0, lastReply = 0, rejected;
+  let settled = 0, lastReply = 0, started = 0, rejected;
   let repair, nextRepair = 0;
 
   function stop() {
@@ -108,8 +108,31 @@ export function createRelay({session, channel, privateKey, context, stream, exch
     for (const route of [...routes.values()]) route.fail(recoverable);
   }
 
+  function offline() {
+    const changed = healthy;
+    healthy = false;
+    settled = sequence;
+    repair = null;
+    for (const route of routes.values()) {
+      route.ignoreThrough = sequence;
+      route.confirmed = route.played = route.sent = false;
+      clearQueue(route);
+      route.decoder.reset();
+    }
+    if (changed) onStatus(false);
+  }
+
+  // Use the ordinary room updates as a second clock if the worklet stalls.
+  // Silence is fine: even a listen-only exchange gets a server response.
+  function checkProgress(now) {
+    if (!controller || rejected) return;
+    const idle = now - (lastReply || started);
+    if (healthy && idle > 2200) offline();
+    if (idle > 6500) interrupt(true);
+  }
+
   function confirm() {
-    if (!rejected) return;
+    if (!rejected) return checkProgress(performance.now());
     // A listener can leave between a snapshot and an outgoing batch. The
     // server rejects the entire batch. Never repeat a rejected operation.
     const changed = rejected.some(route => !routes.has(route.to));
@@ -140,22 +163,27 @@ export function createRelay({session, channel, privateKey, context, stream, exch
     }
   }
 
-  async function tick(data) {
+  const needsPacket = route => !route.sent && !route.sending;
+
+  async function tick(data, silence) {
     const now = performance.now();
+    checkProgress(now);
     onPulse?.();
     for (const route of routes.values()) if (route.queue.size) drain(route);
     // Не копим старую речь при плохом соединении или после сна компьютера.
     if (!controller || rejected || now < resume || now < nextTick || pending >= 3) return;
     nextTick = now + 55;
     const seq = ++sequence, {signal} = controller, revision = epoch();
-    const sending = () => data && track.enabled && !track.muted && epoch() === revision;
-    const targets = sending() ? [...routes] : [];
+    const sending = () => data && track.enabled && !track.muted && track.readyState === 'live' && epoch() === revision;
+    const targets = sending() ? [...routes.values()].filter(route => !silence || needsPacket(route)) : [];
     const previous = repair;
     repair = null;
     pending++;
     try {
-      const packets = await Promise.all(targets.map(async ([to, route]) => {
-        const retry = previous && previous.seq === seq - 1 && previous.revision === revision &&
+      const packets = await Promise.all(targets.map(async route => {
+        const {to} = route;
+        if (!route.sent) route.sending = seq;
+        const retry = !silence && previous && previous.seq === seq - 1 && previous.revision === revision &&
           now - previous.time < 230 && route.v4 && previous.targets.has(route);
         const value = await seal(route.key, retry ? withPrevious(previous.data, data) : data, channel, session, to, seq);
         return routes.get(to) === route ? to + ':' + value : '';
@@ -165,18 +193,30 @@ export function createRelay({session, channel, privateKey, context, stream, exch
       const reply = await exchange(channel, session, seq, body, signal);
       if (signal.aborted || rejected) return;
       if (!Array.isArray(reply?.frames) || reply.frames.length > 35) throw new Error();
+      let changed = false;
+      if (body) for (const route of targets) {
+        if (!route.sent && seq > route.ignoreThrough && routes.get(route.to) === route) {
+          route.sent = true;
+          changed = true;
+        }
+      }
       if (seq > settled) {
         settled = seq;
         failures = resume = 0;
-        if (!healthy) {
-          healthy = true;
-          onStatus(true);
+        changed ||= !healthy;
+        healthy = true;
+        for (const route of routes.values()) {
+          if (!route.confirmed && seq > route.ignoreThrough) {
+            route.confirmed = true;
+            changed = true;
+          }
         }
       }
+      if (healthy && changed) onStatus(true);
       // On recovery, keep the latest frame per speaker. Do not play half
       // a second of queued speech from before the interruption.
       const gap = !lastReply || performance.now() - lastReply > 650;
-      lastReply = performance.now();
+      if (seq === settled && healthy) lastReply = performance.now();
       const frames = gap ? reply.frames.filter(f => !reply.frames.some(other =>
         f?.from === other?.from && f?.seq < other?.seq)) : reply.frames;
       for (const frame of frames) {
@@ -188,28 +228,21 @@ export function createRelay({session, channel, privateKey, context, stream, exch
       settled = seq;
       if (!temporary(error)) {
         if (error?.status === 400) {
-          rejected = targets.map(([,route]) => route);
+          rejected = targets;
           repair = null;
         } else interrupt(false);
         return;
       }
       if (++failures >= 5) return interrupt(true);
-      if (failures === 1 && sequence === seq && sending() && now >= nextRepair
-        && performance.now() - now < 180 && targets.some(([, route]) => route.v4)) {
-        repair = {seq, revision, time:now, data, targets:new Set(targets.map(([, route]) => route))};
+      if (failures === 1 && sequence === seq && !silence && sending() && now >= nextRepair
+        && performance.now() - now < 180 && targets.some(route => route.v4)) {
+        repair = {seq, revision, time:now, data, targets:new Set(targets)};
         nextRepair = now + 500;
       }
       if (failures > 1) resume = performance.now() + 180 * 2 ** (failures - 2);
-      if (failures === 3) {
-        healthy = false;
-        for (const route of routes.values()) {
-          route.ignoreThrough = sequence;
-          clearQueue(route);
-          route.decoder.reset();
-        }
-        onStatus(false);
-      }
+      if (failures === 3) offline();
     } finally {
+      for (const route of targets) if (route.sending === seq) route.sending = 0;
       if (!signal.aborted) pending--;
     }
   }
@@ -217,8 +250,13 @@ export function createRelay({session, channel, privateKey, context, stream, exch
   async function add(to, publicKey, silent, current, fail, v4 = false) {
     const key = await sharedKey(privateKey, publicKey);
     if (closed || !current()) return;
-    const decoder = decodeVoice(context, () => fail(true));
-    const route = {to, key, decoder, silent, ignoreThrough:sequence, last:0, fail, v4, queue:new Map()};
+    const decoder = decodeVoice(context, () => fail(true), () => {
+      if (routes.get(to) !== route || route.silent || route.played) return;
+      route.played = true;
+      if (route.confirmed) onStatus(true);
+    });
+    const route = {to, key, decoder, silent, ignoreThrough:sequence, last:0, fail, v4, queue:new Map(),
+      confirmed:false, played:false, sent:false, sending:0};
     routes.set(to, route);
     function remove() {
       if (routes.get(to) !== route) return;
@@ -229,15 +267,23 @@ export function createRelay({session, channel, privateKey, context, stream, exch
     }
     try {
       if (!encoder) {
+        started = performance.now();
         const run = controller = new AbortController();
-        encoder = encodeVoice(context, stream, bytes => {
-          if (controller === run) tick(bytes);
+        encoder = encodeVoice(context, stream, (bytes, silence) => {
+          if (controller === run) tick(bytes, silence);
         }, () => {
           if (controller === run) interrupt(true);
-        }, epoch);
+        }, epoch, () => {
+          for (const item of routes.values()) if (needsPacket(item)) return true;
+          return false;
+        });
       }
       return {
         node:decoder.node, close:remove, videoKey:key,
+        get confirmed() {
+          return route.confirmed && routes.get(to) === route && (route.sent || !track.enabled);
+        },
+        get ready() { return route.played && this.confirmed; },
         mute(value) {
           if (route.silent === value) return;
           route.silent = value;

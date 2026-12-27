@@ -94,17 +94,23 @@ h3 span {margin-left:4px;font-variant-numeric:tabular-nums}
 .channel.selected {background:var(--active);color:var(--accent);font-weight:650}
 .channel.selected svg {color:inherit}
 .channel.selected::before {content:"";position:absolute;left:0;top:calc(50% - 8px);border-radius:4px;width:3px;height:16px;background:currentColor}
-.channel.selected[data-action=voice] {background:color-mix(in srgb,var(--positive) 10%,transparent);color:var(--positive)}
+:is(#call,#channels) {--link-color:var(--soft)}
+:is(#call,#channels)[data-link=ready] {--link-color:var(--positive)}
+:is(#call,#channels):is([data-link=joining],[data-link=checking]) {--link-color:var(--accent)}
+:is(#call,#channels):is([data-link=recovering],[data-link=partial]) {--link-color:var(--crown)}
+:is(#call,#channels)[data-link=failed] {--link-color:var(--danger)}
+.channel.selected[data-action=voice] {background:color-mix(in srgb,var(--link-color) 10%,transparent);color:var(--link-color)}
 .listener,.call-name,.controls,.person {display:flex;align-items:center;gap:9px}
 .listener {margin:6px 6px 6px 38px;font-size:13px;color:var(--soft)}
 #channels .listener .avatar {width:23px;transition:box-shadow .16s ease-out}
-#channels .listener .avatar.speaking {box-shadow:0 0 0 2.5px var(--positive),0 0 13px color-mix(in srgb,var(--positive) 48%,transparent)}
-#call:not(:empty) {padding:10px 15px 13px;border-top:1px solid var(--line);background:color-mix(in srgb,var(--positive) 4%,var(--panel));color:var(--positive)}
+#channels .listener .avatar.speaking {box-shadow:0 0 0 2.5px var(--link-color),0 0 13px color-mix(in srgb,var(--link-color) 48%,transparent)}
+#call:not(:empty) {padding:10px 15px 13px;border-top:1px solid var(--line);background:color-mix(in srgb,var(--link-color) 4%,var(--panel));color:var(--link-color)}
 #call .controls {margin-top:5px}
 .call-name [data-action=returnCall] {min-width:0;color:inherit;gap:3px;padding:4px 0}
 .call-name [data-action=returnCall]:hover strong {text-decoration:underline;text-underline-offset:3px}
-#call .relay-status {display:block;font-size:12px;color:var(--soft);margin-top:3px}
-#call .relay-status.retry {color:var(--fg);text-decoration:underline;text-underline-offset:3px}
+#call .relay-status {display:block;font-size:12px;color:inherit;margin-top:3px}
+#call[data-link=ready] .relay-status {color:var(--soft)}
+#call .relay-status.retry {text-decoration:underline;text-underline-offset:3px}
 .controls .icon {width:auto;flex:1;background:var(--field);color:var(--fg)}
 .controls .icon:hover {background:var(--active)}
 .end {background:var(--danger);margin-left:auto;color:var(--danger-ink)}

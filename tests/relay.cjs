@@ -7,7 +7,12 @@ let stage = 'Запуск'
 
 function simulate(hz) {
   const stats = window.relayTest = {blocked:0, joins:[], fallback:[], posts:[], frames:[], failures:0,
-    status:[], captures:0, outages:0, encoderErrors:0}
+    status:[], captures:0, outages:0, encoderErrors:0, held:0, decoded:0}
+  window.AudioDecoder = class extends window.AudioDecoder {
+    constructor({output,error}) {
+      super({error,output:data=>{stats.decoded++;output(data)}})
+    }
+  }
   const encode = AudioEncoder.prototype.encode
   AudioEncoder.prototype.encode = function (data) {
     if (stats.brokenEncoder) {
@@ -34,6 +39,7 @@ function simulate(hz) {
     const output = ctx.createMediaStreamDestination()
     tone.frequency.value = hz
     gain.gain.value = .18
+    window.testLevel = value => { gain.gain.value = value }
     tone.connect(gain).connect(output)
     tone.start()
     await ctx.resume()
@@ -117,6 +123,10 @@ function simulate(hz) {
       for (const f of data.frames) {
         stats.frames.push({from:String(f.from),seq:f.seq,valid:frame(f.data)})
         if (stats.corrupt) f.data=(f.data.startsWith('A')?'B':'A')+f.data.slice(1)
+      }
+      if (stats.holdIncoming) {
+        stats.held+=data.frames.length
+        return Response.json({frames:[]})
       }
       if (stats.corrupt) return Response.json(data)
       // Небольшой разброс задержки ответа, в том числе за пределы одного кадра.
@@ -206,7 +216,8 @@ async function main() {
     const sound = (alice=true,boris=true) => Promise.all([
       output(owner,'Борис',boris?940:0),output(peer,'Алиса',alice?520:0)
     ])
-    const relayed = () => Promise.all(pages.map(p=>p.locator('#call .relay-status').filter({hasText:'Через сервер'}).waitFor()))
+    const relayed = () => Promise.all(pages.map(p=>p.locator('#call[data-link="ready"] .relay-status')
+      .filter({hasText:'Через сервер'}).waitFor()))
     stage = 'Сервер и приглашение'
     await owner.click('#home [data-action=create]')
     await enter(owner.locator('#edit input[name=name]'),'Студия')
@@ -217,9 +228,22 @@ async function main() {
     await peer.click('#home [data-action=join]')
     await enter(peer.locator('#edit input[name=name]'),invite)
     stage = 'Автоматический переход на резерв'
+    await Promise.all(pages.map(p=>p.evaluate(()=>{
+      relayTest.holdIncoming=true
+      new MutationObserver(()=>{
+        if(relayTest.decoded<5 && document.querySelector('#call[data-link="ready"]')) relayTest.premature=true
+      }).observe(document.querySelector('#call'),{attributes:true,attributeFilter:['data-link']})
+    })))
     await join(owner)
     await owner.locator('#call [data-action=leave]').waitFor()
     await join(peer)
+    stage = 'Ответы без входящего звука не подтверждают голос'
+    await Promise.all(pages.map(p=>p.waitForFunction(()=>relayTest.held>=3)))
+    for (const p of pages) {
+      assert.equal(await p.locator('#call[data-link="ready"]').count(),0)
+      assert.equal(await p.evaluate(()=>relayTest.decoded),0)
+    }
+    await Promise.all(pages.map(p=>p.evaluate(()=>{relayTest.holdIncoming=false})))
     await relayed()
     await sound()
     await Promise.all(pages.map(p=>p.waitForFunction(()=>relayTest.posts.length>=8)))
@@ -227,6 +251,7 @@ async function main() {
     assert.ok(initial.some(s=>s.blocked))
     assert.ok(initial.some(s=>s.fallback.length===3))
     for (const [i,s] of initial.entries()) {
+      assert.ok(s.decoded>=5 && !s.premature,'Готовность появилась до первого декодированного блока')
       const self = s.joins[0], remote = initial[1-i].joins[0]
       assert.equal(s.joins.length,1)
       assert.ok(s.videoRelay && self.v6 && self.channel===remote.channel && self.session!==remote.session)
@@ -366,9 +391,19 @@ async function main() {
     await peer.evaluate(()=>{relayTest.brokenEncoder=true})
     await peer.locator('#call [data-action=retryVoice]').waitFor()
     assert.equal((await stats(peer)).encoderErrors,4)
-    await peer.evaluate(()=>{relayTest.brokenEncoder=false})
+    stage = 'Один блок тишины при восстановлении с открытым микрофоном'
+    const quietAt=await peer.evaluate(()=>{
+      testLevel(0)
+      relayTest.brokenEncoder=false
+      return relayTest.posts.length
+    })
+    await delay(400)
     await call(peer,'retryVoice')
     await relayed()
+    await peer.waitForFunction(n=>relayTest.posts.length>=n+6,quietAt)
+    await sound(true,false)
+    assert.equal((await stats(peer)).posts.slice(quietAt).filter(p=>p.targets.length).length,1)
+    await peer.evaluate(()=>testLevel(.18))
     await sound()
     assert.equal((await stats(peer)).joins.length,2)
     assert.equal((await stats(peer)).captures,2)

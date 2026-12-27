@@ -1255,7 +1255,7 @@ function normalize(current, patch) {
   return Object.freeze(next);
 }
 
-export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissing) {
+export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissing, onInput = () => {}) {
   const storageKey = prefix + 'mic';
   let saved;
   try { saved = JSON.parse(localStorage.getItem(storageKey)); } catch {}
@@ -1435,10 +1435,13 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
       c.source?.disconnect();
       stopTracks(c.raw);
       const restored = c.missing;
-      Object.assign(c, {raw, source, prefs, switching:false, missing:false});
+      Object.assign(c, {raw, source, prefs, switching:false, missing:false, flowing:false});
       track.onended = () => disconnected(c,raw);
       track.onmute = track.onunmute = () => {
-        if (c === active && c.raw === raw) sync();
+        if (c !== active || c.raw !== raw) return;
+        c.flowing = false;
+        sync();
+        onInput();
       };
       if (!c.standalone) sync();
       if (restored) onMissing(false);
@@ -1501,6 +1504,10 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
         if (active !== c || c.epoch !== data.epoch) return;
         if (data.expired) return press(false);
         if (data.clip) return playTest(c, data.clip, data.hot, data.inputClipped);
+        if (!c.flowing && !c.phase && Number.isFinite(data.level)) {
+          c.flowing = true;
+          onInput();
+        }
         if (data.calibration) c.calibration = data.calibration;
         level = data.level;
         if (c.phase === 'recording' && Number.isFinite(level)) c.testLevels.push(level);
@@ -1670,6 +1677,15 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
   window.addEventListener('pagehide',stop);
 
   return {start, stop, allow, get context() { return active?.context; },
+    get ready() {
+      const c = active;
+      if (!c?.output || c.output.stream.getAudioTracks()[0]?.readyState !== 'live') return false;
+      // An intentional mute or idle PTT has no worklet frames to wait for.
+      if (!allowed || c.missing || c.phase || c.resumeTimer || settings.mode === 'ptt' ||
+          (!settings.calibrate && !settings.gain)) return true;
+      const track = c.raw?.getAudioTracks()[0];
+      return c.flowing && track?.readyState === 'live' && !track.muted;
+    },
     get epoch() { return active?.epoch; }, mic:{
     configure, press, test, replay, dismissReport, devices, reconnect, canRoute, route, setOutput,
     get outputId() { return outputId; },

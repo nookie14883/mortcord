@@ -5,9 +5,10 @@
 #profile [data-action=audio] {color:var(--accent);background:var(--active)}
 #profile [data-action=audio]:hover {background:var(--accent);color:var(--accent-ink)}
 #call .transmission {display:flex;align-items:center;gap:7px;margin:3px 0 8px;font-size:12px;color:var(--muted)}
+#call .transmission:empty {display:none}
 #call .transmission::before {content:"";width:6px;height:6px;border-radius:50%;background:currentColor}
-#call .speaking,.valid {color:var(--positive)}
-#call .speaking::before {box-shadow:0 0 0 4px color-mix(in srgb,var(--positive) 16%,transparent)}
+#call[data-link=ready] .speaking,.valid {color:var(--positive)}
+#call[data-link=ready] .speaking::before {box-shadow:0 0 0 4px color-mix(in srgb,var(--positive) 16%,transparent)}
 #dialog:has(#micPanel) {width:min(466px,94vw);max-height:94dvh;padding:22px 24px}
 #dialog:has(#micPanel) header {margin-bottom:14px}
 #micPanel,#releasePanel {font-size:14px}

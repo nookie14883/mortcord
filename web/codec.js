@@ -98,11 +98,11 @@ function validFrame(toc) {
     config < 16 ? config % 2 === 1 : config % 4 === 3);
 }
 
-export function encodeVoice(context, processedStream, onPacket, onError, epoch = () => 0) {
+export function encodeVoice(context, processedStream, onPacket, onError, epoch = () => 0, needSilence) {
   const [track] = processedStream.getAudioTracks();
   let closed = false, source, worklet, encoder, packet, count, offset, capturedAt, revision, timestamp = 0;
   const enabled = () => track.enabled && !track.muted && track.readyState === 'live';
-  let lastEpoch = epoch(), wasEnabled = enabled(), filter;
+  let lastEpoch = epoch(), wasEnabled = enabled(), filter, silence;
 
   function close() {
     if (closed) return;
@@ -141,7 +141,7 @@ export function encodeVoice(context, processedStream, onPacket, onError, epoch =
         encoder.reset();
         filter?.clear();
       }
-      onPacket(bytes);
+      onPacket(bytes, silence);
     }
   }
 
@@ -156,7 +156,7 @@ export function encodeVoice(context, processedStream, onPacket, onError, epoch =
     wasEnabled = active;
     lastEpoch = current;
     // Drop stale or unfinished audio. Never flush a tail across mute/PTT.
-    if (!pcm || !active || interrupted || packet || context.currentTime - time > 0.2) {
+    if (!active || interrupted || packet || context.currentTime - time > 0.2 || (!pcm && !needSilence?.())) {
       if (encoder.state === 'configured') encoder.reset();
       filter?.clear();
       packet = null;
@@ -164,6 +164,13 @@ export function encodeVoice(context, processedStream, onPacket, onError, epoch =
       return;
     }
     try {
+      // One normal Opus packet for a new listener when the open input
+      // happens to be quiet. Never carry resampler or Opus history into it.
+      silence = !pcm;
+      if (silence) {
+        if (encoder.state === 'configured') encoder.reset();
+        pcm = new Float32Array(SAMPLES);
+      }
       if (encoder.state === 'unconfigured') encoder.configure(encoderConfig);
       if (pcm.length === SAMPLES) filter = null;
       else if (filter?.size !== pcm.length) filter = resampler(pcm.length);
@@ -229,13 +236,16 @@ function adjustPlayout(samples, error, missed) {
   return result;
 }
 
-export function decodeVoice(context, onError) {
+export function decodeVoice(context, onError, onPlayed) {
   const node = context.createGain();
   const playing = new Set(), pending = [];
   let decoder, closed = false, timestamp = 0, end = 0;
-  let lastPacket = 0, nominal = 0, jitter = 0;
+  let lastPacket = 0, nominal = 0, jitter = 0, played = false, deadline;
 
   function reset() {
+    clearTimeout(deadline);
+    deadline = undefined;
+    played = false;
     if (decoder && decoder.state !== 'closed') decoder.close();
     decoder = null;
     pending.length = 0;
@@ -280,7 +290,13 @@ export function decodeVoice(context, onError) {
       const source = context.createBufferSource();
       source.buffer = buffer;
       source.connect(node);
-      source.onended = () => { playing.delete(source); source.disconnect(); };
+      source.onended = () => {
+        source.disconnect();
+        if (!playing.delete(source) || played) return;
+        played = true;
+        clearTimeout(deadline);
+        onPlayed?.();
+      };
       playing.add(source);
       // Only fade at a real break. The next timely block cancels the tail
       // before it starts, avoiding a periodic dip at every packet boundary.
@@ -327,8 +343,14 @@ export function decodeVoice(context, onError) {
     lastPacket = seq;
     try {
       if (!decoder) {
-        decoder = new AudioDecoder({output, error:fail});
+        const current = decoder = new AudioDecoder({
+          output:data => decoder === current ? output(data) : data.close(),
+          error:() => { if (decoder === current) fail(); },
+        });
         decoder.configure(decoderConfig);
+        // A quiet or muted peer has no deadline. Once a valid first
+        // packet arrives, a wedged decoder must not stay pending forever.
+        if (onPlayed) deadline = setTimeout(fail, 2500);
       }
       pending.push({timestamp, count:0, contiguous, resume, nominal, target, samples:new Float32Array(SAMPLES)});
       for (const data of frames) {

@@ -299,11 +299,21 @@ async function leaveCall() {
 let lastStatus
 function renderCall() {
   syncTray()
+  const link=voice.link
+  for(const root of [$('#call'),$('#channels')]) {
+    if(root.dataset.link!==link) root.dataset.link=link
+  }
   if(!state?.me) return audio.sync()
   const origin=voice.channelId && state.servers.find(s=>s.channels.some(c=>c.id===voice.channelId))
   const room=origin?.channels?.find(c=>c.id===voice.channelId)
   const active = voice.connecting || room
-  const q=voice.quality
+  const q=link==='ready' && voice.quality
+  const retry=voice.retry
+  const notice=link==='waiting'?'Ждём собеседника':
+    link==='joining' && room?'Подключение…':
+    link==='checking'?(voice.route==='Через сервер'?'Ждём звук…':'Проверяем звук…'):
+    link==='partial'?'Связь не со всеми':
+    link==='failed' && retry?'Нет связи':voice.route
   const share=(kind,title,stop)=>{
     const on=voice.video.active===kind
     const waiting=voice.video.pending===kind
@@ -330,8 +340,8 @@ function renderCall() {
     `<strong class="cut">${voice.connecting?'Подключение…':escape(room.name)}</strong>`}
     ${q?`<span class="quality ${q.lossPercent>3||q.jitterMs>60?'weak':''}" title="Джиттер ${q.jitterMs} мс · Потери ${q.lossPercent}%">${icon('bars',16)}</span>`:''}
     ${btn('leave','phone','Отключиться','','end')}</div>
-    ${voice.retry?'<button class="relay-status retry" data-action="retryVoice">Повторить подключение</button>':
-      voice.route?`<span class="relay-status" role="status">${escape(voice.route)}</span>`:''}
+    ${retry?`<button class="relay-status retry" data-action="retryVoice">${escape(notice)} · Повторить</button>`:
+      notice?`<span class="relay-status" role="status">${escape(notice)}</span>`:''}
     ${room && !voice.deafened && !voice.volume(0)?`<button class="restore-voices" data-action="restoreVoices">${icon('volumeOff',15)}Включить голоса</button>`:''}
     ${room?`<div class="transmission" id="transmission"></div><div class="controls">
     ${mic}${phones}
@@ -613,7 +623,8 @@ async function refresh() {
 }
 async function poll() {
   await refresh()
-  setTimeout(poll,offline||!state?.me?2500:900)
+  // Only while exchanging offers/answers. Keep a single serialized poll.
+  setTimeout(poll,offline||!state?.me?2500:voice.negotiating?260:900)
 }
 
 const input = (label, placeholder='', value='', max=48) => `<label>${label}

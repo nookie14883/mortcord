@@ -153,24 +153,27 @@ export function audioControls(voice,dialog,modal,notify) {
     const el=dialog.open && panel()
     if(!el && mic.testing) mic.test(false)
     if(!el && mic.canReplay) mic.dismissReport()
-    const live=voice.channelId && !voice.muted && !voice.deafened && !voice.serverMuted &&
+    const live=voice.channelId && !mic.missing && !mic.testing && !voice.muted && !voice.deafened && !voice.serverMuted &&
       (mic.settings.calibrate || mic.settings.gain) && (mic.settings.mode!=='ptt' || localDown || nativeDown)
-    if(voice.channelId) status()
-    if(el) meter(el)
+    // renderCall обновляет состояние по событию. Не опрашиваем соединения на каждом отсчёте шкалы.
+    const ready=(byId('call')?.dataset.link ?? voice.link ?? 'ready')==='ready'
+    const sending=live && mic.transmitting && (mic.speaking || mic.settings.mode==='ptt')
+    if(voice.channelId) status(ready,sending)
+    if(el) meter(el,ready,sending)
     // AudioWorklet выдаёт уровень до 30 раз/с независимо от частоты экрана.
     // Вне настроек нужен лишь статус звонка, а при простое достаточно событий.
-    schedule(el && (live || mic.testing) ? 34 : live ? 100 : 0)
+    schedule(el && (live || mic.testing) ? 34 : live && ready ? 100 : 0)
   }
-  function status() {
+  function status(ready,sending) {
     const row=byId('transmission')
     if(!row) return
     const s=mic.settings
     const muted=voice.muted||voice.deafened||voice.serverMuted
     const label=voice.serverMuted?'Микрофон отключён на сервере':mic.missing?'Нет микрофона':mic.testing?'Проверка · звук только у вас':
-      muted?'Микрофон выключен':zeroGain()?'Усиление 0 %':mic.transmitting?'Передача голоса':
-      s.mode==='ptt'?'Удерживайте '+keyLabel(s.key):'Активация голосом'
+      muted?'Микрофон выключен':zeroGain()?'Усиление 0 %':!ready?'':sending?'Передача голоса':
+      s.mode==='ptt'?'Удерживайте '+keyLabel(s.key):'Связь готова'
     if(row.textContent!==label) row.textContent=label
-    const speaking=!muted && mic.speaking
+    const speaking=!!(ready && sending && mic.speaking)
     if(row.classList.contains('speaking')!==speaking) row.classList.toggle('speaking',speaking)
   }
   // In background only Windows reports the state of the selected non-text key.
@@ -380,7 +383,7 @@ export function audioControls(voice,dialog,modal,notify) {
     draw()
     sync()
   }
-  function meter(el) {
+  function meter(el,ready,sending) {
     if(el.dataset.phase!==mic.testPhase || byId('micTest').disabled!==testBlocked() ||
       el.dataset.missing!==String(!!mic.missing) || el.dataset.replay!==String(!!mic.canReplay)) preview(el)
     const hint=byId('autoHint'), ptt=mic.settings.mode==='ptt'
@@ -415,7 +418,8 @@ export function audioControls(voice,dialog,modal,notify) {
     const label=phase==='starting'?'Подключение…':phase==='recording'?'Запись · '+left+' с':
       phase==='playing'?'Прослушивание':!voice.channelId?'Микрофон не активен':
       mic.missing?'Устройство отключено':voice.serverMuted?'Микрофон отключён на сервере':
-      voice.deafened||voice.muted?'Микрофон выключен':zeroGain()?'Усиление 0 %':mic.transmitting?'Передача голоса':
+      voice.deafened||voice.muted?'Микрофон выключен':zeroGain()?'Усиление 0 %':
+      sending?(ready?'Передача голоса':'Микрофон активен'):
       mic.settings.mode==='ptt'?'Рация на паузе':'Ожидание голоса'
     const status=byId('micStatus'), level=byId('micLevel')
     if(status.textContent!==label) status.textContent=label
