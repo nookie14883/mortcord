@@ -82,6 +82,8 @@ fn asset(path: &str) -> Option<(&'static str, &'static str)> {
         "/manage.js" => ("text/javascript", include_str!("../web/manage.js")),
         "/video.js" => ("text/javascript", include_str!("../web/video.js")),
         "/native-media.js" => ("text/javascript", include_str!("../web/native-media.js")),
+        "/streamsound.js" => ("text/javascript", include_str!("../web/streamsound.js")),
+        "/streamcodec.js" => ("text/javascript", include_str!("../web/streamcodec.js")),
         "/viewer.js" => ("text/javascript", include_str!("../web/viewer.js")),
         "/screenrelay.js" => ("text/javascript", include_str!("../web/screenrelay.js")),
         "/screencodec.js" => ("text/javascript", include_str!("../web/screencodec.js")),

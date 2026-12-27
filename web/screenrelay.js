@@ -244,7 +244,7 @@ export function subscriber(peer, show, remove, fail, decode = decodeScreen, cloc
   };
 }
 
-export function createScreenRelay({session, channel, exchange, notify}) {
+export function createScreenRelay({session, channel, exchange, notify,streamAudio}) {
   const incoming = new Map(), seen = new WeakMap(), failed = new WeakSet();
   let sender, targets = [], closed = false, flight, timer, next = 0, sequence = 0;
   let failures = 0, credit = 80000, updated = performance.now(), stopVideo;
@@ -310,7 +310,12 @@ export function createScreenRelay({session, channel, exchange, notify}) {
       const bytes = await decrypt(await aes(secret), raw(frame.data,40,60000), tag);
       if (signal.aborted || incoming.get(frame.from)!==sub) return;
       seen.set(peer,seq);
-      sub.push(bytes);
+      if (bytes[0]!==3) return sub.push(bytes);
+      if (!peer.v7 || sub.kind!=='screen' || bytes.length<4) return;
+      const length=(bytes[1]<<8)|bytes[2];
+      if (length<8 || length>2560 || length+3>bytes.length) return;
+      if (bytes.length>length+3) sub.push(bytes.subarray(3+length));
+      streamAudio?.packet(peer,bytes.subarray(3,3+length));
     } catch { if (incoming.get(frame.from)===sub) sub.reset(); }
   }
   // The audio clock also wakes this loop while the window is in the tray.
@@ -335,8 +340,23 @@ export function createScreenRelay({session, channel, exchange, notify}) {
       // 220 kB/s including base64, with a small allowance for keyframes.
       credit = Math.min(80000, credit + (now-updated)*220);
       updated = now;
-      const bytes = source?.take(Math.min(CAP, Math.floor(credit*.74)), now);
-      const [to,data] = bytes ? await seal(bytes,audience,label(session,seq)) : ['',''];
+      const limit=Math.min(CAP, Math.floor(credit*.74));
+      // v7 batches stereo Opus and VP8 inside the same authenticated packet.
+      // In a mixed room give legacy viewers ordinary VP8 on alternate ticks.
+      const mixed=audience.some(p=>!p.v7);
+      const sound=source?.intent.sound && (!mixed || seq%2) && streamAudio?.take(limit-3);
+      let bytes;
+      if (sound) {
+        const picture=mixed ? null : source.take(limit-3-sound.length,now);
+        bytes=new Uint8Array(3+sound.length+(picture?.length||0));
+        bytes[0]=3;
+        bytes[1]=sound.length>>8;
+        bytes[2]=sound.length&255;
+        bytes.set(sound,3);
+        if (picture) bytes.set(picture,3+sound.length);
+      } else bytes=source?.take(limit,now);
+      const recipients=mixed && sound ? audience.filter(p=>p.v7) : audience;
+      const [to,data] = bytes ? await seal(bytes,recipients,label(session,seq)) : ['',''];
       if (signal.aborted) return;
       if (bytes && audience.some(p=>!targets.includes(p) || !p.route)) return source.restart();
       credit -= data.length;

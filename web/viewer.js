@@ -3,7 +3,7 @@ import {volumeStep, wheelVoices} from './audio.js';
 
 // Only transform the existing playback surface. No new capture, decoder,
 // canvas copy or network request when zooming or moving around the picture.
-export function viewerControls(dialog, tile, voice, move, pin) {
+export function viewerControls(dialog, tile, voice, move, pin, room, name) {
   const {video,view,caption,root} = tile;
   const events = new AbortController();
   const listen = (target,name,fn) => target.addEventListener(name,fn,{signal:events.signal});
@@ -35,6 +35,25 @@ export function viewerControls(dialog, tile, voice, move, pin) {
   previous.className = 'view-left';
   const next = button('right','Следующее видео (→)',()=>move(1),dialog);
   const remote = !root.classList.contains('video-self');
+  const channel = dialog.classList.contains('in-channel');
+  const heading = document.createElement('div');
+  heading.className = 'view-channel';
+  heading.innerHTML = (remote?'':icon('volume',19))+'<strong class="cut"></strong>'+icon('right',13)+
+    '<b class="cut"></b><span>В эфире</span>';
+  heading.querySelector('strong').textContent = room || 'Голосовой канал';
+  heading.querySelector('b').textContent = name;
+  dialog.append(heading);
+  if (channel) {
+    const fill = button('expand',dialog.classList.contains('fill')?'Показать каналы':'На всё окно',()=>{
+      const active = dialog.classList.toggle('fill');
+      fill.setAttribute('aria-pressed',String(active));
+      fill.title = active ? 'Показать каналы' : 'На всё окно';
+      fill.setAttribute('aria-label',fill.title);
+      resize();
+    });
+    fill.className='view-fill';
+    fill.setAttribute('aria-pressed',String(dialog.classList.contains('fill')));
+  }
   const speaker = remote && Number.isSafeInteger(tile.id) && tile.id > 0
     ? personalVolume(tile.id) : null;
 
@@ -62,7 +81,7 @@ export function viewerControls(dialog, tile, voice, move, pin) {
         mute.title = label+' · Колесо для громкости · ПКМ для настройки';
         mute.setAttribute('aria-label',label);
         mute.setAttribute('aria-pressed',String(!level));
-        mute.innerHTML = icon(level?'volume':'volumeOff',18);
+        mute.innerHTML = icon(level?'personVoice':'volumeOff',18);
       }
       delete mute.dataset.wheelLevel;
       range.value = level;
@@ -203,8 +222,9 @@ export function viewerControls(dialog, tile, voice, move, pin) {
   function zoom(delta,event) {
     const level = Math.max(0,Math.min(step+delta,steps.length-1));
     const ratio = steps[level]/steps[step];
-    const px = event ? event.clientX-view.clientWidth/2 : 0;
-    const py = event ? event.clientY-view.clientHeight/2 : 0;
+    const bounds = event && view.getBoundingClientRect();
+    const px = event ? event.clientX-bounds.left-view.clientWidth/2 : 0;
+    const py = event ? event.clientY-bounds.top-view.clientHeight/2 : 0;
     x = px-(px-x)*ratio;
     y = py-(py-y)*ratio;
     step = level;
@@ -259,7 +279,8 @@ export function viewerControls(dialog, tile, voice, move, pin) {
     e.stopPropagation();
     wake();
     if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || e.target.type==='range') return;
-    if (e.key==='+' || e.key==='=') zoom(1);
+    if (channel && e.key==='Escape') dialog.close();
+    else if (e.key==='+' || e.key==='=') zoom(1);
     else if (e.key==='-') zoom(-1);
     else if (e.key==='0') zoom(-step);
     else if (!step && !next.hidden && (e.key==='ArrowLeft' || e.key==='ArrowRight'))
@@ -284,7 +305,7 @@ export function viewerControls(dialog, tile, voice, move, pin) {
       clearTimeout(statsTimer);
       events.abort();
       speaker?.destroy();
-      for (const control of [tools,close,previous,next]) control.remove();
+      for (const control of [tools,close,previous,next,heading]) control.remove();
       delete caption.dataset.size;
       video.style.translate = video.style.scale = '';
       view.classList.remove('zoomed');

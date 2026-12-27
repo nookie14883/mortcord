@@ -4,6 +4,7 @@ pub(crate) mod drafts;
 mod github;
 mod install;
 mod invites;
+mod loopback;
 mod mini;
 mod options;
 mod ptt;
@@ -229,6 +230,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             WM_TIMER if wp == screen::TIMER => screen::expire(),
             screen::PICK => screen::pick(wp as u32),
             screen::FRAME => screen::deliver(wp as u32),
+            screen::SOUND => screen::audio(wp as u32),
             WM_MOVE => webview::moved(),
             WM_SETFOCUS => webview::focus(),
             CONFIRM_UPDATE => update::confirm(),

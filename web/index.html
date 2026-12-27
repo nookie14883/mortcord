@@ -64,11 +64,13 @@
         </div>
         <button data-action="search" aria-label="Закрыть поиск" title="Закрыть поиск (Esc)" class="icon"></button>
       </div>
-      <section id="videos" aria-label="Видео звонка" hidden></section>
       <section id="feed" aria-label="Чат" tabindex="0">
         <div id="messages"></div>
       </section>
       <footer id="board">
+        <aside class="call-preview" aria-label="Видео голосового канала">
+          <section id="videos" aria-label="Видео звонка" hidden></section>
+        </aside>
         <div id="feedJumps">
           <button id="firstUnread" type="button" title="К первому непрочитанному сообщению" aria-controls="messages" hidden></button>
           <button id="latest" type="button" title="К последним сообщениям" aria-label="К последним сообщениям" hidden></button>

@@ -126,7 +126,7 @@ function simulate(hz) {
     if (op==='voice_media' && !response.ok) stats.rejections=[+seq,response.status]
     if (response.ok && op==='voice_join') {
       const data = await response.clone().json()
-      stats.joins.push({channel,session:String(data.session),v6:session==='v6' && /^04[0-9a-f]{128}$/.test(seq)})
+      stats.joins.push({channel,session:String(data.session),v6:['v6','v7'].includes(session) && /^04[0-9a-f]{128}$/.test(seq)})
     }
     if (response.ok && op==='voice_media') {
       if(releaseOld && +seq>oldSeq) {

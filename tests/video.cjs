@@ -542,7 +542,9 @@ async function main() {
     await lobby(b)
     await Promise.all([liveAudio(a),liveAudio(b)])
     for (const p of [a,b]) {
-      assert.equal(await p.evaluate(() => window.voiceVersion),'v6')
+      assert.equal(await p.evaluate(() => window.voiceVersion),'v7')
+      assert.equal(await p.evaluate(() => window.videoTestPc.getTransceivers().filter(
+        t => t.receiver.track.kind === 'audio' && t.currentDirection === 'sendrecv' && !t.sender.track).length),1)
       assert.equal(await p.evaluate(() => prompts.length),0)
       assert.equal(await p.evaluate(() => window.videoTestPc.getTransceivers().filter(
         t => t.receiver.track.kind === 'video' && t.currentDirection === 'sendrecv' && !t.sender.track).length),1)

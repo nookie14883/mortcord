@@ -31,6 +31,7 @@ let profile,client,ring
 const voice = createVoice(api, renderCall, notify, ()=>ring?
   {iceServers:[{urls:'stun:stun.l.google.com:19302'}],iceTransportPolicy:'all'}:{iceServers:[]},storage,exchangeVoice,exchangeVideo)
 voice.video.name=id=>users?.get(id)?.name??'Участник'
+voice.video.room=()=>state?.servers.find(s=>s.channels.some(c=>c.id===voice.channelId))?.channels.find(c=>c.id===voice.channelId)?.name
 voice.video.modal=modal
 const dialog = $('#dialog')
 const network=()=>Boolean(ring)
@@ -272,6 +273,18 @@ function voiceStatus(p,blocked=false) {
   const label=deaf?'Звук и микрофон выключены':mic?(blocked||p?.muted?'Микрофон отключён на сервере':'Микрофон выключен'):''
   return {status,html:label?`<span class="restriction" role="img" aria-label="${label}" title="${label}">${icon(deaf?'deaf':'muted',16)}</span>`:''}
 }
+function broadcastBadge(p) {
+  const self=p.id===state.me && p.session===voice.session
+  const kind=self?voice.video.active:p.video
+  if(kind!=='screen' && kind!=='camera')return ''
+  const paused=self && voice.video.paused
+  const label=paused?'Показ на паузе':kind==='camera'?'Камера':'В эфире'
+  const content=paused?icon('pause',14):kind==='camera'?icon('camera',15):label
+  const badge=`class="broadcast-badge ${paused?'on-hold':kind}"`
+  if(p.channel!==voice.channelId) return `<span ${badge} title="${label} · Войдите в канал для просмотра">${content}</span>`
+  const title=escape(label+' · Смотреть видео '+users.get(p.id).name)
+  return `<button ${badge} data-action="watch" data-id="${p.id}" title="${title}" aria-label="${title}">${content}</button>`
+}
 function grouped(items,key) {
   const groups=new Map()
   for(const item of items) {
@@ -311,19 +324,23 @@ function renderGroup(kind,section,group,listeners) {
         ${inCall.map(p=>{
           const indicator=voiceStatus(p)
           const silent=p.id!==state.me && voice.volume(p.id)===0
-          return `<button class="listener" data-action="member" data-id="${p.id}" data-voice-status="${indicator.status}">${avatar(p.id)}
+          const badge=broadcastBadge(p)
+          const member=`<button class="listener" data-action="member" data-id="${p.id}" data-voice-status="${indicator.status}">${avatar(p.id)}
             <span class="cut">${escape(users.get(p.id).name)}</span>${silent?`<span class="local-silent" role="img" aria-label="Выключен только у вас" title="Выключен только у вас">${icon('volumeOff',16)}</span>`:''}${indicator.html}</button>`
+          return badge?`<div class="broadcast-row">${member}${badge}</div>`:member
         }).join('')}`
     }).join('')}</section>`
 }
 const collapsed=new Set()
-let lastStatus
+let lastStatus,lastVideo,lastPaused
 function renderChannels(){
   const channels=grouped(server.channels,c=>c.section||c.kind)
   const listeners=grouped(state.voice.members,p=>p.channel)
   const group=(kind,section)=>renderGroup(kind,section,channels.get(section?.id||kind)||[],listeners)
   put('#channels',group('text')+group('voice')+(server.sections||[]).map(s=>group('section',s)).join(''))
   lastStatus=voice.status
+  lastVideo=voice.video.active
+  lastPaused=voice.video.paused
 }
 async function leaveCall() {
   await voice.leave()
@@ -416,7 +433,7 @@ function renderCall() {
     const hint=on || waiting?' · Ctrl+Shift+E':''
     return `<button class="icon share" data-action="${kind}" data-paused="${paused}" aria-pressed="${on}" aria-busy="${waiting}" title="${label}${hint}" aria-label="${label}">${icon(paused?'pause':kind)}</button>`
   }
-  if(lastStatus!==voice.status && server && channel) renderChannels()
+  if((lastStatus!==voice.status || lastVideo!==voice.video.active || lastPaused!==voice.video.paused) && server && channel) renderChannels()
   const back=room && !voice.connecting && origin.id!==server?.id
   const title=back?`Вернуться к звонку · ${escape(origin.name)}`:''
   const muted=voice.muted||voice.deafened
@@ -595,6 +612,7 @@ function startScreen(welcome) {
 function goToChat(sid,cid) {
   const target=state.servers.find(s=>s.id===sid)?.channels.find(c=>c.id===cid && c.kind==='text')
   if(!target) return
+  voice.video.hideStage()
   serverId=sid
   channelId=cid
   collapsed.delete(target.section)
@@ -851,7 +869,7 @@ async function joinVoice(id,listener=false) {
   if(!target || !rights.allowed('voice') || target.canUse===false)
     return notify('Канал недоступен для вашей роли')
   const {relay,magic,video,videoRelay}=state.voice
-  await voice.join(id,relay===true,magic===true,video===true,videoRelay===true,listener || !!rights.member.voiceMuted)
+  await voice.join(id,relay===true,magic===true,video===true,videoRelay===true,listener || !!rights.member.voiceMuted,state.voice.streamAudio===true)
 }
 async function action(button) {
   const {action:a,id,emoji}=button.dataset
@@ -921,6 +939,7 @@ async function action(button) {
     case 'readServer':
     case 'readChannel': mentions.markRead(n,a==='readServer'); renderMessages();break
     case 'server':
+      voice.video.hideStage()
       serverId=n
       render()
       break
@@ -1068,8 +1087,16 @@ async function action(button) {
       await api('react',channelId,n,emoji)
       await refresh()
       break
+    case 'watch':
+      drawer()
+      if(!voice.video.watch(n)) notify('Ждём видео от участника…')
+      break
     case 'voice':
     case 'listenVoice':
+      if(a==='voice' && n===voice.channelId && !voice.retry && voice.video.watch()) {
+        drawer()
+        break
+      }
       await joinVoice(n,a==='listenVoice')
       await refresh()
       break

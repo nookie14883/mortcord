@@ -1,6 +1,6 @@
 //! Native screen sharing. COM and the shared WebView2 buffer stay on the
 //! window thread. The capture thread has one bounded, reusable frame slot.
-use super::{call_active, capture, webview, window};
+use super::{call_active, capture, loopback, webview, window};
 use std::{
     cell::RefCell,
     sync::{
@@ -15,6 +15,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 pub(super) const PICK: u32 = WM_APP + 6;
 pub(super) const FRAME: u32 = WM_APP + 7;
+pub(super) const SOUND: u32 = WM_APP + 8;
 pub(super) const TIMER: usize = 0x4d45;
 type Profile = (u32, u32, u32);
 const MAX_PIXELS: usize = 2560 * 1440;
@@ -146,11 +147,94 @@ fn scale(
 
 struct Slot {
     target: Arc<Target>,
+    sound_allowed: bool,
+    sound: Option<Sound>,
     buffer: Option<webview::Shared>,
     used: usize,
     generation: u32,
     sequence: u32,
     waiting: Option<Instant>,
+}
+
+// Only the explicitly selected screen may start loopback. A slow renderer
+// cannot accumulate a recording. Silence, pause and stream teardown are local.
+struct Sound {
+    live: Arc<AtomicBool>,
+    packets: std::sync::mpsc::Receiver<Vec<u8>>,
+    epoch: u32,
+    waiting: Option<Instant>,
+}
+
+impl Drop for Sound {
+    fn drop(&mut self) {
+        self.live.store(false, Ordering::Release);
+    }
+}
+
+fn sound_error(id: u32, epoch: u32) {
+    webview::post_screen(&format!("screen:audio-error:{id}:{epoch}"));
+}
+
+fn start_sound(target: Arc<Target>, epoch: u32) -> Option<Sound> {
+    let live = Arc::new(AtomicBool::new(true));
+    let (send, packets) = std::sync::mpsc::sync_channel(3);
+    let done = Arc::clone(&target);
+    let enabled = Arc::clone(&live);
+    let stopped = Arc::clone(&live);
+    loopback::start(
+        Arc::clone(&live),
+        move |bytes| {
+            if !enabled.load(Ordering::Acquire) || !target.active() {
+                return false;
+            }
+            if bytes.len() == 3840 && send.try_send(bytes.to_vec()).is_ok() {
+                return target.wake(SOUND);
+            }
+            true
+        },
+        move || {
+            stopped.store(false, Ordering::Release);
+            done.wake(SOUND);
+        },
+    )
+    .ok()?;
+    Some(Sound {
+        live,
+        packets,
+        epoch,
+        waiting: None,
+    })
+}
+
+pub(super) fn audio(id: u32) {
+    SLOTS.with_borrow_mut(|slots| {
+        let Some(slot) = slots.iter_mut().find(|s| s.target.id == id) else {
+            return;
+        };
+        let Some(source) = slot.sound.as_mut() else {
+            return;
+        };
+        let epoch = source.epoch;
+        if !slot.target.active() || !call_active() {
+            slot.sound = None;
+        } else if !source.live.load(Ordering::Acquire)
+            || source
+                .waiting
+                .is_some_and(|t| t.elapsed() > Duration::from_secs(2))
+        {
+            slot.sound = None;
+            sound_error(id, epoch);
+        } else if source.waiting.is_none()
+            && let Ok(packet) = source.packets.try_recv()
+        {
+            let data = crate::files::encode_base64url(&packet);
+            if webview::post_screen(&format!("screen:pcm:{id}:{epoch}:{data}")) {
+                source.waiting = Some(Instant::now());
+            } else {
+                slot.sound = None;
+            }
+        }
+    });
 }
 
 impl Drop for Slot {
@@ -188,6 +272,16 @@ pub(super) fn clear() {
 }
 
 pub(super) fn expire() {
+    let sounds = SLOTS.with_borrow(|slots| {
+        slots
+            .iter()
+            .filter(|s| s.sound.is_some())
+            .map(|s| s.target.id)
+            .collect::<Vec<_>>()
+    });
+    for id in sounds {
+        audio(id);
+    }
     let stale = SLOTS.with_borrow(|slots| {
         slots
             .iter()
@@ -228,6 +322,12 @@ fn visible() -> bool {
 }
 
 pub(super) fn command(message: &str) {
+    if message == "screen:capabilities" {
+        if loopback::supported() {
+            webview::post_screen("screen:loopback");
+        }
+        return;
+    }
     let parts: Vec<_> = message.split(':').collect();
     let ["screen", op, id, args @ ..] = parts.as_slice() else {
         return;
@@ -240,7 +340,7 @@ pub(super) fn command(message: &str) {
         remove(id);
         return;
     }
-    if let ("pick", [w, h, fps]) = (*op, args) {
+    if let ("pick" | "pick-sound", [w, h, fps]) = (*op, args) {
         let Some(profile) = profile(w, h, fps) else {
             notify(id, "error");
             return;
@@ -264,6 +364,8 @@ pub(super) fn command(message: &str) {
         SLOTS.with_borrow_mut(|slots| {
             slots.push(Slot {
                 target,
+                sound_allowed: *op == "pick-sound" && loopback::supported(),
+                sound: None,
                 buffer: None,
                 used: 0,
                 generation: 0,
@@ -277,11 +379,43 @@ pub(super) fn command(message: &str) {
         let Some(slot) = slots.iter_mut().find(|s| s.target.id == id) else {
             return;
         };
+        if let ("sound", [epoch]) = (*op, args)
+            && let Ok(epoch) = epoch.parse::<u32>()
+        {
+            slot.sound = None;
+            if epoch != 0 {
+                if slot.sound_allowed
+                    && slot.sequence > 0
+                    && call_active()
+                    && slot.target.active()
+                    && !slot.target.paused()
+                {
+                    slot.sound = start_sound(Arc::clone(&slot.target), epoch);
+                }
+                if slot.sound.is_none() {
+                    sound_error(id, epoch);
+                }
+            }
+            return;
+        }
+        if let ("heard", [epoch]) = (*op, args)
+            && let Some(sound) = slot.sound.as_mut()
+            && epoch.parse() == Ok(sound.epoch)
+        {
+            sound.waiting = None;
+            if !slot.target.wake(SOUND) {
+                slot.sound = None;
+            }
+            return;
+        }
         let Ok(mut frame) = slot.target.frame.lock() else {
             return;
         };
         match (*op, args) {
-            ("pause", ["1"]) => frame.paused = true,
+            ("pause", ["1"]) => {
+                frame.paused = true;
+                slot.sound = None;
+            }
             ("pause", ["0"]) => frame.paused = false,
             ("size", [w, h, fps]) => {
                 if let Some(p) = profile(w, h, fps) {
@@ -422,6 +556,8 @@ mod tests {
         SLOTS.with_borrow_mut(|slots| {
             slots.push(Slot {
                 target: Arc::clone(&target),
+                sound_allowed: false,
+                sound: None,
                 buffer: None,
                 used: 0,
                 sequence: 19,

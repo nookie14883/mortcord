@@ -3,6 +3,7 @@ import {createSounds} from './sounds.js';
 import {voiceKeys, createRelay, temporary} from './relay.js';
 import {createVideo, videoCodecs} from './video.js';
 import {createScreenRelay, screenCodecAvailable} from './screenrelay.js';
+import {streamSound} from './streamsound.js';
 import {playback} from './playback.js';
 
 const MAX_SDP = 16 * 1024;
@@ -70,34 +71,44 @@ function screenCandidates(sdp, options) {
   return kept.join('\r\n');
 }
 
-function validSdp(sdp, video) {
+function validSdp(sdp, video, sound) {
   if (typeof sdp !== 'string' || sdp.length > MAX_SDP || !sdp.startsWith('v=0\r\no=') || !sdp.endsWith('\r\n')) return false;
   const lines = sdp.slice(0,-2).split('\r\n');
   if (lines.length > 192 || lines.some(line => !/^[a-z]=[ -~]{0,1022}$/.test(line) || /["\\]/.test(line))) return false;
   const media = lines.filter(line => line.startsWith('m='));
   const candidates = lines.filter(line => line.startsWith('a=candidate:'));
   if (!/^m=audio \d+ UDP\/TLS\/RTP\/SAVPF /.test(media[0])
-    || (media.length !== 1 && !(video && media.length === 2 && /^m=video \d+ UDP\/TLS\/RTP\/SAVPF /.test(media[1])))
+    || media.length > (video ? sound ? 3 : 2 : 1)
+    || (media.length>=2 && !/^m=video \d+ UDP\/TLS\/RTP\/SAVPF /.test(media[1]))
+    || (media.length===3 && !/^m=audio \d+ UDP\/TLS\/RTP\/SAVPF /.test(media[2]))
     || !candidates.length || candidates.length > 32) return false;
-  const second = media.length === 2 ? lines.indexOf(media[1]) : lines.length;
-  return [lines.slice(0, second), lines.slice(second)].every(section => !section.length || (
+  const starts=lines.flatMap((line,i)=>line.startsWith('m=')?[i]:[]);
+  return starts.every((n,i)=>{
+    const section=lines.slice(i?n:0,starts[i+1]);
+    return (
     section.filter(line => /^a=ice-ufrag:[a-zA-Z0-9+/]{4,256}$/.test(line)).length === 1
     && section.filter(line => /^a=ice-pwd:[a-zA-Z0-9+/]{22,256}$/.test(line)).length === 1
-    && section.filter(line => /^a=fingerprint:sha-256 ([0-9a-f]{2}:){31}[0-9a-f]{2}$/i.test(line)).length === 1));
+    && section.filter(line => /^a=fingerprint:sha-256 ([0-9a-f]{2}:){31}[0-9a-f]{2}$/i.test(line)).length === 1);
+  });
 }
 
 // Advertise receiver preferences on the wire only. Do not edit the browser's
 // local description, change payload numbers or remove fallback codecs.
 function preferOpus(sdp) {
-  const payload = /^a=rtpmap:(\d+) opus\/48000\/2$/im.exec(sdp)?.[1];
-  if (!payload) return sdp;
-  const prefix = 'a=fmtp:' + payload + ' ';
-  return sdp.split('\r\n').map(line => {
-    if (!line.startsWith(prefix)) return line;
-    const prefs = line.slice(prefix.length).split(';')
-      .filter(s => !/^\s*(useinbandfec|maxaveragebitrate|stereo)=/i.test(s));
-    return prefix + [...prefs, 'useinbandfec=1', 'maxaveragebitrate=48000', 'stereo=0'].join(';');
-  }).join('\r\n');
+  let audio=0;
+  return sdp.split(/(?=^m=)/m).map(section=>{
+    if (!section.startsWith('m=audio ')) return section;
+    const screen=++audio===2;
+    const payload = /^a=rtpmap:(\d+) opus\/48000\/2$/im.exec(section)?.[1];
+    if (!payload) return section;
+    const prefix = 'a=fmtp:' + payload + ' ';
+    return section.split('\r\n').map(line => {
+      if (!line.startsWith(prefix)) return line;
+      const prefs = line.slice(prefix.length).split(';')
+        .filter(s => !/^\s*(useinbandfec|maxaveragebitrate|stereo)=/i.test(s));
+      return prefix + [...prefs, 'useinbandfec=1', 'maxaveragebitrate='+(screen?96000:48000), 'stereo='+(screen?1:0)].join(';');
+    }).join('\r\n');
+  }).join('');
 }
 
 // A burst can miss the playout deadline even when jitter has already settled
@@ -205,7 +216,10 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
     syncAudio();
     onError('Микрофон отключён. В настройках звука можно подключить его снова.');
   }, () => { if (session && lastLink !== voice.link) onChange(); });
+  const streamAudio=streamSound(peers,()=>capture.context,()=>voice.deafened,storagePrefix,onError);
   const voice = {
+    streamAudio, streamVolume:streamAudio.volume, setStreamVolume:streamAudio.setVolume,
+    streamCapable:false,
     sounds,
     video: createVideo(peers, () => ({selfId, enabled:!!codecs && !!report, muted:voice.serverMuted,
       videoRelay, announced:report?.video, voice}),
@@ -316,6 +330,7 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
   }
 
   function syncPeer(peer, smooth = false) {
+    streamAudio.sync(peer);
     const blocked = peer.serverMuted || silentForMe(peer.id);
     const silent = voice.deafened || blocked;
     if (peer.track) peer.track.enabled = !blocked;
@@ -389,7 +404,7 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
           check !== peer.check || pc.connectionState !== 'connected') return;
       let input, sent = 0;
       for (const row of stats.values()) {
-        if (row.kind !== 'audio') continue;
+        if (row.kind !== 'audio' || (peer.soundMid!=null && row.mid===peer.soundMid)) continue;
         if (row.type === 'inbound-rtp') input = row;
         if (row.type === 'outbound-rtp') sent += row.packetsSent || 0;
       }
@@ -521,6 +536,7 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
   }
 
   function dispose(peer) {
+    streamAudio.release(peer);
     voice.video.drop(peer);
     const { pc, audio, timer } = peer;
     clearTimeout(timer);
@@ -597,7 +613,7 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
     return endSession(previous);
   }
 
-  async function join(channelId, supported = false, magicEnabled = false, videoEnabled = false, screenEnabled = false, listenOnly = false) {
+  async function join(channelId, supported = false, magicEnabled = false, videoEnabled = false, screenEnabled = false, listenOnly = false, soundEnabled=false) {
     if (!validId(channelId)) return onError('Неверный голосовой канал.');
     if (voice.connecting) return;
     if (voice.channelId === channelId) {
@@ -635,12 +651,13 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
       watchdog();
       codecs = keys && videoEnabled === true ? videoCodecs() : null;
       const backup = codecs && screenEnabled && exchangeVideo && screenCodecAvailable();
-      const version = backup ? 'v6' : codecs ? 'v5' : magicEnabled === true ? 'v4' : 'v3';
+      voice.streamCapable=!!backup && soundEnabled===true;
+      const version = voice.streamCapable ? 'v7' : backup ? 'v6' : codecs ? 'v5' : magicEnabled === true ? 'v4' : 'v3';
       const joined = await api('voice_join', channelId, ...(keys ? [version, keys.publicKey] : ['v2']));
       if (!validId(joined?.session)) throw new Error('Сервер не подтвердил голосовую сессию.');
       if (attempt !== generation) return endSession(joined.session);
       session = joined.session;
-      if (backup) videoRelay = createScreenRelay({session, channel:channelId, exchange:exchangeVideo, notify:onError});
+      if (backup) videoRelay = createScreenRelay({session, channel:channelId, exchange:exchangeVideo, notify:onError,streamAudio});
       capture.context.addEventListener('statechange', resumeAudio);
       if (keys) relay = createRelay({session, channel:channelId, privateKey:keys.privateKey,
         context:capture.context, stream, exchange, onStatus:onChange,
@@ -689,7 +706,7 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
     const {type} = pc.localDescription;
     const sdp = preferOpus(screenCandidates(pc.localDescription.sdp, options));
     const payload = JSON.stringify({from:session, to:peer.session, description:{type, sdp}});
-    if (!validSdp(sdp, peer.v5) || payload.length > MAX_SDP) return connectionError(peer);
+    if (!validSdp(sdp, peer.v5, peer.v7) || payload.length > MAX_SDP) return connectionError(peer);
     try {
       await api('voice_signal', voice.channelId, id, payload);
     } catch (error) {
@@ -823,7 +840,7 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
     // Replace the object as well as closing the PC. A late answer, timer or
     // rejected play() from the previous route must not touch the new one.
     const peer = {id, key, session:remote, serverMuted, relay:true, v4:previous.v4, confirmed,
-      v5:previous.v5, v6:previous.v6, videoKind:previous.videoKind,
+      v5:previous.v5, v6:previous.v6, v7:previous.v7, streamAudio:previous.streamAudio, videoKind:previous.videoKind,
       retries:previous.retries || 0,
       remoteMuted:previous.remoteMuted, established:!previous.failed && previous.established};
     peers.set(id, peer);
@@ -854,7 +871,8 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
   function connect(member, video = !!codecs && member.v5 === true) {
     const peer = {id:member.id, session:member.session, stable:0, check:0, serverMuted:member.muted !== false,
       remoteMuted:member.status === 'mic' || member.status === 'deaf',
-      key:relay && member.key, v4:member.v4 === true, v5:video, v6:member.v6 === true, videoKind:member.video};
+      key:relay && member.key, v4:member.v4 === true, v5:video, v6:member.v6 === true, videoKind:member.video,
+      v7:video && voice.streamCapable && member.v7===true,streamAudio:member.streamAudio===true};
     fastUntil = performance.now() + 4800;
     peers.set(peer.id, peer);
     if (peer.key && member.relay) return fallback(peer, true);
@@ -875,6 +893,12 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
       if (peer.failed || peers.get(peer.id) !== peer) return;
       if (track.kind === 'video' && peer.v5) return voice.video.receive(peer, transceiver);
       if (track.kind !== 'audio') return;
+      // Identify the negotiated slot by MID, independent of event ordering.
+      if (peer.v7 && transceiver.mid!=null && transceiver.mid===peer.soundMid) {
+        peer.soundSlot=transceiver;
+        streamAudio.sync(peer);
+        return;
+      }
       if (peer.track) peer.track.onmute = peer.track.onunmute = peer.track.onended = null;
       peer.playing = false;
       recheck(peer);
@@ -916,6 +940,7 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
           // Reserve an empty slot. Joining a call never opens a video source.
           const slot = pc.addTransceiver('video', {direction:'sendrecv'});
           slot.setCodecPreferences(codecs);
+          if (peer.v7) peer.soundSlot=pc.addTransceiver('audio',{direction:'sendrecv'});
         } catch {
           dispose(peer);
           return connect(member, false);
@@ -934,19 +959,30 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
     if (message?.from !== peer.session || message?.to !== session) return;
     const {type, sdp} = message.description ?? {};
     const answering = session > peer.session;
-    if (type !== (answering ? 'offer' : 'answer') || !validSdp(sdp, peer.v5)) return;
+    if (type !== (answering ? 'offer' : 'answer') || !validSdp(sdp, peer.v5, peer.v7)) return;
     if (signal.payload !== JSON.stringify({from:peer.session, to:session, description:{type,sdp}})) return;
     if (peer.pc.signalingState !== (answering ? 'stable' : 'have-local-offer')) return;
     peer.accepted = true;
     try {
       const filtered = screenCandidates(sdp, options);
-      if (!validSdp(filtered, peer.v5)) return connectionError(peer);
+      if (!validSdp(filtered, peer.v5, peer.v7)) return connectionError(peer);
+      if (peer.v7) {
+        const sections=filtered.split(/(?=^m=)/m).filter(part=>part.startsWith('m='));
+        const mids=sections.map(part=>/^a=mid:([^\r\n]+)$/m.exec(part)?.[1]);
+        if (sections.length!==3 || mids.some(mid=>!mid) || new Set(mids).size!==3)
+          return connectionError(peer);
+        peer.soundMid=mids[2];
+      }
       await peer.pc.setRemoteDescription({type, sdp:filtered});
       if (answering && peers.get(peer.id) === peer) {
         // Reuse the offered transceiver. Adding another produces a second m=video.
         if (peer.v5) {
           const slot = peer.pc.getTransceivers().find(t => t.receiver.track.kind === 'video');
           if (slot) slot.direction = 'sendrecv';
+          if(peer.v7) {
+            peer.soundSlot=peer.pc.getTransceivers().find(t=>t.mid===peer.soundMid);
+            peer.soundSlot.direction='sendrecv';
+          }
         }
         await describe(peer);
       }
@@ -975,8 +1011,8 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
     if (state.status === true) {
       report ??= {};
       if (!report.busy && !report.sent) {
-        report.video = self.video || null;
-        report.sent = statusKey(self.status ?? 'on', self.video ?? 'off');
+        report.video = self.streamAudio ? 'screen_audio' : self.video || null;
+        report.sent = statusKey(self.status ?? 'on', report.video ?? 'off');
       }
       publishStatus();
     } else report = null;
@@ -993,6 +1029,8 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
         continue;
       }
       peer.videoKind = member.video;
+      peer.streamAudio = member.streamAudio===true;
+      streamAudio.sync(peer);
       peer.remoteMuted = member.status === 'mic' || member.status === 'deaf';
       if (peer.serverMuted !== (member.muted !== false)) {
         // Enforce moderation here even when a sender ignores their own mute.

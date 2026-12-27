@@ -42,6 +42,7 @@ function ask(id,device) {
 
 const pending = new Map(), tracks = new WeakMap();
 let sequence = 0;
+let soundSequence = 0;
 const send = (...parts) => host.postMessage(['screen',...parts].join(':'));
 const release = buffer => { if (buffer) host.releaseBuffer(buffer); };
 
@@ -133,6 +134,7 @@ async function receive(s,notice) {
 
 function message({data}) {
   if (typeof data !== 'string') return;
+  if (data==='screen:loopback') {window.__mortcordLoopback=true;return;}
   const access = /^access:ask:([1-9]\d{0,9}):(mic|camera)$/.exec(data);
   if (access) {
     if (document.hidden || prompt) return host.postMessage('access:reply:'+access[1]+':deny');
@@ -143,6 +145,18 @@ function message({data}) {
   const [_,op,id,...fields] = data.split(':');
   const s = pending.get(Number(id));
   if (!s) return;
+  if (op==='pcm' || op==='audio-error') {
+    if (!s.audio || s.audio.epoch!==Number(fields[0])) return;
+    if (op==='audio-error') return s.audio.fail();
+    try {
+      if (fields[1]?.length!==5120 || s.paused) return;
+      const binary = atob(fields[1].replaceAll('-','+').replaceAll('_','/'));
+      const bytes = new Uint8Array(3840);
+      for (let i=0;i<bytes.length;i++) bytes[i] = binary.charCodeAt(i);
+      s.audio.push(new Int16Array(bytes.buffer));
+    } finally {send('heard',id,fields[0]);}
+    return;
+  }
   if (op==='end') finish(s,fields[0]);
   else if (op==='frame' && fields.length===4 && fields.every(v=>/^\d{1,10}$/.test(v))) receive(s,fields.map(Number));
 }
@@ -150,13 +164,14 @@ function message({data}) {
 if (host) {
   host.addEventListener('message',message);
   host.addEventListener('sharedbufferreceived',shared);
+  host.postMessage('screen:capabilities');
   window.addEventListener('pagehide',()=>{
     prompt?.finish('deny');
     for (const s of pending.values()) finish(s,'stop');
   });
 }
 
-export function nativeScreen({width,height,fps}) {
+export function nativeScreen({width,height,fps,sound}) {
   if (!host?.releaseBuffer || typeof MediaStreamTrackGenerator!=='function' || typeof VideoFrame!=='function')
     return Promise.reject(new DOMException('Обновите WebView2','NotSupportedError'));
   return new Promise((resolve,reject)=>{
@@ -165,8 +180,21 @@ export function nativeScreen({width,height,fps}) {
     tracks.set(track,s);
     pending.set(s.id,s);
     s.timer = setTimeout(()=>finish(s,'cancel'),120000);
-    try { send('pick',s.id,width,height,fps); } catch { finish(s,'error'); }
+    try { send(sound?'pick-sound':'pick',s.id,width,height,fps); } catch { finish(s,'error'); }
   });
+}
+
+export function connectSound(track,push,fail) {
+  const s = tracks.get(track);
+  if (!s || s.paused) return null;
+  const epoch=++soundSequence;
+  s.audio={epoch,push,fail};
+  send('sound',s.id,epoch);
+  return ()=>{
+    if (s.audio?.epoch!==epoch) return;
+    s.audio=null;
+    if (pending.has(s.id)) send('sound',s.id,0);
+  };
 }
 
 export function cancelPicker() {

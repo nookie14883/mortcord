@@ -799,7 +799,7 @@ impl Engine {
             }
             ("magic_join", [key]) => self.join_magic(me, key, time),
             ("magic_admit" | "magic_grant" | "magic_seek" | "magic_join", _) => Err(INVALID.into()),
-            ("voice_join", [channel, "v4" | "v5" | "v6", key]) => {
+            ("voice_join", [channel, "v4" | "v5" | "v6" | "v7", key]) => {
                 let channel = id(channel)?;
                 let (i, _) = self.allowed(me, channel, ChannelAccess::JoinVoice)?;
                 self.voice

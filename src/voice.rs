@@ -80,7 +80,7 @@ fn ice_value(value: &str, min: usize) -> bool {
 
 // Accept the canonical JSON frame emitted by voice.js only. The SDP is ASCII
 // with escaped CRLF separators. Quotes or other escapes cannot add JSON fields.
-fn valid_signal(payload: &str, from: u64, to: u64, allow_video: bool) -> bool {
+fn valid_signal(payload: &str, from: u64, to: u64, allow_video: bool, stream_audio: bool) -> bool {
     let kind = if from < to { "offer" } else { "answer" };
     let prefix = format!(r#"{{"from":{from},"to":{to},"description":{{"type":"{kind}","sdp":""#);
     let Some(sdp) = payload
@@ -94,6 +94,7 @@ fn valid_signal(payload: &str, from: u64, to: u64, allow_video: bool) -> bool {
     }
     let mut audio = false;
     let mut video = false;
+    let mut extra_audio = false;
     let mut candidates = 0;
     let mut ufrag = false;
     let mut pwd = false;
@@ -129,6 +130,14 @@ fn valid_signal(payload: &str, from: u64, to: u64, allow_video: bool) -> bool {
                     return false;
                 }
                 video = true;
+                ufrag = false;
+                pwd = false;
+                fingerprint = false;
+            } else if stream_audio && video && !extra_audio && line.starts_with("m=audio ") {
+                if !(ufrag && pwd && fingerprint) {
+                    return false;
+                }
+                extra_audio = true;
                 ufrag = false;
                 pwd = false;
                 fingerprint = false;
@@ -186,6 +195,7 @@ struct Peer {
     relay: Option<Relay>,
     v4: bool,
     v5: bool,
+    v7: bool,
     video: Option<&'static str>,
     // У v6 отдельный счётчик видео на всю сессию, включая паузы и смену источника.
     video_seq: Option<u64>,
@@ -351,6 +361,7 @@ impl Voice {
                 relay: None,
                 v4: false,
                 v5: false,
+                v7: false,
                 video: None,
                 video_seq: None,
                 last_seen: Instant::now(),
@@ -385,6 +396,7 @@ impl Voice {
                     None => peer.video,
                     Some("off") if peer.v5 => None,
                     Some("screen") if peer.v5 && !peer.muted => Some("screen"),
+                    Some("screen_audio") if peer.v7 && !peer.muted => Some("screen_audio"),
                     Some("camera") if peer.v5 && !peer.muted => Some("camera"),
                     _ => return Err(INVALID.into()),
                 };
@@ -424,7 +436,13 @@ impl Voice {
                     .ok_or("Участник вышел из канала")?;
                 if peer.received.contains(&user)
                     || (session > peer.session && !got_offer)
-                    || !valid_signal(payload, session, peer.session, sender.v5 && peer.v5)
+                    || !valid_signal(
+                        payload,
+                        session,
+                        peer.session,
+                        sender.v5 && peer.v5,
+                        sender.v7 && peer.v7,
+                    )
                 {
                     return Err(INVALID.into());
                 }
@@ -452,8 +470,9 @@ impl Voice {
         let reply = self.join_v3(user, &channel.to_string(), muted, key)?;
         let peer = self.peers.get_mut(&user).unwrap();
         peer.v4 = true;
-        peer.v5 = matches!(version, "v5" | "v6");
-        peer.video_seq = (version == "v6").then_some(0);
+        peer.v7 = version == "v7";
+        peer.v5 = matches!(version, "v5" | "v6" | "v7");
+        peer.video_seq = matches!(version, "v6" | "v7").then_some(0);
         Ok(reply)
     }
 
@@ -498,12 +517,19 @@ impl Voice {
                     if p.video_seq.is_some() {
                         extra.push_str(r#","v6":true"#);
                     }
+                    if p.v7 {
+                        extra.push_str(r#","v7":true"#);
+                    }
                     if let Some(video) = p.video
                         && viewer.is_some_and(|v| {
                             v.v5 && v.channel == p.channel && session == Some(v.session)
                         })
                     {
-                        extra.push_str(&format!(r#","video":"{video}""#));
+                        if video == "screen_audio" {
+                            extra.push_str(r#","video":"screen","streamAudio":true"#);
+                        } else {
+                            extra.push_str(&format!(r#","video":"{video}""#));
+                        }
                     }
                 }
                 let status = match p.status {
@@ -537,7 +563,7 @@ impl Voice {
         }
         let requested = session.map_or_else(|| "null".into(), |id| id.to_string());
         format!(
-            r#"{{"members":[{members}],"signals":[{}],"requested":{requested},"relay":true,"status":true,"magic":true,"video":true,"videoRelay":true}}"#,
+            r#"{{"members":[{members}],"signals":[{}],"requested":{requested},"relay":true,"status":true,"magic":true,"video":true,"videoRelay":true,"streamAudio":true}}"#,
             signals.join(",")
         )
     }
@@ -577,27 +603,55 @@ mod tests {
             &audio[..audio.len() - 3],
             extra
         );
-        assert!(valid_signal(&audio_video, 1, 2, true));
-        assert!(!valid_signal(&audio_video, 1, 2, false));
+        assert!(valid_signal(&audio_video, 1, 2, true, false));
+        assert!(!valid_signal(&audio_video, 1, 2, false, false));
+        let sound = format!(
+            "{}m=audio 9 UDP/TLS/RTP/SAVPF 111\\r\\n{}",
+            &audio_video[..audio_video.len() - 3],
+            extra
+        );
+        assert!(valid_signal(&sound, 1, 2, true, true));
+        assert!(!valid_signal(&sound, 1, 2, true, false));
+        assert!(!valid_signal(
+            &sound.replace("m=video", "m=audio"),
+            1,
+            2,
+            true,
+            true
+        ));
+        assert!(!valid_signal(
+            &format!(
+                "{}m=audio 9 UDP/TLS/RTP/SAVPF 111\\r\\n{}",
+                &sound[..sound.len() - 3],
+                extra
+            ),
+            1,
+            2,
+            true,
+            true
+        ));
         assert!(!valid_signal(
             &audio_video.replace("m=video", "m=application"),
             1,
             2,
+            true,
             true
         ));
         assert!(!valid_signal(
             &audio_video.replace("m=video", "m=audio"),
             1,
             2,
+            true,
             true
         ));
         assert!(!valid_signal(
             &audio_video.replace("m=video ", r"m=video 9 UDP/TLS/RTP/SAVPF 96\r\nm=video "),
             1,
             2,
+            true,
             true
         ));
-        assert!(valid_signal(&audio, 1, 2, true));
+        assert!(valid_signal(&audio, 1, 2, true, false));
         for enabled in [false, true] {
             let mut voice = Voice::default();
             let key = format!("04{}", "a".repeat(128));
@@ -646,6 +700,28 @@ mod tests {
                 .is_err()
         );
         assert!(!v.state(20, &[5], Some(2)).contains(r#""video":"camera""#));
+    }
+
+    #[test]
+    fn screen_sound_requires_a_current_v7_sender() {
+        let mut v = Voice::default();
+        let key = format!("04{}", "a".repeat(128));
+        for (user, version) in [(10, "v7"), (20, "v6"), (30, "v7")] {
+            v.join_modern(user, 5, false, &key, version).unwrap();
+        }
+        let share = ["1", "mic", "screen_audio"];
+        assert!(
+            v.execute(20, "voice_status", &["2", "mic", "screen_audio"])
+                .is_err()
+        );
+        v.execute(10, "voice_status", &share).unwrap();
+        let screen = r#""video":"screen","streamAudio":true"#;
+        assert!(v.state(20, &[5], Some(2)).contains(screen));
+        assert!(v.state(30, &[5], Some(3)).contains(screen));
+        assert!(!v.state(30, &[5], None).contains(screen));
+        v.set_muted(10, true);
+        assert!(v.execute(10, "voice_status", &share).is_err());
+        assert!(!v.state(30, &[5], Some(3)).contains(screen));
     }
 
     fn pair() -> Voice {
@@ -730,7 +806,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             v.state(30, &[6], None),
-            r#"{"members":[],"signals":[],"requested":null,"relay":true,"status":true,"magic":true,"video":true,"videoRelay":true}"#
+            r#"{"members":[],"signals":[],"requested":null,"relay":true,"status":true,"magic":true,"video":true,"videoRelay":true,"streamAudio":true}"#
         );
         assert!(!v.state(10, &[5], Some(1)).contains("offer"));
         assert!(!v.state(30, &[5], Some(2)).contains("offer"));
