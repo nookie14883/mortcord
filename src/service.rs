@@ -2,13 +2,44 @@
 mod route;
 
 use std::ffi::c_void;
-use std::io;
+use std::io::{self, Write};
+use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use windows_sys::{Win32::System::Services::*, core::w};
 
 static STOP: AtomicBool = AtomicBool::new(false);
+
+fn prepare_storage(state: &Path) -> io::Result<std::fs::File> {
+    let guard = crate::files::hold_state_dir(state)?;
+    let probe = state.join("protection.check");
+    let journal = state.join("mortcord.secure");
+    // У установленной службы пропажа журнала требует восстановления из копии.
+    // Новую пару создаём только при первой настройке.
+    let installed = probe.try_exists()?;
+    if installed != journal.try_exists()? {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    if !installed {
+        let record = crate::privacy::encode_record("Mortcord Beta v1")?;
+        std::fs::File::create_new(&journal)?;
+        let mut file = std::fs::File::create_new(&probe)?;
+        file.write_all(record.as_bytes())?;
+        file.sync_all()?;
+    }
+    let record = crate::files::read_config(&probe, 4096)?;
+    if crate::privacy::decode_record(&record)? != "Mortcord Beta v1" {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(guard)
+}
+
+fn save_route_status(state: &Path, status: &str) -> io::Result<()> {
+    let mut file = crate::files::open_state(&state.join("route.status"))?;
+    file.set_len(0)?;
+    file.write_all(status.as_bytes())
+}
 
 unsafe extern "system" fn control(code: u32, _: u32, _: *mut c_void, _: *mut c_void) -> u32 {
     match code {
@@ -49,19 +80,8 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
     let result = (|| -> io::Result<()> {
         let exe = std::env::current_exe()?;
         let root = exe.parent().ok_or(io::ErrorKind::NotFound)?;
-        // Refuse to serve if this account cannot protect and reopen its data.
-        // The probe is constant and contains no credentials or user information.
-        let probe = root.join("state/protection.check");
-        if !probe.try_exists()? {
-            use std::io::Write;
-            let record = crate::privacy::encode_record("Mortcord Beta v1")?;
-            let mut file = std::fs::File::create_new(&probe)?;
-            file.write_all(record.as_bytes())?;
-            file.sync_all()?;
-        }
-        if crate::privacy::decode_record(&std::fs::read_to_string(probe)?)? != "Mortcord Beta v1" {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
+        let state = root.join("state");
+        let _guard = prepare_storage(&state)?;
         let engine = crate::beta::start(root)?;
         report(SERVICE_RUNNING, 0);
         // Optional proxy setup is an administrator's choice in the service folder.
@@ -77,7 +97,7 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
                         err.raw_os_error().unwrap_or_default()
                     ),
                 };
-                std::fs::write(root.join("state/route.status"), &status)?;
+                save_route_status(&state, &status)?;
                 if !status.starts_with("unavailable-ConnectionRefused") || retry >= 5 {
                     break;
                 }
@@ -124,4 +144,66 @@ pub fn run() -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn directory(label: &str) -> std::path::PathBuf {
+        let id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("storage-{label}-{id}"));
+        fs::create_dir(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn service_retains_state_and_requires_existing_journal_on_restart() {
+        let state = directory("restart");
+        let journal = state.join("mortcord.secure");
+        let guard = prepare_storage(&state).unwrap();
+        assert!(journal.is_file());
+        assert!(fs::rename(&state, state.with_extension("moved")).is_err());
+        drop(guard);
+        drop(prepare_storage(&state).unwrap());
+        fs::rename(&journal, state.join("copy.secure")).unwrap();
+        assert!(prepare_storage(&state).is_err());
+        assert!(!journal.exists());
+        fs::remove_dir_all(state).unwrap();
+    }
+
+    #[test]
+    fn state_files_reject_hard_links_without_modifying_other_files() {
+        let state = directory("links");
+        let other = state.join("untouched");
+        fs::write(&other, "a".repeat(64)).unwrap();
+        let config = state.join("owner.sha256");
+        fs::hard_link(&other, &config).unwrap();
+        assert!(crate::files::read_config(&config, 128).is_err());
+        fs::hard_link(&other, state.join("route.status")).unwrap();
+        assert!(save_route_status(&state, "present").is_err());
+        let journal = state.join("mortcord.secure");
+        fs::hard_link(&other, &journal).unwrap();
+        assert!(crate::files::open_state(&journal).is_err());
+        assert!(crate::Engine::open_beta(&journal, &"a".repeat(64)).is_err());
+        assert_eq!(fs::read_to_string(other).unwrap(), "a".repeat(64));
+        fs::remove_dir_all(state).unwrap();
+    }
+
+    #[test]
+    fn config_reads_are_bounded_and_status_is_replaced() {
+        let state = directory("config");
+        save_route_status(&state, "unavailable").unwrap();
+        save_route_status(&state, "present").unwrap();
+        let path = state.join("route.status");
+        assert_eq!(crate::files::read_config(&path, 7).unwrap(), "present");
+        assert!(crate::files::read_config(&path, 6).is_err());
+        fs::remove_dir_all(state).unwrap();
+    }
 }

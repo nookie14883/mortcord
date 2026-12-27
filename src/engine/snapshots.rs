@@ -86,6 +86,50 @@ mod tests {
     use crate::engine::tests::{A, B, CODE, setup};
 
     #[test]
+    fn history_only_authors_stay_private_until_a_server_is_shared_again() {
+        let mut e = setup();
+        let second = "f".repeat(32);
+        e.execute(B, "send", &["8", "До встречи"]).unwrap();
+        e.execute(A, "create_server", &["Ещё один"]).unwrap();
+        e.execute(A, "invite", &["3", &second]).unwrap();
+        e.execute(B, "join_server", &[&second]).unwrap();
+        e.execute(B, "leave", &["2", ""]).unwrap();
+        assert!(e.state(7, None, 10).contains(r#""id":8,"name":"Тим""#));
+
+        e.execute(B, "leave", &["3", ""]).unwrap();
+        let former = e.state(7, None, 11);
+        assert!(former.contains(r#""author":8,"text":"До встречи""#));
+        assert!(former.contains(r#""id":8,"name":"Бывший участник""#));
+        assert!(!former.contains("Тим"));
+        assert_eq!(e.state(7, None, 12), former);
+        assert_eq!(e.snapshots[&7].created, 11);
+        e.execute(B, "rename", &["Новый ник"]).unwrap();
+        assert_eq!(e.state(7, None, 13), former);
+        e.execute(B, "join_server", &[CODE]).unwrap();
+        assert!(
+            e.state(7, None, 14)
+                .contains(r#""id":8,"name":"Новый ник""#)
+        );
+    }
+
+    #[test]
+    fn beta_state_excludes_profile_keys_and_internal_creator_id() {
+        let mut e = setup();
+        e.beta = Some(Beta {
+            owner_key: A.into(),
+            writes: HashMap::new(),
+        });
+        // Отличаем внутренний ID создателя от публичного ID текущего владельца.
+        e.servers[0].created_by = 9_000_000_000_001;
+        for token in [A, B] {
+            let state = e.execute(token, "state", &[]).unwrap();
+            assert!(state.contains("Команда"));
+            assert!(!state.contains(A) && !state.contains(B));
+            assert!(!state.contains("9000000000001"));
+        }
+    }
+
+    #[test]
     fn polling_reuses_history_but_honors_invite_and_presence_deadlines() {
         let mut e = setup();
         e.servers[0].invites.get_mut(CODE).unwrap().expires = 20;

@@ -1,5 +1,42 @@
 # Windows PowerShell. No installation, signing, upload or recursive file inclusion.
+param([switch]$TestPaths)
 $ErrorActionPreference = 'Stop'
+
+function Test-LocalBuildPath([byte[]]$Bytes, [string[]]$Directories) {
+    if ($Bytes.Length -lt 2) { return $false }
+    $paths = foreach ($dir in $Directories) {
+        if ($dir) { $dir.Replace('\','/').Replace('//','/').TrimEnd('/') }
+    }
+    # UTF-16LE strings can start at either byte alignment in a PE image.
+    foreach ($offset in -1,0,1) {
+        $text = if ($offset -lt 0) { [Text.Encoding]::UTF8.GetString($Bytes) }
+                else { [Text.Encoding]::Unicode.GetString($Bytes,$offset,$Bytes.Length-$offset) }
+        $text = $text.Replace('\','/')
+        if ($text -match '(?:[a-z]:/|(?<![a-z0-9_.-])/)[^\x00-\x1f]{1,2048}\.pdb\b') { return $true }
+        $text = $text.Replace('//','/')
+        foreach ($path in $paths) {
+            if ($text.IndexOf($path,[StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
+        }
+    }
+    return $false
+}
+if ($TestPaths) {
+    $dirs = 'D:\work\demo','C:\Profiles\Tester','D:\cargo','E:\rustup'
+    $samples = 'd:/WORK/demo/src/main.rs','C:\\Profiles\\Tester\\file','D:\cargo\registry','E:/rustup/bin',
+               'F:\symbols\app.PDB','//server/symbols/app.pdb'
+    foreach ($encoding in [Text.Encoding]::UTF8,[Text.Encoding]::Unicode) {
+        if (Test-LocalBuildPath ($encoding.GetBytes('src/main.rs mortcord.pdb')) $dirs) { throw 'Unexpected path match' }
+        foreach ($sample in $samples) {
+            $bytes = $encoding.GetBytes($sample)
+            if (!(Test-LocalBuildPath $bytes $dirs) -or !(Test-LocalBuildPath (@(1)+$bytes) $dirs)) {
+                throw 'Expected a local path match'
+            }
+        }
+    }
+    Write-Output 'OK: release path checks'
+    return
+}
+
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $root = [IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
 if ($root -ne (Get-Location).Path) { throw 'Run this script from the Mortcord root.' }
@@ -34,6 +71,14 @@ $manifest = [IO.File]::ReadAllText("$root\Cargo.toml")
 if (!$manifest.Contains(('version = "{0}"' -f $version)) -or
     ![IO.File]::ReadAllText("$root\docs\TESTING.txt").StartsWith("Mortcord $version ")) {
     throw 'Version mismatch. Check Cargo.toml, TESTING.txt and the release build.'
+}
+$dirs = @($root,$env:USERPROFILE,$env:CARGO_HOME,$env:RUSTUP_HOME)
+foreach ($item in $files.Values) {
+    if ($item.StartsWith('target\webview-sdk\')) { continue } # exact SDK hashes verified above
+    $bytes = [IO.File]::ReadAllBytes((Join-Path $root $item))
+    if (Test-LocalBuildPath $bytes $dirs) {
+        throw "Local build path in $item. Check the release files before packaging."
+    }
 }
 $binary = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($exe))
 if (!$env:MORTCORD_BETA_ORIGIN -or $env:MORTCORD_BETA_ORIGIN -notmatch '^https://[a-zA-Z0-9.-]+(:\d+)?$' -or

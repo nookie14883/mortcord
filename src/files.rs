@@ -100,11 +100,47 @@ enum Access {
     Read,
     Write,
     Remove,
+    State,
+}
+
+// Не обрезаем и не читаем содержимое до проверки открытого дескриптора.
+pub(crate) fn open_state(path: &Path) -> io::Result<File> {
+    open_file(path, Access::State)
+}
+
+#[cfg(windows)]
+pub(crate) fn read_config(path: &Path, limit: u64) -> io::Result<String> {
+    let file = open_file(path, Access::Read)?;
+    let mut value = String::new();
+    file.take(limit + 1).read_to_string(&mut value)?;
+    if value.len() as u64 > limit {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(value)
+}
+
+#[cfg(windows)]
+pub(crate) fn hold_state_dir(path: &Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    // Удерживаем каталог без FILE_SHARE_DELETE на весь срок работы службы.
+    let dir = File::options()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(path)?;
+    let meta = dir.metadata()?;
+    if !meta.is_dir() || linked(&meta) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(dir)
 }
 
 fn open_file(path: &Path, access: Access) -> io::Result<File> {
     let create = access == Access::Create;
-    if !create {
+    if !create && access != Access::State {
         let meta = fs::symlink_metadata(path)?;
         if !meta.is_file() || linked(&meta) {
             return Err(io::ErrorKind::InvalidData.into());
@@ -113,7 +149,11 @@ fn open_file(path: &Path, access: Access) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options
         .read(true)
-        .write(create || access == Access::Write)
+        .write(matches!(
+            access,
+            Access::Create | Access::Write | Access::State
+        ))
+        .create(access == Access::State)
         .create_new(create);
     #[cfg(windows)]
     {

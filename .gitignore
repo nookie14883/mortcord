@@ -11,4 +11,11 @@
 *.sha256
 *.pfx
 *.key
+*.pem
+*.p12
+*.dmp
+*.pdb
+route.host
+route.status
+protection.check
 .env*

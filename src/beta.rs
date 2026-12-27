@@ -6,6 +6,7 @@ use crate::{
     privacy, quote,
 };
 use std::collections::{HashMap, VecDeque};
+use std::hash::{BuildHasher, RandomState};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream};
 use std::path::Path;
@@ -17,6 +18,8 @@ const ORIGIN: &str = "http://127.0.0.1:4141";
 const MAX_BODY: usize = 65536;
 const SIGNUPS_PER_HOUR: usize = 6;
 const HOUR: Duration = Duration::from_secs(3600);
+const REQUEST_WINDOW: Duration = Duration::from_secs(10);
+const MAX_CLIENTS: usize = 1024;
 
 pub fn init_owner() -> io::Result<()> {
     if crate::endpoint().is_none() {
@@ -24,12 +27,16 @@ pub fn init_owner() -> io::Result<()> {
     }
     let dir = crate::desktop::data_dir(&std::env::current_exe()?);
     std::fs::create_dir_all(&dir)?;
+    let path = dir.join("owner.sha256");
+    if path.try_exists()? {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
     let profile = privacy::desktop_reply(&dir, crate::endpoint(), "identity:bind")?;
     let (master, _) = profile.split_once(':').ok_or(io::ErrorKind::InvalidData)?;
     let auth = privacy::sha256(master.as_bytes())?;
     let verifier = privacy::sha256(auth.as_bytes())?;
     // Upload ONLY this verifier. It is not accepted as a bearer token.
-    std::fs::File::create_new(dir.join("owner.sha256"))?.write_all(verifier.as_bytes())
+    std::fs::File::create_new(path)?.write_all(verifier.as_bytes())
 }
 
 struct Window {
@@ -60,13 +67,28 @@ impl Window {
 
 #[derive(Default)]
 struct Limits {
-    clients: HashMap<IpAddr, Window>,
+    // Метки действуют только для квот этого экземпляра службы.
+    // Не используем их для авторизации и не записываем на диск.
+    tags: RandomState,
+    last_prune: Option<Instant>,
+    clients: HashMap<u64, Window>,
     // Успешные регистрации живут только в памяти. Не зависят от короткого
     // окна запросов, которое сбрасывается каждые 10 секунд.
-    signups: VecDeque<(IpAddr, Instant)>,
+    signups: VecDeque<(u64, Instant)>,
 }
 impl Limits {
-    fn signup_delay(&mut self, ip: IpAddr, now: Instant) -> Option<u64> {
+    fn tag(&self, ip: IpAddr) -> u64 {
+        self.tags.hash_one(ip.to_canonical())
+    }
+
+    fn prune(&mut self, now: Instant) {
+        self.clients
+            .retain(|_, row| now.duration_since(row.start) < REQUEST_WINDOW);
+        self.prune_signups(now);
+        self.last_prune = Some(now);
+    }
+
+    fn prune_signups(&mut self, now: Instant) {
         while self
             .signups
             .front()
@@ -74,8 +96,12 @@ impl Limits {
         {
             self.signups.pop_front();
         }
-        let ip = ip.to_canonical();
-        let mut matching = self.signups.iter().filter(|(addr, _)| *addr == ip);
+    }
+
+    fn signup_delay(&mut self, ip: IpAddr, now: Instant) -> Option<u64> {
+        self.prune_signups(now);
+        let tag = self.tag(ip);
+        let mut matching = self.signups.iter().filter(|(key, _)| *key == tag);
         let (_, first) = matching.next()?;
         (matching.count() + 1 >= SIGNUPS_PER_HOUR)
             .then(|| HOUR.as_secs() - now.duration_since(*first).as_secs())
@@ -85,22 +111,25 @@ impl Limits {
         // Профиль создаётся только один раз за всё время работы службы.
         // Очередь не может быть больше общего числа профилей установки.
         if self.signups.len() < crate::engine::BETA_PROFILES {
-            self.signups.push_back((ip.to_canonical(), now));
+            self.signups.push_back((self.tag(ip), now));
         }
     }
 
     fn window(&mut self, ip: IpAddr, now: Instant) -> Option<&mut Window> {
-        let ip = ip.to_canonical();
-        let span = Duration::from_secs(10);
-        if self.clients.len() >= 1024 && !self.clients.contains_key(&ip) {
-            self.clients
-                .retain(|_, v| now.duration_since(v.start) < span);
-            if self.clients.len() >= 1024 {
-                return None;
-            }
+        let tag = self.tag(ip);
+        let full = self.clients.len() >= MAX_CLIENTS && !self.clients.contains_key(&tag);
+        if full
+            || self
+                .last_prune
+                .is_none_or(|at| now.duration_since(at) >= REQUEST_WINDOW)
+        {
+            self.prune(now);
         }
-        let row = self.clients.entry(ip).or_insert_with(|| Window::new(now));
-        if now.duration_since(row.start) >= span {
+        if full && self.clients.len() >= MAX_CLIENTS {
+            return None;
+        }
+        let row = self.clients.entry(tag).or_insert_with(|| Window::new(now));
+        if now.duration_since(row.start) >= REQUEST_WINDOW {
             *row = Window::new(now);
         }
         Some(row)
@@ -367,12 +396,17 @@ fn handle(conn: TcpStream, engine: &Mutex<Engine>, limits: &Mutex<Limits>) -> io
 
 pub fn start(dir: &Path) -> io::Result<Arc<Mutex<Engine>>> {
     let listener = Arc::new(TcpListener::bind(BIND)?);
-    let owner = std::fs::read_to_string(dir.join("owner.sha256"))?;
+    let owner = crate::files::read_config(&dir.join("owner.sha256"), 128)?;
     let mut engine = Engine::open_beta(&dir.join("state/mortcord.secure"), owner.trim())?;
     engine.enable_files(&dir.join("state").join("attachments"))?;
     let engine = Arc::new(Mutex::new(engine));
-    Engine::start_file_cleanup(&engine)?;
     let limits = Arc::new(Mutex::new(Limits::default()));
+    let cleanup = Arc::clone(&limits);
+    Engine::start_file_cleanup(&engine, move || {
+        if let Ok(mut limits) = cleanup.lock() {
+            limits.prune(Instant::now());
+        }
+    })?;
     for _ in 0..6 {
         let (listener, engine, limits) = (listener.clone(), engine.clone(), limits.clone());
         std::thread::Builder::new().spawn(move || {
@@ -444,6 +478,48 @@ mod tests {
         assert!(limits.admit_head(&post, now));
         assert_eq!(limits.clients.len(), 1);
         assert!(limits.admit_head(&preflight, now + Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn quota_tags_expire_on_requests_and_idle_cleanup() {
+        let mut limits = Limits::default();
+        let first = "192.0.2.10".parse().unwrap();
+        let mapped = "::ffff:192.0.2.10".parse().unwrap();
+        let second = "2001:db8::1".parse().unwrap();
+        let now = Instant::now();
+        let at = |s| now + Duration::from_secs(s);
+        assert!(limits.allow(first, "start", now));
+        limits.record_signup(mapped, now);
+        assert_eq!(limits.tag(first), limits.tag(mapped));
+        assert_eq!(limits.signups[0].0, limits.tag(first));
+        assert!(limits.allow(second, "state", at(9)));
+        assert_eq!(limits.clients.len(), 2);
+        assert!(limits.allow(second, "state", at(10)));
+        assert_eq!(limits.clients.len(), 1);
+        assert_eq!(limits.clients[&limits.tag(second)].normal, 2);
+        limits.prune(at(3599));
+        assert!(limits.clients.is_empty());
+        assert_eq!(limits.signups.len(), 1);
+        limits.prune(at(3600));
+        assert!(limits.signups.is_empty());
+    }
+
+    #[test]
+    fn full_quota_table_reclaims_expired_tags_before_the_next_sweep() {
+        let mut limits = Limits::default();
+        let now = Instant::now();
+        let later = now + Duration::from_secs(9);
+        let first = "192.0.2.10".parse().unwrap();
+        let next = "192.0.2.11".parse().unwrap();
+        assert!(limits.allow(first, "state", now));
+        for i in 1..MAX_CLIENTS {
+            let ip = IpAddr::from([0x2001, 0xdb8, 0, 0, 0, 0, 0, i as u16]);
+            assert!(limits.allow(ip, "state", later));
+        }
+        assert!(!limits.allow(next, "state", later));
+        assert!(limits.allow(next, "state", now + REQUEST_WINDOW));
+        assert_eq!(limits.clients.len(), MAX_CLIENTS);
+        assert!(!limits.clients.contains_key(&limits.tag(first)));
     }
 
     #[test]

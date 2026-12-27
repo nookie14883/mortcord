@@ -4,7 +4,7 @@
 
 [![Скачать Mortcord для Windows x64](designs/windows.svg)](https://github.com/nookie14883/mortcord/releases/latest/download/Mortcord-Windows-x64.zip)
 
-[Что нового в 0.28.0](https://github.com/nookie14883/mortcord/releases/tag/v0.28.0) · [Помощь](docs/GUIDE.md) · [Новости](https://t.me/VKUP_AUTO) · [Все версии](https://github.com/nookie14883/mortcord/releases)
+[Что нового в 0.28.1](https://github.com/nookie14883/mortcord/releases/tag/v0.28.1) · [Помощь](docs/GUIDE.md) · [Новости](https://t.me/VKUP_AUTO) · [Все версии](https://github.com/nookie14883/mortcord/releases)
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="designs/white.png">
@@ -44,7 +44,7 @@
 
 ## Приватность
 
-Текст и вложения шифруются на устройстве. Серверу видны профиль и метаданные. При прямом звонке собеседникам виден IP. Берегите приглашения, они содержат ключ сервера. [Как устроена защита и какие есть ограничения](docs/GUIDE.md#профиль-и-приватность)
+Текст и вложения шифруются на устройстве. Серверу видны профиль и метаданные. Когда общих серверов больше нет, автор старых сообщений отображается как «Бывший участник». При прямом звонке собеседникам виден IP. Берегите приглашения, они содержат ключ сервера. [Как устроена защита и какие есть ограничения](docs/GUIDE.md#профиль-и-приватность)
 
 <details>
 <summary>Устройство проекта</summary>

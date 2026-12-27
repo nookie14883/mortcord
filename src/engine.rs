@@ -592,7 +592,10 @@ impl Engine {
         Ok(())
     }
 
-    pub fn start_file_cleanup(engine: &Arc<Mutex<Self>>) -> io::Result<()> {
+    pub fn start_file_cleanup(
+        engine: &Arc<Mutex<Self>>,
+        mut on_tick: impl FnMut() + Send + 'static,
+    ) -> io::Result<()> {
         let engine = Arc::downgrade(engine);
         std::thread::Builder::new()
             .name("mortcord-files".into())
@@ -602,6 +605,7 @@ impl Engine {
                     let Some(engine) = engine.upgrade() else {
                         break;
                     };
+                    on_tick();
                     let Ok(mut engine) = engine.lock() else { break };
                     let Some(files) = &mut engine.files else {
                         break;
@@ -629,12 +633,16 @@ impl Engine {
     }
 
     fn open_journal(path: &Path, beta: Option<Beta>) -> io::Result<Self> {
-        let file = File::options()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(path)?;
+        let file = if beta.is_some() {
+            crate::files::open_state(path)?
+        } else {
+            File::options()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(path)?
+        };
         file.try_lock()?;
         let mut engine = Self::empty();
         engine.voice = Voice::for_launch(SystemTime::now());
@@ -1642,16 +1650,21 @@ impl Engine {
             .into_iter()
             .map(|id| {
                 let user = &self.users[&id];
+                // История сохраняет ID автора, но не открывает его текущий профиль.
+                let visible = shared.contains(&id);
+                let name = if visible {
+                    user.name.as_str()
+                } else {
+                    "Бывший участник"
+                };
                 let avatar = user
                     .avatar
                     .as_deref()
                     .filter(|_| {
-                        shared.contains(&id)
-                            && history.as_ref().is_none_or(|h| h.portraits.contains(&id))
+                        visible && history.as_ref().is_none_or(|h| h.portraits.contains(&id))
                     })
                     .map(quote)
                     .unwrap_or_else(|| "null".into());
-                let visible = shared.contains(&id);
                 let status = if visible {
                     let status = user.current_status();
                     statuses.push((id, status));
@@ -1664,7 +1677,7 @@ impl Engine {
                 let banner=if visible {user.banner.version()} else {"null".into()};
                 format!(
                     r#"{{"id":{id},"name":{},"online":{online},"avatar":{avatar},"status":"{status}","bio":{},"banner":{banner}}}"#,
-                    quote(&user.name),quote(bio)
+                    quote(name), quote(bio)
                 )
             })
             .collect::<Vec<_>>()
@@ -2797,7 +2810,9 @@ mod tests {
         e.execute(A, "role", &["2", "9", "admin"]).unwrap();
         e.execute(C, "send", &["10", "Для админов"]).unwrap();
         e.execute(C, "leave", &["2", ""]).unwrap();
-        assert!(!e.execute(B, "state", &[]).unwrap().contains("Ася"));
+        let restricted = e.execute(B, "state", &[]).unwrap();
+        assert!(!restricted.contains("Ася") && !restricted.contains("Для админов"));
+        assert!(!restricted.contains(r#""id":9,"name":"Бывший участник""#));
         e.execute(A, "voice_join", &["9"]).unwrap();
         e.execute(A, "send", &["8", "До встречи"]).unwrap();
         for invalid in ["", "7", "9", "99"] {
@@ -2809,8 +2824,11 @@ mod tests {
         assert!(e.execute(A, "join_server", &[CODE]).is_err());
         assert!(e.execute(A, "send", &["8", "нет"]).is_err());
         let state = e.execute(B, "state", &[]).unwrap();
-        assert!(state.contains("Лина") && state.contains("До встречи"));
-        assert!(state.contains("Ася") && state.contains("Для админов"));
+        assert!(state.contains("До встречи") && state.contains("Для админов"));
+        assert!(!state.contains("Лина") && !state.contains("Ася"));
+        for id in [7, 9] {
+            assert!(state.contains(&format!(r#""id":{id},"name":"Бывший участник""#)));
+        }
         assert!(!state.contains(CODE));
         let fresh = "1".repeat(32);
         e.execute(B, "invite", &["2", &fresh]).unwrap();

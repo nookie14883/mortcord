@@ -70,6 +70,7 @@ node tests/sounds.cjs
 node tests/updates.cjs
 node tests/beta.cjs
 node tests/check.cjs
+& .\tools\pack.ps1 -TestPaths
 ```
 
 Флаги `node tests/check.cjs` позволяют проверить отдельно `--switcher` (переходы между серверами и смена прав), `--magic` (поиск, вступление и голос), `--manage` (контекстные меню и права), `--relay` (потери пакетов и восстановление связи), `--voice` (WebRTC с тестовыми микрофонами) и `--motion` (движение, клавиатура и узкое окно). С `--preview` обновляются снимки в `designs/` и `target/`. Для локального замера формирования ответа Rust используйте `cargo test --release --locked state_benchmark -- --ignored --nocapture`.

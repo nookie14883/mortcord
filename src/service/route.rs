@@ -56,7 +56,7 @@ fn tag<'a>(header: &'a str, routes: &str) -> Option<&'a str> {
 }
 
 pub fn activate(dir: &Path) -> io::Result<&'static str> {
-    let name = std::fs::read_to_string(dir.join("route.host"))?;
+    let name = crate::files::read_config(&dir.join("route.host"), 512)?;
     let mut lines = name.lines();
     let host = lines.next().ok_or(io::ErrorKind::InvalidInput)?.trim();
     let port = lines

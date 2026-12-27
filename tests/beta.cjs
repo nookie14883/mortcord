@@ -16,7 +16,7 @@ assert.equal(path.dirname(target), root)
 assert.equal(path.dirname(exe), path.join(target, 'debug'))
 const host = 'http://127.0.0.1:4141'
 const api = 'http://127.0.0.1:47831/mortcord/v1'
-const version = '0.28.0'
+const version = '0.28.1'
 const hash = text => createHash('sha256').update(text, 'ascii').digest('hex')
 const random = size => randomBytes(size).toString('hex')
 const assets = new Set(['index.html', 'app.js', 'profile.js', 'protocol.js', 'icons.js', 'voice.js', 'sounds.js', 'sealed.js','mic.js','audio.js','settings.css','updates.js','manage.js','manage.css','invitations.js',
@@ -474,7 +474,12 @@ async function scenario(browser, owner, member) {
   await call(member,400,'invite',joined.id,random(16))
   await call(member,400,'send',chat.id,'Проверка отклонения незашифрованного текста')
   const data = JSON.stringify([state,await call(owner,200,'state'),requests])
-  const secrets = [owner,member,third,hash(owner),hash(member),hash(third),key,first,second,'mc-reply-1:']
+  // Сохранённый службой проверочный хеш не даёт прав владельца или участника.
+  for (const master of [owner,member,third]) {
+    assert.deepEqual(await call(hash(master),200,'state'),{me:null})
+  }
+  const secrets = [owner,member,third].flatMap(master=>[master,hash(master),hash(hash(master))])
+  secrets.push(key,first,second,'mc-reply-1:')
   assert.ok(!secrets.some(value=>data.includes(value)))
   stage = 'Зашифрованное вложение и контроль целостности'
   const buffer=randomBytes(32768*2+9)

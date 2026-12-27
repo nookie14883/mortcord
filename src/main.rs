@@ -70,7 +70,7 @@ fn start_server(data: &Path, desktop: bool, port: u16) -> io::Result<Option<Arc<
         let mut engine = Engine::open(&path)?;
         engine.enable_files(&data.join("attachments"))?;
         let engine = Arc::new(Mutex::new(engine));
-        Engine::start_file_cleanup(&engine)?;
+        Engine::start_file_cleanup(&engine, || {})?;
         Some(engine)
     };
     // The local client sends one request per connection. Bound concurrent readers.
