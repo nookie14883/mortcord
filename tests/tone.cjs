@@ -186,6 +186,28 @@ for(const rate of [16000,44100,48000,96000,192000]) {
   // The model must preserve manual gating and release its spectral history
   // on mute. Quiet input after re-enabling must not replay old words.
   const options={...settings,noise:true,neural:true,tone:'clear'}
+  if(rate>=32000) {
+    // The first click after silence must reach the short mask even when
+    // there is no ambient estimate or personal keyboard profile yet.
+    const first=new Mic({processorOptions:{...options}})
+    const model=first.filter.neural
+    const pulse=Float32Array.from({length:Math.round(.16*rate)},(_,i)=>{
+      const t=i/rate-.052
+      return t<0 ? 0 : .18*Math.exp(-720*t)*Math.sin(2*Math.PI*5680*t)
+    })
+    let active=false
+    const predict=model.predict.bind(model)
+    model.predict=(x,...args)=>{
+      if(!active && x===model.keyInput && first.filter.hits<3 &&
+        model.ambient.reduce((a,b)=>a+b,0)<model.size**2*5e-8) active=true
+      return predict(x,...args)
+    }
+    render(first,pulse)
+    assert.ok(active,'Маска пропустила одиночный щелчок в тишине')
+    first.port.onmessage({data:{...options,enabled:false}})
+    assert.equal(model.strikeAge,Infinity)
+    assert.ok(model.keyInput.every(v=>v===0) && model.keyB.every(v=>v===0))
+  }
   const enhanced=new Mic({processorOptions:{...options}})
   assert.ok(enhanced.filter.neural)
   assert.ok(enhanced.impulses)

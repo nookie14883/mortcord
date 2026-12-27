@@ -375,7 +375,12 @@ if (typeof registerProcessor === 'function') {
       const row = impactWeights[18];
       let score = row[6];
       for (let i=0; i<6; i++) score += row[i]*output[i];
-      return score > 2.59; // sigmoid > .93
+      // Some desk resonances decay more slowly than a mouse switch.
+      // Require a quiet lead-in and a falling slope for three hops.
+      const resonant = h > .025*p && h > 20*Math.max(high[1], high[2]) &&
+        p > 14*Math.max(power[1], power[2]) && power[7] < .4*p &&
+        high[5] > high[6] && high[6] > high[7] && high[7] < .14*h;
+      return score > 2.59 || resonant;
     }
 
     // Independent of the render quantum. Return the onset relative to the
@@ -417,6 +422,32 @@ if (typeof registerProcessor === 'function') {
     }
   }
 
+  // tools/train-key-mask.py. Estimate the clean fraction in bins affected
+  // by a confirmed click, including the first click in a quiet room.
+  const keyWeights = [
+    [0.36152,-0.61354,-0.29173,0.65138,0.5444,-0.4512,0.84336,-0.02047,0.04288,-1.1575,0.34244,-1.14995,-0.11784,0.38498],
+    [-0.09365,-0.49583,-1.07584,0.57222,-0.31859,-0.6436,-0.06145,0.2104,-0.60417,0.18019,-0.23216,0.11978,-0.01291,0.87051],
+    [-0.21316,-0.1094,0.89268,0.20531,0.45673,0.25348,0.97068,0.72729,-0.9807,-0.2647,-0.75713,-0.42929,-0.18722,-0.14477],
+    [0.05196,1.84526,-0.20141,0.4711,-0.09831,-0.31799,0.21194,-0.06605,-0.21052,0.03016,0.0233,0.08996,0.06787,-0.54098],
+    [0.05034,0.8002,0.10034,0.16506,0.83014,-0.00507,0.32307,2.31064,0.13583,0.2282,-0.10333,-0.11684,-0.12814,-0.39904],
+    [-0.20514,0.95023,-0.15521,0.19611,-0.77149,1.71314,-0.20595,0.27427,0.17274,0.44312,0.02209,0.16906,-0.08878,0.21184],
+    [-0.11061,0.35969,0.23294,0.04796,0.02633,-0.2021,-0.13917,0.85315,-0.51786,1.50701,-0.19131,-0.23631,-0.25447,-0.78391],
+    [0.55017,-0.31344,-0.38393,0.32174,0.26612,-0.53281,-1.09546,0.09057,-1.28944,-0.222,-0.11093,-0.19707,0.1391,0.64091],
+    [-1.03458,-0.35005,-0.27955,-0.31258,-0.71907,0.16069,0.44598,0.37928,-0.41013,0.24116,0.73602,-0.33567,0.112,0.6095],
+    [-0.26877,-0.44223,0.27435,0.35972,-0.572,0.34431,1.37119,0.32965,0.10787,-0.06911,0.26838,0.4057,0.3591,0.08702],
+    [-0.03521,0.76549,0.76089,-0.62542,-0.26192,-0.22472,-1.60597,-0.12502,0.04062,-0.18616,-0.27678,0.21732,0.14278,-0.99512],
+    [0.29234,-0.7072,0.35424,-0.60757,-0.3159,0.02098,-0.28591,0.89644,-0.15303,0.93256,-0.6789,0.42506,-0.39158,0.45287],
+    [0.67878,-0.1094,0.52738,0.75374,-1.09433,0.34772,-0.65554,0.37192,0.25874,-0.62078,-0.52117,0.52347,-0.03473],
+    [0.5882,-0.18106,0.27219,1.31329,0.505,0.29036,-1.02269,-0.81301,-0.14368,-0.16932,-2.31529,0.45165,-0.23785],
+    [0.68598,-1.04424,0.13908,0.40692,-0.6714,1.1215,-0.05301,1.17319,0.47127,-0.29126,-0.68861,-0.32212,-0.61495],
+    [0.39275,-0.88232,0.39512,0.79105,-0.91419,0.44735,-0.20102,0.29483,0.81986,-0.30419,-0.82309,0.64792,-0.31253],
+    [0.47837,-0.74212,0.45285,1.39433,-0.11455,-0.49976,-1.52304,0.42363,0.34879,-0.80836,-1.08588,0.52242,-0.23874],
+    [0.70295,0.43299,0.98716,-1.23197,0.75225,-0.98993,0.64833,-1.05127,-1.2317,0.52528,1.23687,-0.3101,0.53637],
+    [1.06058,1.16008,1.24094,0.78019,1.33499,-1.18144,-0.48726],
+  ];
+
+  const around = (x,i) => x[i-2]+x[i-1]+x[i+1]+x[i+2];
+
   class SpeechMask {
     constructor(size) {
       this.size = size;
@@ -439,6 +470,9 @@ if (typeof registerProcessor === 'function') {
       this.x = new Float32Array(18);
       this.a = new Float32Array(16);
       this.b = new Float32Array(8);
+      this.keyInput = new Float32Array(13);
+      this.keyA = new Float32Array(12);
+      this.keyB = new Float32Array(6);
       for (let k=0; k<bins; k++) {
         const f = k * sampleRate / size;
         this.band[k] = f < 350 ? 0 : f < 3300 ? 1 : 2;
@@ -457,24 +491,64 @@ if (typeof registerProcessor === 'function') {
       this.past.fill(0);
       this.mask.fill(1);
       this.support = this.strong = this.body = this.sibilant = 0;
+      this.strikeAge = Infinity;
+      this.keyInput.fill(0);
+      this.keyA.fill(0);
+      this.keyB.fill(0);
     }
 
-    layer(input, output, first) {
+    layer(input, output, first, model) {
       for (let j=0; j<output.length; j++) {
-        const row = weights[first+j];
+        const row = model[first+j];
         let value = row[input.length];
         for (let i=0; i<input.length; i++) value += input[i]*row[i];
         output[j] = Math.max(0, value);
       }
     }
 
-    predict() {
-      this.layer(this.x, this.a, 0);
-      this.layer(this.a, this.b, 16);
-      const row = weights[24];
-      let y = row[8];
-      for (let i=0; i<8; i++) y += row[i] * this.b[i];
+    predict(input, a, b, model) {
+      this.layer(input, a, 0, model);
+      this.layer(a, b, a.length, model);
+      const row = model[a.length+b.length];
+      let y = row[b.length];
+      for (let i=0; i<b.length; i++) y += row[i]*b[i];
       return 1 / (1 + Math.exp(-y));
+    }
+
+    // Use the same three spectra as the speech mask. A transient may have
+    // little high end after device filtering. Neighbouring bins still reveal
+    // the brief surge, while ongoing speech has support on both sides.
+    suppressKey(total) {
+      const age = this.strikeAge/sampleRate;
+      this.strikeAge += this.size/2;
+      if (age < -.009 || age > .030 || sampleRate < 32000) return;
+      const {keyInput:x, previous, current, future, energy, size, result} = this;
+      let early = 0, late = 0;
+      for (let i=0; i<current.length; i++) {
+        early += previous[i];
+        late += future[i];
+      }
+      x[1] = age/.02;
+      x[8] = ratio(total, early);
+      x[9] = ratio(total, late);
+      for (let j=0; j<3; j++) x[10+j] = ratio(energy[j], total);
+      const end = Math.min(current.length-2, Math.ceil(12500*size/sampleRate));
+      for (let i=2; i<end; i++) {
+        const local = around(current,i);
+        x[0] = this.pitch[i];
+        x[2] = ratio(current[i], total/size);
+        x[3] = ratio(current[i], previous[i]);
+        x[4] = ratio(current[i], future[i]);
+        x[5] = ratio(current[i], local*.25);
+        x[6] = ratio(local, around(previous,i));
+        x[7] = ratio(local, around(future,i));
+        const keep = this.predict(x, this.keyA, this.keyB, keyWeights);
+        const hz = i*sampleRate/size;
+        const strength = hz < 210 ? .32 : hz > 3000 && this.sibilant ? .16 : .87;
+        // Only attenuate bins where the estimated voice share is below
+        // 20 percent. The base speech filter has already reduced the rest.
+        result[i] *= 1-strength*Math.max(0, 1-5*keep);
+      }
     }
 
     hasSpeech(power) {
@@ -520,7 +594,11 @@ if (typeof registerProcessor === 'function') {
       if (ambient[0] + ambient[1] + ambient[2] < size * size * 5e-8) {
         this.tap = this.remaining = 0;
         this.support = this.strong = this.body = this.sibilant = 0;
-        return gain;
+        this.result.set(gain);
+        this.suppressKey(total);
+        this.current = previous;
+        this.previous = current;
+        return this.result;
       }
       if (keys) this.detectTap(floor);
       else this.tap = this.remaining = 0;
@@ -545,7 +623,7 @@ if (typeof registerProcessor === 'function') {
         x[3] = ratio(current[i], near);
         x[4] = ratio(current[i], total / size);
         x[14] = ratio(current[i], this.future[i]);
-        const target = .18 + .82 * this.predict();
+        const target = .18 + .82 * this.predict(x, this.a, this.b, weights);
         mask[i] += (target - mask[i]) * (target > mask[i] ? .95 : .7);
         if (mask[i] > .74 && current[i] > Math.max(3*floor[i], size*size*5e-9)) {
           harmonics++;
@@ -565,8 +643,6 @@ if (typeof registerProcessor === 'function') {
       this.sibilant = hiss ? this.sibilant + 1 : 0;
       this.strong = harmonics >= 28 && energy[1] > energy[0] && energy[2] > total * .007 &&
         total > 7*(ambient[0]+ambient[1]+ambient[2]);
-      this.current = previous;
-      this.previous = current;
       // Smooth neighbouring bins and leave some air above the trained range.
       mask.fill(Math.max(.45, mask[end-1]), end);
       for (let i=0; i<mask.length; i++) {
@@ -586,6 +662,9 @@ if (typeof registerProcessor === 'function') {
           result[i] *= Math.min(1, Math.max(.15, prior, cut));
         }
       }
+      this.suppressKey(total);
+      this.current = previous;
+      this.previous = current;
       return result;
     }
   }
@@ -722,7 +801,12 @@ if (typeof registerProcessor === 'function') {
         real[i] = value;
       }
       if (energy < 1e-13) {
-        this.neural?.reset();
+        if (this.neural) {
+          // A click can already be in the lookahead while this frame is silent.
+          const age = this.neural.strikeAge;
+          this.neural.reset();
+          this.neural.strikeAge = age + size/2;
+        }
         power.fill(0);
         this.reference.fill(0);
         this.impact = Math.max(0, this.impact - size / 2);
@@ -986,7 +1070,7 @@ if (typeof registerProcessor === 'function') {
       if (begin < sampleRate * .013) return 0;
       // Reconstruct only very stable vowels. A less exact match is still
       // useful for gating, but repeating it would distort a changing syllable.
-      const minimum = this.impulses ? .97 : .9;
+      const minimum = this.impulses ? .98 : .9;
       let dip = false, best = before ? minimum : .65, period = 0;
       for (let lag = step; lag <= sampleRate * .013; lag += step) {
         const score = this.correlation(begin, end, step, lag);
@@ -1110,6 +1194,10 @@ if (typeof registerProcessor === 'function') {
       const fade = Math.round(sampleRate * .001), radius = Math.round(sampleRate * .0006);
       const length = duration + fade - radius, start = position + size - duration - fade;
       if (start < radius || length > size) return;
+      if (this.filter.neural) {
+        const fft = this.filter;
+        fft.neural.strikeAge = duration - size + fft.size - fft.position % (fft.size/2);
+      }
       // Protect ongoing speech. Only duck the resonating tail when there
       // was no comparable signal before the impact and it is already fading.
       let previous = 0;
@@ -1159,7 +1247,12 @@ if (typeof registerProcessor === 'function') {
         this.protect = sampleRate * .04;
         this.candidate += 5 * fade;
       }
-      const isolated = decaying && !period && !leading && previous < this.strike * (gap ? .1 : .05) &&
+      // The return stroke can be quieter than the ringing desk. Require
+      // a confirmed predecessor and no evidence of a new consonant.
+      const desk = this.impulses && this.burst < this.strike*.3 && !this.hiss &&
+        this.filter.neural.support < 2;
+      const paired = desk && !this.hold && currentTime < this.keyUntil;
+      const isolated = decaying && !period && !leading && previous < this.strike * (paired ? .16 : gap ? .1 : .05) &&
         (!this.hold || gap || previous < 1e-5);
       if (!period && this.burst > 1e-5 && high < this.burst*.1) {
         this.filter.trackKey(delay, position, duration, this.burst, isolated && this.strike > attack*.55);
@@ -1180,7 +1273,9 @@ if (typeof registerProcessor === 'function') {
       if (isolated) {
         this.keyUntil = currentTime + .095;
         this.ringing = sampleRate * .03;
-        this.tail = Math.round(sampleRate * .018);
+        this.tail = Math.round(sampleRate * (desk ? .028 : .018));
+        this.tailFade = sampleRate * (desk ? .014 : .018);
+        this.tailGain = desk ? .04 : .12;
         this.candidate = 0;
       }
       // Limit time-domain smoothing on top of changing speech. Let the
@@ -1196,10 +1291,10 @@ if (typeof registerProcessor === 'function') {
           const mix = stable ? Math.min(1, (length-i)/restore) : .9 * Math.min(1, (length-i)/(5*fade));
           smoothed[i] += (delay[(start + i % period - period) % size] - smoothed[i]) * mix;
         }
-        if (isolated) smoothed[i] *= .12;
-        delay[k] += (smoothed[i] - delay[k]) * weight * (overlap ? .34 : 1);
+        if (isolated) smoothed[i] *= this.tailGain;
+        delay[k] += (smoothed[i] - delay[k]) * weight * (overlap ? .3 : 1);
       }
-      if (isolated) for (let i=1; i<=radius; i++) delay[(position + size - i) % size] *= .12;
+      if (isolated) for (let i=1; i<=radius; i++) delay[(position + size - i) % size] *= this.tailGain;
     }
 
     process(inputs, outputs) {
@@ -1290,8 +1385,10 @@ if (typeof registerProcessor === 'function') {
       this.peak = Math.max(raw, this.peak - 420 * n / sampleRate);
       // The slow meter can still be high while the actual key resonance
       // is fading by more than 10 dB. A fresh syllable lifts the peak again.
-      const recentStrike = !this.hold && this.keyUntil-currentTime > .045;
-      const keyTail = filterRoom && currentTime < this.keyUntil && this.peak < signal - (recentStrike ? 4 : 6);
+      const recentStrike = !this.hold && (this.keyUntil-currentTime > .045 ||
+        (this.impulses && this.filter.hits >= 3 && !this.hiss));
+      const keyTail = (filterRoom || this.impulses) && currentTime < this.keyUntil &&
+        this.peak < signal - (recentStrike ? 4 : 6);
       if (signal < this.floor + 4 && !this.fricative) this.quiet = true;
       // Typing can keep the broad-band envelope above the "quiet" line.
       // A sustained increase in the sibilant band still marks an onset.
@@ -1393,6 +1490,11 @@ if (typeof registerProcessor === 'function') {
       // Speech evidence can admit a quiet word without recalibrating the room.
       const limit = threshold - (this.hold ? 3 : 0) - (voiceAuto && sustained ? 3 : 0);
       const evidence = p.calibrate && this.voiced ? Math.min(signal - 6, limit - 2) : limit - 2;
+      // The next key must not inherit a partial onset from the ringing
+      // of the previous one, even when the user sets the threshold manually.
+      if (this.impulses && !this.hold && raw > signal+3 && currentTime < this.keyUntil) {
+        this.candidate = 0;
+      }
       if (!this.ringing && raw >= Math.max(evidence, this.peak - 9) && (!bright || consonant || this.voiced && !this.burst)) {
         this.candidate = Math.min(sampleRate * .034, this.candidate + n);
       } else this.candidate = Math.max(0, this.candidate - 2 * n);
@@ -1408,6 +1510,9 @@ if (typeof registerProcessor === 'function') {
       this.hold = Math.max(0, this.hold - n);
       if (drone || (keyTail && !this.filter.neural?.hasSpeech(this.power))) {
         this.candidate = 0;
+        // A fading resonance may have passed the pitch check just before
+        // this block. Do not let that stale pitch reopen a closed gate.
+        if (keyTail && !this.hold && this.impulses) this.voicedFrames = 0;
         if (drone) this.hold = Math.min(this.hold,sampleRate*.03);
       } else if (((signal >= limit && aboveRoom) || quietWord) && confirmed && !(air && !this.voiced)) {
         // Keep enough time for a vowel after "sh", but don't prolong a
@@ -1453,7 +1558,7 @@ if (typeof registerProcessor === 'function') {
         let value = input[i];
         if (offset >= 0 || p.calibrate) {
           if (offset >= 0) value = this.delay[(this.position + offset) % this.delay.length];
-          const envelope = this.tail ? 1 - .88 * this.tail-- / (sampleRate * .018) : 1;
+          const envelope = this.tail ? 1 - (1-this.tailGain)*Math.min(1,this.tail--/this.tailFade) : 1;
           this.delay[this.position] = input[i] * envelope;
           this.position = (this.position + 1) % this.delay.length;
         }
