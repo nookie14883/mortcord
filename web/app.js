@@ -15,6 +15,7 @@ import {chatControls,unpack} from './replies.js'
 import {mentionControls,readReceipts} from './mentions.js'
 import {createDrafts} from './drafts.js'
 import {channelSwitcher} from './switcher.js'
+import {createBookmarks} from './bookmarks.js'
 import {messageSearch} from './search.js'
 import {access,roleControls,roleName} from './roles.js'
 
@@ -55,8 +56,10 @@ const chat=chatControls({context,draft,feed,escape,notify,api,refresh,syncDraft,
 const drafts=createDrafts({draft,context,chat,mentionInput,notify})
 const mentions=readReceipts({feed,context,renderNav,storage})
 const switcher=channelSwitcher({context,dialog,modal,escape,mentions,go:goToChat,hasDraft:drafts.has})
+const bookmarks=createBookmarks({context,dialog,modal,escape,notify,storage,
+  go(sid,cid,id){goToChat(sid,cid);chat.jump(id)},onChange:()=>renderMessages()})
 const links=invitationsUI({context,dialog,modal,api,refresh,notify,escape})
-const manage=management({context,dialog,modal,api,refresh,notify,escape,action,mentions,
+const manage=management({context,dialog,modal,api,refresh,notify,escape,action,mentions,bookmarks,
   select(id){ serverId=id;render() }})
 let serverId = Number(localStorage.getItem(storage+'server'))
 let channelId = Number(localStorage.getItem(storage+'channel'))
@@ -184,7 +187,10 @@ function put(id,html) {
   return true
 }
 function btn(action, glyph, label, id='', extra='') {
-  return `<button class="icon ${extra}" data-action="${action}" data-id="${id}" title="${escape(label)}" aria-label="${escape(label)}">${icon(glyph)}</button>`
+  const key=voice.channelId && (action==='mute'?'M':action==='deafen'?'D':'')
+  const shortcut=key?` aria-keyshortcuts="Control+Shift+${key}"`:''
+  const title=key?label+' · Ctrl+Shift+'+key:label
+  return `<button class="icon ${extra}" data-action="${action}" data-id="${id}" title="${escape(title)}" aria-label="${escape(label)}"${shortcut}>${icon(glyph)}</button>`
 }
 function avatar(id, dot=false) {
   const u = users.get(id)
@@ -432,7 +438,7 @@ function renderMessages(jump=false) {
   draft.placeholder='Написать в #'+channel.name
   chat.sync()
   timeline.render({channel,users,me:state.me,rights,server,query:search.value.trim(),jump,
-    receipt:mentions.channel(channel.id),visible:mentions.visible()})
+    receipt:mentions.channel(channel.id),visible:mentions.visible(),bookmarked:bookmarks.has})
   cards.decorate()
   mentions.check()
 }
@@ -513,6 +519,7 @@ function render() {
   const onboarding=!state.me || state.needsName
   const start=onboarding || !state.servers.length
   drafts.reconcile(state)
+  if(!onboarding) bookmarks.sync()
   $('#loading').hidden=true
   $('#app').hidden=start
   $('#start').hidden=!start
@@ -728,7 +735,8 @@ async function action(button) {
     case 'homeMenu':
       modal('Mortcord',state.me?
         magicButton()+(state.canCreateServer===false?'':option('create','plus','Создать сервер'))+
-        option('join','compass','Войти на сервер')+option('profile','settings','Мой профиль')+resources():
+        option('join','compass','Войти на сервер')+option('bookmarks','bookmark','Закладки')+
+        option('profile','settings','Мой профиль')+resources():
         option('theme','palette','Оформление')+option('updates','download','Обновления')+resources())
       break
     case 'magic': await findConversation(button);break
@@ -761,6 +769,8 @@ async function action(button) {
     case 'dismiss': drawer(); break
     case 'search': toggleSearch(); break
     case 'switchChat': drawer();switcher.show();break
+    case 'bookmarks': drawer();bookmarks.show();break
+    case 'bookmark': bookmarks.toggle(n);break
     case 'findMember': findMember(true); break
     case 'endFind': findMember(false); break
     case 'readServer':
@@ -1068,6 +1078,11 @@ document.addEventListener('click',e=>{
   }
 })
 document.addEventListener('keydown',e=>{
+  if((e.ctrlKey||e.metaKey) && !e.altKey && !e.shiftKey && e.code==='KeyB' && !e.isComposing && !e.defaultPrevented) {
+    e.preventDefault()
+    if(server && !document.querySelector('dialog[open]') && !e.repeat) {drawer();bookmarks.show()}
+    return
+  }
   if((e.ctrlKey||e.metaKey) && !e.altKey && e.code==='KeyJ') {
     e.preventDefault()
     if(server && !dialog.open && !e.repeat) {drawer();switcher.show()}

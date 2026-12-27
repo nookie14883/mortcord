@@ -1,5 +1,6 @@
 // Original stroke icons on a 24×24 grid.
 const paths = {
+  bookmark:'M6 4q0-1 1-1h10q1 0 1 1v17l-6-4-6 4Z',
   switchChat:'M3 6h13m-4-4 4 4-4 4M21 18H8m4-4-4 4 4 4',
   chat:'M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H9l-6 4ZM7 8h10M7 12h6',
   chatOff:'M2 2l20 20M7 3h12a2 2 0 0 1 2 2v10M3 7v14l6-4h8',

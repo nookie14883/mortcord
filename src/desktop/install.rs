@@ -183,7 +183,7 @@ mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    fn test_dir() -> PathBuf {
+    fn test_dir(case: &str) -> PathBuf {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .canonicalize()
             .unwrap();
@@ -193,7 +193,8 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = target.join(format!("test-update-{}-{nonce}", std::process::id()));
+        // Parallel tests may observe the same Windows clock tick.
+        let dir = target.join(format!("test-update-{case}-{}-{nonce}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         dir
     }
@@ -221,7 +222,7 @@ mod tests {
 
     #[test]
     fn verified_file_stays_readable_but_locked_until_release() {
-        let dir = test_dir();
+        let dir = test_dir("lock");
         let path = dir.join("synthetic.part");
         fs::write(&path, b"test").unwrap();
         let lock = locked_copy(&path, b"test").unwrap();
@@ -235,7 +236,7 @@ mod tests {
 
     #[test]
     fn collision_failure_tampering_and_success() {
-        let dir = test_dir();
+        let dir = test_dir("replace");
         let exe = dir.join("Mortcord.exe");
         let stage = dir.join("new.part");
         let backup = dir.join("saved.bak");
@@ -264,7 +265,7 @@ mod tests {
         // Запускаем копию самого теста в новом каталоге, без профиля и сетевых запросов.
         let exe = std::env::current_exe().unwrap();
         if exe.file_name().unwrap() != "Mortcord.exe" {
-            let dir = test_dir();
+            let dir = test_dir("launch");
             let child = dir.join("Mortcord.exe");
             fs::copy(&exe, &child).unwrap();
             let status = Command::new(&child)

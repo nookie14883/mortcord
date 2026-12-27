@@ -188,6 +188,33 @@ async function audioPanel(page) {
   await page.locator('dialog #micPanel').waitFor()
 }
 
+// Two keydowns for one hold must toggle once, even with a draft focused.
+async function heldShortcut(page,code) {
+  await page.bringToFront()
+  await page.waitForFunction(()=>document.hasFocus() && !document.hidden)
+  await page.keyboard.down('Control')
+  await page.keyboard.down('Shift')
+  await page.keyboard.down(code)
+  await page.keyboard.down(code)
+  await page.keyboard.up(code)
+  await page.keyboard.up('Shift')
+  await page.keyboard.up('Control')
+}
+
+async function inactiveShortcuts(page) {
+  const ignored=await page.evaluate(()=>{
+    // No browser accelerators or actual foreground-window changes.
+    const send=(code,extra)=>document.body.dispatchEvent(new KeyboardEvent('keydown',{
+      bubbles:true,cancelable:true,ctrlKey:true,shiftKey:true,code,...extra
+    }))
+    const modified=send('KeyM',{altKey:true}) && send('KeyD',{isComposing:true})
+    Object.defineProperty(document,'hasFocus',{value:()=>false,configurable:true})
+    try {return modified && send('KeyM') && send('KeyD')}
+    finally {delete document.hasFocus}
+  })
+  assert.ok(ignored,'В фоне, при вводе IME и с лишними модификаторами команды не работают')
+}
+
 async function checkListenerVolume(owner,peer) {
   const server=owner.locator('.server-tile.current')
   await server.hover()
@@ -378,6 +405,7 @@ async function checkTransmission(sender,receiver) {
   await received(receiver,rms=>rms > normal*.35 && rms < normal*.65,'Усиление 50%')
   await sender.click('#micTest')
   await sender.locator('#micPanel[data-phase=recording]').waitFor()
+  await sender.keyboard.press('Control+Shift+KeyD')
   await silent(receiver,'Пробная фраза попала в канал')
   await sender.locator('#micPanel[data-phase=playing]').waitFor()
   const preview = await sender.evaluate(() => window.playbacks.at(-1))
@@ -406,6 +434,9 @@ async function checkTransmission(sender,receiver) {
   await sender.waitForFunction(()=>window.oldMic.readyState === 'ended' && window.mic.readyState === 'live')
   await audible(receiver,'Смена обработки микрофона во время звонка')
   await sender.click('[data-mode=ptt]')
+  await sender.click('#micKey')
+  await sender.keyboard.press('Control+Shift+KeyM')
+  assert.equal(await sender.innerText('#micKey'),'F8')
   await sender.keyboard.down('F8')
   await silent(receiver,'Рация включилась в настройках')
   await sender.keyboard.up('F8')
@@ -553,6 +584,9 @@ async function checkDisconnectedMic(owner,peer) {
     mic.dispatchEvent(new Event('ended'))
   })
   await peer.locator('#call [data-action=reconnectMic]').waitFor()
+  await peer.bringToFront()
+  await peer.keyboard.press('Control+Shift+KeyM')
+  assert.ok(await peer.evaluate(()=>previousInput===mic && !document.querySelector('#dialog').open))
   await status(owner,'Борис','mic')
   await silent(owner,'Микрофон не закрылся после потери устройства')
   await waitForAudio(peer)
@@ -745,6 +779,9 @@ async function main() {
     assert.equal(await owner.locator('#dialog :is([data-action=muteVoice],[data-action=disconnect])').count(),0)
     await owner.keyboard.press('Escape')
     await setServerMute(owner,peer,true)
+    await peer.bringToFront()
+    await peer.keyboard.press('Control+Shift+KeyM')
+    assert.equal(await peer.evaluate(()=>mic.enabled),false)
     await audioPanel(peer)
     await peer.click('#micTest')
     await peer.waitForFunction(()=>document.querySelector('#micMeter').value > -40)
@@ -755,7 +792,12 @@ async function main() {
     await audible(owner,'Не восстановился голос после снятия серверного мута')
     // Ни PTT, ни локальная проба, ни модератор не меняют публичный переключатель.
     assert.deepEqual(await peer.evaluate(()=>voiceStatuses),[])
-    await click(peer, 'mute')
+    await inactiveShortcuts(peer)
+    const draft=peer.locator('#composer textarea')
+    await draft.fill('Черновик звонка')
+    await heldShortcut(peer,'KeyM')
+    assert.equal(await draft.inputValue(),'Черновик звонка')
+    await draft.fill('')
     assert.equal(await peer.evaluate(() => window.mic.enabled), false)
     await silent(owner,'Микрофон не выключился')
     await status(owner,'Борис','mic')
@@ -769,7 +811,7 @@ async function main() {
     await audible(owner,'Микрофон не включился')
     await status(owner,'Борис','on')
     assert.deepEqual(await peer.evaluate(()=>voiceStatuses),['mic','on'])
-    await click(owner, 'deafen')
+    await heldShortcut(owner,'KeyD')
     await owner.waitForFunction(()=>window.remoteGain.value===0 && window.level()===0 && !window.mic.enabled)
     await speaking(owner,false)
     await status(peer,'Алиса','deaf')

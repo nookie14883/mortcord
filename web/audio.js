@@ -142,6 +142,17 @@ export function audioControls(voice,dialog,modal,notify) {
       apply({key:code,global:backgroundKey.test(code) && mic.settings.global})
       return
     }
+    // Handle physical keys before the video viewer stops propagation. Let its
+    // controls wake up, but never treat these combinations as a PTT press.
+    if((code==='KeyM' || code==='KeyD') && e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey) {
+      if(!voice.channelId || voice.connecting || document.hidden || !document.hasFocus() ||
+          e.defaultPrevented || e.isComposing) return
+      e.preventDefault()
+      if(e.repeat || dialog.open || mic.testing) return
+      if(code==='KeyD') voice.toggleDeafen()
+      else if(!voice.serverMuted && !mic.missing) voice.toggleMute()
+      return
+    }
     if(!active() || code!==mic.settings.key || e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return
     if(!backgroundKey.test(code) && e.target.closest?.('input,textarea,select,[contenteditable=true]')) return
     e.preventDefault()

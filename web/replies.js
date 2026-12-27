@@ -12,7 +12,7 @@ export function unpack(message) {
   return {reply:id,text:message.text.slice(match[0].length)}
 }
 
-export function preview(source,users,entries) {
+export function preview(source,users,entries,full=false) {
   if(!source) return null
   let {text}=unpack(source)
   if(text.startsWith('mc-file-1:')) text=attachment(text)?.name||'Вложение'
@@ -22,7 +22,7 @@ export function preview(source,users,entries) {
   }
   const short=text.replace(/\s+/g,' ').trim()
   return {author:users.get(source.author)?.name||'Участник',
-    text:short.length>120?Array.from(short).slice(0,116).join('')+'…':short}
+    text:!full && short.length>120?Array.from(short).slice(0,116).join('')+'…':short}
 }
 export function replyLink(id,quote,escape) {
   if(!quote) return `<span class="reply-link missing">${icon('reply',15)}Исходное сообщение недоступно</span>`

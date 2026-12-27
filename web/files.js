@@ -150,8 +150,20 @@ async function transfer(api,network,channel,meta,file,active,progress) {
 }
 
 export function fileControls({api,modal,dialog,notify,network,current,destination,send}) {
-  let url,view
+  let url,view,previewButton
+  function expand(on) {
+    previewButton.setAttribute('aria-expanded',String(on))
+    previewButton.title=on?'Уменьшить изображение (Esc)':'Увеличить изображение'
+    previewButton.setAttribute('aria-label',previewButton.title)
+  }
+  dialog.addEventListener('cancel',e=>{
+    if(!view?.isConnected || previewButton?.getAttribute('aria-expanded')!=='true') return
+    e.preventDefault()
+    expand(false)
+    previewButton.focus({preventScroll:true})
+  })
   function release() {
+    previewButton=null
     if(view) {
       view.querySelector('button.primary').onclick=null
       view.querySelector('img')?.removeAttribute('src')
@@ -202,14 +214,24 @@ export function fileControls({api,modal,dialog,notify,network,current,destinatio
     function preview(blob) {
       url=URL.createObjectURL(blob)
       const image=new Image()
+      const zoom=previewButton=document.createElement('button')
+      zoom.type='button'
+      zoom.className='file-preview'
+      zoom.innerHTML=icon('expand',17)
+      expand(false)
+      zoom.onclick=()=>{
+        if(active()) expand(zoom.getAttribute('aria-expanded')!=='true')
+      }
       image.alt='Предпросмотр вложения'
       image.onerror=()=>{
         if(!active()) return
-        image.remove()
+        zoom.remove()
+        previewButton=null
         box.querySelector('p').textContent='Предпросмотр недоступен. '+box.querySelector('p').textContent
       }
       image.src=url
-      box.querySelector('.file-body').prepend(image)
+      zoom.append(image)
+      box.querySelector('.file-body').prepend(zoom)
     }
     function update(done) {
       progress.value=done

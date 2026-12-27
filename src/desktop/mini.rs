@@ -65,7 +65,7 @@ fn pin_window(hwnd: HWND) {
         if IsZoomed(hwnd) != 0 {
             ShowWindow(hwnd, SW_RESTORE);
         }
-        if SetWindowPos(
+        let placed = SetWindowPos(
             hwnd,
             HWND_TOPMOST,
             area.left,
@@ -73,8 +73,22 @@ fn pin_window(hwnd: HWND) {
             area.right - area.left,
             area.bottom - area.top,
             SWP_NOACTIVATE,
-        ) == 0
-        {
+        ) != 0;
+        // A successful resize can leave the window in the normal z-order.
+        // Check the actual style before reporting compact mode to the viewer.
+        let pinned = || GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0;
+        if placed && !pinned() {
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+        if !placed || !pinned() {
             restore(hwnd);
         }
     }
@@ -166,8 +180,22 @@ mod tests {
             let topmost = || GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0;
             let before = rect();
             assert!(!topmost());
-            pin_window(hwnd);
-            assert!(active() && topmost());
+            // Windows can temporarily decline the z-order change for a hidden
+            // test window. Each declined request must roll back completely.
+            for attempt in 0..5 {
+                pin_window(hwnd);
+                if active() {
+                    break;
+                }
+                assert!(!topmost());
+                assert_eq!(rect(), before);
+                assert_eq!(IsWindowVisible(hwnd), 0);
+                if attempt < 4 {
+                    std::thread::sleep(std::time::Duration::from_millis(40));
+                }
+            }
+            assert!(active(), "Window placement was not saved");
+            assert!(topmost(), "Windows did not apply WS_EX_TOPMOST");
             assert_ne!(rect(), before);
             restore(hwnd);
             assert!(!active() && !topmost());

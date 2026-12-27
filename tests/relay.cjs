@@ -154,6 +154,26 @@ async function output(page,other,hz) {
   throw Error('Приём от '+other+' — ожидалось '+(hz ? hz+' Гц' : 'молчание'))
 }
 
+// Each 2048-sample window spans up to 47 ms. Skip the decoder restart
+// and gain ramp by requiring three stable, non-overlapping windows.
+async function settledTone(page,hz,min) {
+  const levels=[]
+  for(let i=0;i<80;i++) {
+    await delay(65)
+    const sound=await page.evaluate(()=>measure())
+    if(!sound || Math.abs(sound.peak-hz)>=70 || sound.rms<=min) {
+      levels.length=0
+      continue
+    }
+    levels.push(sound.rms)
+    if(levels.length<3)continue
+    if(Math.max(...levels)<Math.min(...levels)*1.06)
+      return levels.reduce((a,b)=>a+b)/levels.length
+    levels.shift()
+  }
+  throw Error('Нет стабильного сигнала '+hz+' Гц')
+}
+
 async function main() {
   const browser = await chromium.launch({
     executablePath:process.env.MORTCORD_CHROMIUM || undefined, chromiumSandbox:true,
@@ -224,11 +244,7 @@ async function main() {
     await volume.fill('0')
     await owner.waitForFunction(()=>measure().rms===0)
     await volume.fill('150')
-    // Measure the settled tone, not the first transient as the decoder restarts.
-    const levelBefore=await (await owner.waitForFunction(()=>{
-      const {rms,peak}=measure()
-      if (rms>.1 && Math.abs(peak-940)<70) return rms
-    },null,{polling:60})).jsonValue()
+    const levelBefore=await settledTone(owner,940,.1)
     stage = 'Личное отключение резервного голоса'
     await owner.click('#actions .listen-mute')
     await owner.waitForFunction(()=>measure().rms===0)
@@ -241,10 +257,9 @@ async function main() {
     stage = 'Общая громкость резервного голоса'
     await owner.locator('#call [data-action=deafen]').click({button:'right'})
     await volume.fill('35')
-    await owner.waitForFunction(r=>{
-      const {rms,peak}=measure()
-      return Math.abs(peak-940)<70 && rms>r*.22 && rms<r*.49
-    },levelBefore)
+    const reduced=await settledTone(owner,940,.01)
+    const ratio=reduced/levelBefore
+    assert.ok(ratio>.22 && ratio<.49,'Громкость 35%, измерено '+(ratio*100).toFixed(1)+'%')
     stage = 'Отключение всех собеседников'
     await owner.click('#actions .listen-mute')
     await owner.waitForFunction(()=>measure().rms===0)

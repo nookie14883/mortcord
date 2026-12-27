@@ -147,13 +147,19 @@ async function attachments() {
 
   const dialog=new EventTarget()
   let elements,text,chunks,cancel,unavailable
-  const element=()=>({removeAttribute(name){delete this[name]}})
+  const element=()=>({
+    removeAttribute(name){delete this[name]},
+    setAttribute(name,value){this[name]=value},
+    getAttribute(name){return this[name]},
+    focus(){this.focused=true},
+    append(image){elements.img=image}
+  })
   globalThis.document={createElement:element}
   globalThis.Image=class {removeAttribute(name){delete this[name]}}
   dialog.close=()=>{dialog.open=false;dialog.dispatchEvent(new Event('close'))}
   dialog.querySelector=()=>({
     isConnected:true,querySelector:name=>elements[name],
-    append:link=>{elements.a=link},prepend:image=>{elements.img=image}
+    append:link=>{elements.a=link},prepend:button=>{elements.preview=button}
   })
   const files=fileControls({
     dialog,network:()=>false,current:()=>7,destination:()=>'общий · Сервер',
@@ -181,6 +187,16 @@ async function attachments() {
     assert.equal(chunks.length,0)
     assert.equal(Boolean(elements.img),preview)
     const local=elements.img?.src
+    assert.equal(Boolean(elements.preview),preview)
+    if(preview) {
+      elements.preview.onclick()
+      assert.equal(elements.preview['aria-expanded'],'true')
+      assert.equal(dialog.dispatchEvent(new Event('cancel',{cancelable:true})),false)
+      assert.equal(elements.preview['aria-expanded'],'false')
+      assert.equal(elements.preview.focused,true)
+      assert.equal(elements.img.src,local)
+      assert.equal(chunks.length,0)
+    }
     await elements.button.onclick()
     if(local) assert.equal(resolveObjectURL(local),undefined)
     assert.equal(chunks.length,Math.ceil(bytes.length/32768))
@@ -188,6 +204,13 @@ async function attachments() {
     assert.equal(elements.a.download,name)
     assert.equal(Boolean(elements.img),preview)
     const url=elements.a.href
+    if(preview) {
+      elements.preview.onclick()
+      assert.equal(elements.img.src,url)
+      elements.preview.onclick()
+      assert.equal(elements.preview['aria-expanded'],'false')
+    }
+    assert.equal(dialog.dispatchEvent(new Event('cancel',{cancelable:true})),true)
     assert.ok(Buffer.from(await resolveObjectURL(url).arrayBuffer()).equals(bytes))
     dialog.close()
     assert.equal(resolveObjectURL(url),undefined)

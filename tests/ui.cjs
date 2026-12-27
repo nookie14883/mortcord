@@ -48,6 +48,27 @@ async function send(p, text) {
   await message(p, text).waitFor()
 }
 
+async function checkPicture(p,action) {
+  const picture=p.locator('.file-view .file-preview')
+  const img=picture.locator('img')
+  await img.evaluate(image=>image.decode())
+  const initial=await img.boundingBox()
+  await img.click()
+  assert.equal(await picture.getAttribute('aria-expanded'),'true')
+  assert.ok((await img.boundingBox()).height>initial.height)
+  assert.ok(await p.locator('.file-view '+action).evaluate(el=>{
+    const r=el.getBoundingClientRect()
+    return r.width>0 && r.height>0 && r.top>=0 && r.bottom<=innerHeight && r.left>=0 && r.right<=innerWidth
+  }))
+  await p.keyboard.press('Escape')
+  await p.locator('.file-preview[aria-expanded=false]:focus').waitFor()
+  assert.equal(await p.locator('#dialog').isVisible(),true)
+  await p.keyboard.press('Enter')
+  assert.equal(await picture.getAttribute('aria-expanded'),'true')
+  await img.click()
+  assert.equal(await picture.getAttribute('aria-expanded'),'false')
+}
+
 async function checkInviteCopy(page) {
   const button=page.locator('.invites [data-action=copy]')
   const field=page.locator('.invite-code input')
@@ -339,7 +360,19 @@ async function main() {
     assert.ok(await drop(1))
     await page.locator('.file-view strong').filter({hasText:'file0.txt'}).waitFor()
     await page.click('.file-view .secondary')
-    const attachment={name:'preview.png',mimeType:'image/png',buffer}
+    const pictureBytes=Buffer.from(await page.evaluate(()=>{
+      const canvas=document.createElement('canvas')
+      canvas.width=1280
+      canvas.height=720
+      const ctx=canvas.getContext('2d')
+      ctx.fillStyle='#242438'
+      ctx.fillRect(0,0,1280,720)
+      ctx.fillStyle='#bba6ff'
+      ctx.font='bold 76px sans-serif'
+      ctx.fillText('Mortcord',450,390)
+      return canvas.toDataURL('image/png').split(',')[1]
+    }),'base64')
+    const attachment={name:'preview.png',mimeType:'image/png',buffer:pictureBytes}
     await page.fill('#composer textarea','Черновик к картинке')
     await page.locator('#attachment').setInputFiles(attachment)
     await page.locator('.file-view img').evaluate(img=>img.decode())
@@ -349,6 +382,7 @@ async function main() {
       console.log('Превью '+process.env.TEMP)
     }
     await page.setViewportSize({width:384,height:380})
+    await checkPicture(page,'button.primary')
     if(process.env.MORTCORD_PREVIEW==='1') await page.screenshot({path:path.join(process.env.TEMP,'upload-small.png'),animations:'disabled'})
     assert.ok(await page.locator('.file-view .primary').evaluate(el=>{
       const r=el.getBoundingClientRect()
@@ -359,17 +393,32 @@ async function main() {
     assert.equal(await peer.locator('.file-card').count(),0)
     await page.setViewportSize({width:1440,height:890})
     await page.locator('#attachment').setInputFiles(attachment)
+    await page.locator('.file-preview').press('Space')
+    await page.locator('.file-preview[aria-expanded=true]').waitFor()
     await page.click('.file-view button.primary')
     await peer.locator('.file-card').click()
     assert.equal(await page.inputValue('#composer textarea'),'Черновик к картинке')
     await page.fill('#composer textarea','')
-    await peer.locator('.file-view img').evaluate(img=>img.decode())
+    await checkPicture(peer,'a[download]')
+    await peer.locator('.file-preview').click()
     const [download]=await Promise.all([peer.waitForEvent('download'),peer.locator('.file-view a[download]').click()])
     assert.equal(download.suggestedFilename(),'preview.png')
     const chunks=[]
     for await(const part of await download.createReadStream()) chunks.push(part)
-    assert.ok(Buffer.concat(chunks).equals(buffer))
+    assert.ok(Buffer.concat(chunks).equals(pictureBytes))
     await peer.keyboard.press('Escape')
+    await peer.locator('.file-preview[aria-expanded=false]').waitFor()
+    await peer.keyboard.press('Escape')
+    await peer.locator('.file-card').click({button:'right'})
+    await peer.click('#actions [data-action=bookmark]')
+    await peer.locator('.message[data-bookmarked] .file-card').waitFor()
+    await peer.click('#servers [data-action=homeMenu]')
+    await peer.click('#dialog [data-action=bookmarks]')
+    const saved=peer.locator('#bookmarkList .bookmark-text')
+    await saved.waitFor()
+    assert.equal(await saved.textContent(),'preview.png')
+    await peer.keyboard.press('Escape')
+    assert.equal(await page.locator('.message[data-bookmarked]').count(),0)
     await page.locator('#attachment').setInputFiles({name:'large.bin',mimeType:'application/octet-stream',buffer:Buffer.alloc(5*1024*1024+1)})
     await page.getByText('Выберите непустой файл до 5 МБ.').waitFor()
     assert.equal(await page.locator('.file-card').count(),1)

@@ -35,8 +35,12 @@ export function viewerControls(dialog, tile, voice, move, pin) {
   const next = button('right','Следующее видео (→)',()=>move(1),dialog);
 
   function state(button,off,glyph,label) {
-    if (button.title === label) return;
-    button.title = label;
+    const key = !button.disabled && (button === mic ? 'M' : button === audio ? 'D' : '');
+    const title = key ? label+' · Ctrl+Shift+'+key : label;
+    if (button.title === title) return;
+    button.title = title;
+    if (key) button.setAttribute('aria-keyshortcuts','Control+Shift+'+key);
+    else button.removeAttribute('aria-keyshortcuts');
     button.setAttribute('aria-label',label);
     button.classList.toggle('off',off);
     button.innerHTML = icon(glyph,19);

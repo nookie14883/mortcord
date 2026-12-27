@@ -64,7 +64,7 @@ export function serverPreview({context,avatar,escape,paintAvatars}) {
   return ()=>{if(tile && !timer)update()}
 }
 
-export function management({context,dialog,modal,api,refresh,notify,escape,action,select,mentions}) {
+export function management({context,dialog,modal,api,refresh,notify,escape,action,select,mentions,bookmarks}) {
   const menu=document.querySelector('#actions')
   const edit=()=>dialog.querySelector('#edit')
   const target=(id,server)=>{
@@ -100,7 +100,7 @@ export function management({context,dialog,modal,api,refresh,notify,escape,actio
     const {state,server,rights,users,voice}=context()
     if(!server || dialog.open || e.target.closest('input,textarea,select')) return
     const node=e.target.closest(':is(#call,#quickCall) [data-action=deafen]')||e.target.closest('.channel-line')?.querySelector('.channel')||
-      e.target.closest('.server-tile,.cover,.channel,.group-head,.listener,[data-action=member],.message .avatar,#channels,#servers,#profile')
+      e.target.closest('.server-tile,.cover,.channel,.group-head,.listener,[data-action=member],.message .avatar,#channels,#servers,#profile,.message[data-message]')
     if(!node) return
     const id=Number(node.dataset.id||node.dataset.userId)
     let rows='',heading='',sid=server.id
@@ -143,6 +143,14 @@ export function management({context,dialog,modal,api,refresh,notify,escape,actio
           rows+=item('kick','removeUser','Исключить с сервера',who,true)
         }
       }
+    } else if(node.matches('.message')) {
+      const mid=Number(node.dataset.message)
+      const selection=getSelection()
+      if(!selection.isCollapsed && selection.containsNode(node,true)) return
+      if(!context().channel?.messages.some(m=>m.id===mid)) return
+      heading='Сообщение'
+      rows=(rights.write?item('reply','reply','Ответить',mid):'')+
+        item('bookmark','bookmark',bookmarks.has(mid)?'Убрать из закладок':'В закладки',mid)
     } else if(node.matches('.channel')) {
       const c=server.channels.find(c=>c.id===id)
       if(!c) return

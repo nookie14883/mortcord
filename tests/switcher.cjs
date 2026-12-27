@@ -36,6 +36,18 @@ async function save(p,name) {
   await p.click('#edit .primary')
   await hidden(p.locator('#dialog'))
 }
+async function setPrivate(p,name,value) {
+  await room(p,name).click({button:'right'})
+  await p.click('#actions [data-action=accessChannel]')
+  await p.setChecked('#edit input[name=private]',value)
+  await save(p)
+}
+async function toggleBookmark(p,text,enabled=true) {
+  await p.locator('#messages .message .text').filter({hasText:text}).click({button:'right',position:{x:4,y:8}})
+  await p.click('#actions [data-action=bookmark]')
+  const flag=enabled?'[data-bookmarked]':':not([data-bookmarked])'
+  await p.locator('#messages article.message'+flag).filter({hasText:text}).waitFor()
+}
 async function scenario(browser) {
   const [a,b]=await Promise.all(['Женя','Ника'].map(n=>user(browser,n)))
   stage='Два сервера и закрытый канал'
@@ -56,11 +68,16 @@ async function scenario(browser) {
   await b.click('#servers [data-action=create]')
   await save(b,'Студия')
   await b.locator('.cover').filter({hasText:'Студия'}).waitFor()
+  const shoot='Съёмка в субботу'
+  await draft(b).fill(shoot)
+  await draft(b).press('Enter')
+  await toggleBookmark(b,shoot)
   const note='Закончить черновик'
   await draft(b).fill(note)
   await draft(b).evaluate(el=>el.setSelectionRange(2,7,'backward'))
   await room(a,'встречи').click()
-  await draft(a).fill('План на завтра')
+  const plan='План на завтра'
+  await draft(a).fill(plan)
   await draft(a).press('Enter')
   await b.locator('.server-tile .unread-badge').waitFor()
   await room(a,'вести').click()
@@ -141,10 +158,12 @@ async function scenario(browser) {
   await query.press('Enter')
   await arrived('вести')
   await hidden(room(b,'вести').locator('.mention-badge'))
+  await toggleBookmark(b,'Привет')
   await open()
   await selected.filter({hasText:'встречи'}).click()
   await arrived('встречи')
   await hidden(room(b,'встречи').locator('.unread-badge'))
+  await toggleBookmark(b,plan)
   await open()
   assert.match(await selected.innerText(),/вести/)
   await query.fill('студия')
@@ -159,20 +178,91 @@ async function scenario(browser) {
   await b.locator('.cover').filter({hasText:'Студия'}).waitFor()
   assert.equal(await draft(b).inputValue(),note)
 
+  stage='Закладки двух серверов, поиск и переход к сообщению'
+  const search=b.locator('#bookmarkQuery')
+  const rows=b.locator('#bookmarkList .bookmark-row')
+  const bookmarks=async()=>{
+    await b.keyboard.press('Control+b')
+    await search.waitFor()
+    assert.ok(await search.evaluate(el=>document.activeElement===el))
+  }
+  await bookmarks()
+  assert.equal(await rows.count(),3)
+  const meeting=rows.filter({hasText:plan})
+  const studio=rows.filter({hasText:shoot})
+  const caption=await meeting.innerText()
+  for(const name of ['Женя','Сосны','встречи'])assert.ok(caption.includes(name))
+  assert.match(await studio.innerText(),/Студия/)
+  assert.ok(await b.evaluate(()=>{
+    const saved=Object.entries(localStorage).filter(([key])=>key.startsWith('mortcord.1.bookmarks'))
+    return saved.length>0 && !/План на завтра|Съёмка|Привет/.test(JSON.stringify(saved))
+  }),'Закладки сохраняются без текста сообщений')
+  const preview=async name=>{
+    if(!process.argv.includes('--preview'))return
+    const path=require('node:path').join(process.env.TEMP,name+'.png')
+    await b.locator('#dialog').screenshot({path,animations:'disabled'})
+  }
+  await preview('bookmarks')
+  await b.setViewportSize({width:384,height:380})
+  assert.ok(await b.locator('#dialog').evaluate(el=>el.clientWidth>=el.scrollWidth))
+  await preview('bookmarks-small')
+  await b.setViewportSize({width:1360,height:820})
+  await search.press('ArrowUp')
+  assert.ok(await studio.evaluate(el=>el.classList.contains('current')))
+  await search.press('ArrowDown')
+  assert.ok(await meeting.evaluate(el=>el.classList.contains('current')))
+  await search.fill('ника #общий съемка')
+  assert.equal(await rows.count(),1)
+  assert.ok(await studio.isVisible())
+  await search.fill('такой закладки нет')
+  await b.locator('#bookmarkEmpty').waitFor()
+  await search.press('Enter')
+  assert.ok(await search.isVisible())
+  await search.fill('ЗАВТРА')
+  assert.equal(await rows.count(),1)
+  await search.press('Enter')
+  await b.locator('#messages .reply-target:focus').filter({hasText:plan}).waitFor()
+  await bookmarks()
+  await studio.locator('.bookmark-open').click()
+  await b.locator('#messages .reply-target:focus').filter({hasText:shoot}).waitFor()
+  assert.equal(await draft(b).inputValue(),note)
+
   stage='Изменение прав во время поиска'
   await open()
   assert.ok(await filter('unread').isDisabled())
   assert.ok(await filter('mentions').isDisabled())
   await query.fill('Сосны #встречи')
   assert.equal(await options.count(),1)
-  await room(a,'встречи').click({button:'right'})
-  await a.click('#actions [data-action=accessChannel]')
-  await a.check('#edit input[name=private]')
-  await save(a)
+  await setPrivate(a,'встречи',true)
   await b.locator('#switchEmpty').waitFor()
   assert.equal(await query.getAttribute('aria-activedescendant'),null)
   await query.press('Escape')
   assert.equal(await draft(b).inputValue(),note)
+
+  stage='Закладки после перезапуска, отзыва прав и ручного снятия'
+  await b.reload()
+  await b.locator('#messages .message[data-bookmarked]').filter({hasText:shoot}).waitFor()
+  await toggleBookmark(b,shoot,false)
+  await toggleBookmark(b,shoot)
+  await bookmarks()
+  assert.equal(await rows.count(),2)
+  assert.equal(await meeting.count(),0)
+  const news=rows.filter({hasText:'Привет'})
+  await news.waitFor()
+  await setPrivate(a,'вести',true)
+  await news.waitFor({state:'detached'})
+  assert.equal(await rows.count(),1)
+  await studio.locator('.bookmark-remove').click()
+  await b.locator('#bookmarkEmpty').waitFor()
+  await search.press('Escape')
+  await hidden(search)
+  assert.equal(await b.locator('#messages .message[data-bookmarked]').count(),0)
+  await setPrivate(a,'вести',false)
+  await b.locator('.server-tile[aria-label="Сосны"]').click()
+  await room(b,'вести').click()
+  await b.locator('#messages .text').filter({hasText:'Привет'}).waitFor()
+  await bookmarks()
+  await b.locator('#bookmarkEmpty').waitFor()
   assert.deepEqual(errors,[])
 }
 
@@ -182,7 +272,7 @@ async function main() {
       '--disable-component-update','--no-default-browser-check','--disable-sync','--metrics-recording-only']})
   try {
     await scenario(browser)
-    console.log('OK: быстрый переход, поиск, черновики, упоминания, обновление прав')
+    console.log('OK: быстрый переход, поиск, черновики, упоминания, закладки и обновление прав')
   } finally {await browser.close()}
 }
 main().catch(error=>{

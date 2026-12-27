@@ -89,7 +89,7 @@ export function createTimeline({feed,latest,firstUnread,onResults,escape,avatar,
     latest.classList.remove('unread')
   }
 
-  function render({channel,users,me,rights,server,query,jump,receipt:current,visible}) {
+  function render({channel,users,me,rights,server,query,jump,receipt:current,visible,bookmarked}) {
     if(viewed && !filter && (channel.id!==viewed || query)) remember()
     viewed=channel.id
     const restore=!query && bookmarks.get(viewed)
@@ -130,7 +130,8 @@ export function createTimeline({feed,latest,firstUnread,onResults,escape,avatar,
       day=label
       const reactions=m.reactions||[]
       // Reuse unchanged nodes even when the API returns new objects or trims history.
-      const fields=[m.author,m.time,m.text,user.name,!!user.avatar,me,rights.write,filter,divider,grouped,split]
+      const saved=bookmarked(m.id)
+      const fields=[m.author,m.time,m.text,user.name,!!user.avatar,me,rights.write,filter,divider,grouped,split,saved]
       if(tagged) fields.push(display,rights.member.role)
       if(body.reply) fields.push(quote?.author,quote?.text)
       for(const r of reactions) fields.push(r.emoji,r.count,r.mine)
@@ -144,7 +145,7 @@ export function createTimeline({feed,latest,firstUnread,onResults,escape,avatar,
       const reply=rights.write?btn('reply','reply','Ответить',m.id,'reply-add'):''
       const head=grouped?`<time aria-label="${escape(user.name)}, ${time}">${time}</time>`:
         `<button class="author-face" data-action="member" data-id="${m.author}" aria-label="Профиль · ${escape(user.name)}">${avatar(m.author)}</button>`
-      template.innerHTML=`<article data-message="${m.id}" data-user-id="${m.author}" class="message ${me===m.author?'own':''} ${grouped?'grouped':''}">
+      template.innerHTML=`<article data-message="${m.id}" data-user-id="${m.author}" ${saved?'data-bookmarked aria-label="В закладках"':''} class="message ${me===m.author?'own':''} ${grouped?'grouped':''}">
         ${divider?`<div class="day">${divider}</div>`:''}
         ${split?'<div class="day new-line" role="separator" aria-label="Новые сообщения">Новые</div>':''}
         ${head}<div class="copy">
