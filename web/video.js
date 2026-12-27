@@ -1,4 +1,5 @@
 import {icon} from './icons.js';
+import {viewerControls} from './viewer.js';
 
 // One negotiated video slot per direct connection. Relay viewers share an encoder.
 export function videoCodecs() {
@@ -83,6 +84,28 @@ function limits(intent, stage) {
     scaleResolutionDownBy:scale * (stage > 1 ? 1.5 : 1),
   };
 }
+
+// A resized window or a changing source frame rate can alter the cap even
+// without a congestion event. Only write when our requested limits change.
+async function applyLimits(intent, sender, state, stage) {
+  const next = limits(intent, stage);
+  if (Object.keys(next).every(key => next[key] === state.applied?.[key])) return;
+  const params = sender.getParameters();
+  Object.assign(params.encodings[0], next);
+  await sender.setParameters(params);
+  state.applied = next;
+}
+
+// Treat repeated retransmissions as pressure on this viewer's uplink.
+// Ignore old counters, sparse updates on idle desktops and SSRC changes.
+function retransmissions(state, row) {
+  const {ssrc, packetsSent:sent, retransmittedPacketsSent:retried} = row;
+  const previous = state.packets;
+  state.packets = {ssrc, sent, retried};
+  if (!previous || previous.ssrc !== ssrc) return 0;
+  const packets = sent - previous.sent, retries = retried - previous.retried;
+  return packets >= 25 && retries > 0 && retries <= packets ? retries / packets : 0;
+}
 const direct = peer => peer.v5 && !peer.failed && !peer.relay &&
   peer.pc?.connectionState === 'connected' && peer.slot?.currentDirection === 'sendrecv';
 
@@ -101,11 +124,13 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
   const viewers = () => [...peers.values()].filter(p => sharing.room.has(p.session));
   const canContinue = () => viewers().some(p => available(p) ||
     (context().videoRelay?.ready && p.v6 && p.relay && !p.failed));
-  let sharing;
+  let sharing, focused;
   const api = {
     name:() => 'Участник',
     modal:null,
     get active() { return sharing?.live ? sharing.kind : null; },
+    get published() { return sharing?.paused ? null : api.active; },
+    syncControls() { focused?.sync(); },
     get pending() { return sharing && !sharing.live ? sharing.kind : null; },
     toggle:kind => toggle(kind), stop, sync, receive, drop,
     clear() {
@@ -125,12 +150,14 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
   }
 
   function expand(tile) {
-    if (tile.dialog) return tile.dialog.close();
+    if (tile.dialog) return;
     const dialog = tile.dialog = document.createElement('dialog');
     dialog.className = 'video-focus';
     dialog.setAttribute('aria-label', tile.caption.textContent);
-    dialog.addEventListener('keydown', e => e.stopPropagation());
+    const controls = focused = viewerControls(dialog, tile, context().voice);
     dialog.addEventListener('close', () => {
+      controls.destroy();
+      if (focused === controls) focused = null;
       tile.dialog = null;
       if (tiles.get(tile.id) === tile) {
         rail.append(tile.root);
@@ -139,10 +166,30 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
       }
       dialog.remove();
     }, {once:true});
-    tile.view.title = 'Свернуть (Esc)';
+    tile.view.title = 'Масштаб колёсиком · Свернуть (Esc)';
     document.body.append(dialog);
     dialog.append(tile.root);
     dialog.showModal();
+    controls.sync();
+  }
+
+  // Keep the system picker grant until Stop. Old viewers understand "off",
+  // so pausing works without a new wire status or a second media track.
+  function pause(tile, button) {
+    const intent = sharing;
+    if (!intent?.live || intent.track !== tile.track || intent.kind !== 'screen') return;
+    if (intent.paused) {
+      sync();
+      if (sharing !== intent || intent.track.readyState !== 'live') return;
+    }
+    intent.paused = !intent.paused;
+    intent.track.enabled = !intent.paused;
+    tile.root.classList.toggle('paused',intent.paused);
+    button.title = intent.paused ? 'Продолжить показ' : 'Пауза';
+    button.setAttribute('aria-label', button.title);
+    button.innerHTML = icon(intent.paused ? 'play' : 'pause',16);
+    sync();
+    changed();
   }
 
   function show(id, track, kind, local = false) {
@@ -168,6 +215,16 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
       view.append(video, caption);
       root.append(view);
       if (local) {
+        if (kind === 'screen') {
+          const button = document.createElement('button');
+          button.type = 'button';
+          button.className = 'video-pause';
+          button.title = 'Пауза';
+          button.setAttribute('aria-label',button.title);
+          button.innerHTML = icon('pause',16);
+          button.onclick = () => pause(tile,button);
+          root.append(button);
+        }
         const end = document.createElement('button');
         end.type = 'button';
         end.className = 'video-stop';
@@ -213,13 +270,16 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
       else if ([...peers.values()].some(p => !sharing.room.has(p.session)))
         cancel('К звонку присоединился новый участник. Чтобы продолжить показ, включите его снова.');
       else if (!canContinue()) cancel('В звонке не осталось зрителей. Видео остановлено.');
-      else if (sharing.live && sharing.kind === 'screen' && performance.now() >= sharing.nextCheck) {
+      else if (sharing.live && !sharing.paused && sharing.kind === 'screen' && performance.now() >= sharing.nextCheck) {
         sharing.nextCheck = performance.now() + 3200;
         for (const [sender, state] of sharing.senders) monitor(sharing, sender, state);
         quality(sharing);
       }
     }
-    context().videoRelay?.sync(peers, sharing, show, remove, cancel);
+    // The relay discards video before voice_status. Keep the first keyframe
+    // until the service has acknowledged this source, including after Resume.
+    const {videoRelay, announced} = context();
+    videoRelay?.sync(peers, announced && announced === api.published ? sharing : null, show, remove, cancel);
     for (const peer of peers.values()) {
       const track = peer.slot?.receiver.track;
       if (!track) continue;
@@ -273,29 +333,30 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
     tile.caption.classList.toggle('limited', limited);
   }
 
-  // Sample only on regular voice updates. Two bad intervals step down,
-  // four good intervals restore one step. No timer or capture restart.
+  // Sample only on regular voice updates. Back off after one severe or
+  // two moderate intervals. Four good intervals restore one step.
   async function monitor(intent, sender, state) {
-    if (state.busy || !direct(state.peer) || !sender.getStats) return;
+    if (state.busy || !direct(state.peer)) return;
     state.busy = true;
     try {
-      const report = await sender.getStats();
-      if (sharing !== intent || !direct(state.peer)) return;
-      const row = [...report.values()].find(r => r.type === 'outbound-rtp' && r.kind === 'video' && !r.isRemote);
-      if (!row) return;
-      state.output = row.frameWidth && row.frameHeight ? row.frameWidth+'×'+row.frameHeight+
-        (Number.isFinite(row.framesPerSecond) ? ' · '+Math.round(row.framesPerSecond)+' к/с' : '') : '';
-      const audio = state.peer.quality;
-      const busy = row.qualityLimitationReason === 'cpu' || row.qualityLimitationReason === 'bandwidth' ||
-        audio?.lossPercent >= 5 || audio?.jitterMs >= 45;
-      state.runs = busy ? Math.max(0,state.runs)+1 : Math.min(0,state.runs)-1;
-      const next = state.runs >= 2 ? Math.min(2,state.stage+1) :
-        state.runs <= -4 ? Math.max(0,state.stage-1) : state.stage;
+      const report = await sender.getStats?.().catch(() => null);
+      if (sharing !== intent || intent.paused || !direct(state.peer) || intent.senders.get(sender) !== state) return;
+      const row = report && [...report.values()].find(r => r.type === 'outbound-rtp' && r.kind === 'video' && !r.isRemote);
+      let next = state.stage;
+      if (row) {
+        state.output = row.frameWidth && row.frameHeight ? row.frameWidth+'×'+row.frameHeight+
+          (Number.isFinite(row.framesPerSecond) ? ' · '+Math.round(row.framesPerSecond)+' к/с' : '') : '';
+        const audio = state.peer.quality, retry = retransmissions(state, row);
+        const severe = retry >= .12 || audio?.lossPercent >= 12;
+        const busy = row.qualityLimitationReason === 'cpu' || row.qualityLimitationReason === 'bandwidth' ||
+          retry >= .05 || audio?.lossPercent >= 5 || audio?.jitterMs >= 45;
+        state.runs = busy ? Math.max(0,state.runs)+1 : Math.min(0,state.runs)-1;
+        next = severe || state.runs >= 2 ? Math.min(2,state.stage+1) :
+          state.runs <= -4 ? Math.max(0,state.stage-1) : state.stage;
+      }
+      await applyLimits(intent, sender, state, next);
       if (next !== state.stage) {
         state.runs = 0;
-        const params = sender.getParameters();
-        Object.assign(params.encodings[0], limits(intent, next));
-        await sender.setParameters(params);
         state.stage = next;
       }
       quality(intent);
@@ -305,14 +366,13 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
 
   async function send(intent, peer) {
     const sender = peer.slot.sender;
-    intent.senders.set(sender, {peer, stage:0, runs:0});
+    const state = {peer, stage:0, runs:0};
+    intent.senders.set(sender, state);
     // Configure the sender with the new track still disabled. A source must
     // never start uncapped just because several peers joined the room.
     await sender.replaceTrack(intent.track);
     if (sharing !== intent) return;
-    const params = sender.getParameters();
-    Object.assign(params.encodings[0], limits(intent, 0));
-    await sender.setParameters(params);
+    await applyLimits(intent, sender, state, 0);
   }
 
   async function toggle(kind, selected) {

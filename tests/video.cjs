@@ -3,6 +3,15 @@ const {chromium} = require('playwright-core')
 const assert = require('node:assert/strict')
 const {setTimeout: delay} = require('node:timers/promises')
 const host = 'http://127.0.0.1:4142'
+async function preview(page,name) {
+  if (!process.argv.includes('--preview')) return
+  const path = require('node:path')
+  const dir = require('node:fs').realpathSync(process.env.TEMP)
+  assert.equal(path.dirname(dir),path.resolve(__dirname,'../target'))
+  const file = path.join(dir,name+'.png')
+  await page.screenshot({path:file,animations:'disabled'})
+  console.log(file)
+}
 
 // No real source is opened. Distinct moving images go through actual VP8
 // encoding/decoding, not mocked RTCPeerConnection events.
@@ -20,13 +29,17 @@ function syntheticDevices() {
     }
   }
   const stats = RTCRtpSender.prototype.getStats
+  let packets = 0, retries = 0
   RTCRtpSender.prototype.getStats = async function () {
     const report = await stats.call(this)
     if (!window.stress || this.track?.kind !== 'video') return report
-    // Keep the actual video stream and codec. Simulate only the overload
-    // flag because headless Chromium and real machines vary in CPU speed.
+    // Keep the real stream and codec. Vary only the pressure reported by
+    // the sender so that the test works at different machine speeds.
+    packets += 100
+    if (window.stress === 'retry') retries += 18
     return new Map([...report].map(([k,r]) => [k,r.type === 'outbound-rtp' ?
-      {...r,qualityLimitationReason:'cpu'} : r]))
+      {...r,qualityLimitationReason:window.stress === 'cpu' ? 'cpu' : 'none',
+        packetsSent:packets,retransmittedPacketsSent:retries} : r]))
   }
   const request = window.fetch
   window.fetch = (...args) => {
@@ -141,6 +154,47 @@ async function frame(page, kind) {
   assert.ok(await tile.locator('video').evaluate(v => v.muted && v.srcObject.getAudioTracks().length === 0))
 }
 
+async function viewer(page) {
+  const focus = page.locator('dialog.video-focus[open]')
+  await page.locator('#videos .video-tile:not(.video-self) .video-view').click()
+  await focus.locator('.video-caption[data-size]').waitFor()
+  const zoom = focus.locator('.view-expand')
+  assert.equal(await zoom.innerText(),'100%')
+  await focus.locator('.view-plus').click()
+  assert.equal(await zoom.innerText(),'125%')
+  await page.mouse.move(840,400)
+  await page.mouse.wheel(0,-120)
+  await zoom.filter({hasText:'150%'}).waitFor()
+  const position = () => focus.locator('video').boundingBox()
+  const box = await position()
+  assert.ok(box.width>1900 && box.x<-340,'Zoom should follow the pointer')
+  await page.mouse.down()
+  await page.mouse.move(1060,460,{steps:4})
+  await page.mouse.up()
+  assert.ok((await position()).x>box.x+200)
+  await page.keyboard.press('ArrowRight')
+  assert.ok((await position()).x<box.x+180)
+  await page.keyboard.press('0')
+  assert.equal(await zoom.innerText(),'100%')
+  assert.equal((await position()).x,0)
+  await focus.locator('.view-mic').click()
+  await focus.locator('.view-mic.off').waitFor()
+  await preview(page,'viewer')
+  await focus.locator('.view-mic').click()
+  await focus.locator('.view-headphones').click()
+  assert.equal(await focus.locator('.view-tools button.off').count(),2)
+  await focus.locator('.view-headphones').click()
+  assert.equal(await focus.locator('.view-tools button.off').count(),0)
+  await page.setViewportSize({width:400,height:640})
+  await page.keyboard.press('=')
+  await preview(page,'viewer-narrow')
+  await focus.locator('.view-close').click()
+  await page.locator('dialog.video-focus').waitFor({state:'detached'})
+  await page.setViewportSize({width:1360,height:840})
+  await frame(page,'screen')
+  assert.equal(await page.locator('#videos .video-tile:not(.video-self) video').evaluate(v=>v.style.scale),'')
+}
+
 async function main() {
   const browser = await chromium.launch({
     executablePath:process.env.MORTCORD_CHROMIUM || undefined,
@@ -211,11 +265,41 @@ async function main() {
       return window.encoding()
     })
     assert.ok(cap.maxFramerate<=12 && cap.maxBitrate<=10000000)
-    await b.evaluate(() => window.stress = true)
+    // An enlarged window needs a new cap even before congestion. Simulate
+    // only its reported size, keeping the small canvas for slow machines.
+    await b.evaluate(() => {
+      const source = sources.at(-1), settings = source.getSettings.bind(source)
+      source.getSettings = () => ({...settings(),width:3840,height:2160,frameRate:8})
+      window.stress = 'resize'
+    })
+    await b.waitForFunction(() => encoding().scaleResolutionDownBy===1.5 && encoding().maxFramerate===8)
+    assert.equal(await b.evaluate(() => encoding().maxBitrate),cap.maxBitrate)
+    await b.evaluate(() => {
+      delete sources.at(-1).getSettings
+      window.stress = 'retry'
+    })
     await b.waitForFunction(before => window.encoding().maxBitrate<before,cap.maxBitrate)
+    const reduced = await b.evaluate(() => encoding())
+    assert.equal(reduced.scaleResolutionDownBy,1)
+    assert.equal(reduced.maxFramerate,cap.maxFramerate)
     await b.locator('.video-self .video-caption.limited').waitFor()
+    await b.evaluate(() => window.stress = 'cpu')
+    await b.waitForFunction(before => encoding().maxBitrate<before,reduced.maxBitrate)
     await b.evaluate(() => window.stress = false)
     await frame(b,'camera')
+    await viewer(a)
+    await b.locator('#videos .video-pause').click()
+    await b.locator('#videos .paused').waitFor()
+    await a.locator('#videos .video-tile:not(.video-self)').waitFor({state:'detached'})
+    assert.ok(await b.evaluate(()=>!sources[0].enabled && sources[0].readyState==='live'))
+    await preview(b,'paused')
+    await b.locator('.video-self .video-view').click()
+    await preview(b,'paused-focus')
+    await b.locator('dialog.video-focus .video-pause').click()
+    await b.keyboard.press('Escape')
+    await frame(a,'screen')
+    assert.ok(await b.evaluate(()=>sources.length===1 && sources[0].enabled && prompts.length===1))
+    await Promise.all([liveAudio(a),liveAudio(b)])
     // Settings dismissal must not interrupt a running camera.
     await screen(a,[480,60])
     await a.keyboard.press('Escape')
@@ -260,7 +344,7 @@ async function main() {
     await click(a,'leave')
     for (const p of [a,b]) assert.equal(await p.evaluate(() => videoRequests),0,'Прямая трансляция не использует реле')
     assert.deepEqual(errors,[])
-    console.log('OK: передача видео в обе стороны, смена источника, звук, приватность и завершение захвата')
+    console.log('OK: передача видео в обе стороны, адаптация, масштаб, пауза, смена источника, звук и завершение захвата')
   } finally { await browser.close() }
 }
 main().catch(e => { console.error(e.stack); process.exitCode = 1 })

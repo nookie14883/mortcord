@@ -29,7 +29,7 @@ async function main() {
       check(screenCodecAvailable(),'Нет WebCodecs или потокового видео')
       const delay = ms => new Promise(resolve=>setTimeout(resolve,ms))
       const results = []
-      for (const kind of ['screen','camera','noise']) {
+      for (const kind of ['pause','screen','camera','noise']) {
         const source = new MediaStreamTrackGenerator({kind:'video'})
         const writer = source.writable.getWriter()
         const canvas = new OffscreenCanvas(1600,900), paint = canvas.getContext('2d')
@@ -104,16 +104,67 @@ async function main() {
             paint.font='32px sans-serif'
             paint.fillText('Mortcord '+i,24,90)
             paint.fillRect(10+i*20,120,100,100)
+            if (kind==='pause' && i===2) {
+              paint.fillStyle='#19e419'
+              paint.fillRect(660,360,180,180)
+            }
           }
           const frame = new VideoFrame(canvas,{timestamp:i*50000})
           try { await writer.write(frame) } finally { frame.close() }
+        }
+        // Hold one write while several actual VP8 frames finish decoding.
+        // Only the most recent one may follow it, and none after a reset.
+        async function slowOutput(reset) {
+          const NativeDecoder=VideoDecoder, proto=WritableStreamDefaultWriter.prototype
+          const write=proto.write, writes=[], decoded=[]
+          let run, release
+          const blocked=new Promise(resolve=>{release=resolve})
+          receiver.reset()
+          try {
+            window.VideoDecoder=class extends NativeDecoder {
+              constructor(init) {
+                super({...init,output(frame) {
+                  decoded.push(frame.timestamp)
+                  init.output(frame)
+                }})
+                run=this
+              }
+            }
+            proto.write=function(frame) {writes.push(frame.timestamp);return blocked}
+            for(let i=0;i<3;i++) check(receiver.push(first,true),'Приём ключевого кадра')
+            await run.flush()
+            check(decoded.length===3 && writes.length===1,'Занятый вывод')
+            if(reset) receiver.reset()
+            release()
+            await delay(10)
+            check(writes.length===(reset?1:2) && (reset || writes[1]===decoded[2]),'Очередь вывода')
+          } finally {
+            release()
+            proto.write=write
+            window.VideoDecoder=NativeDecoder
+          }
         }
         try {
           await send(0)
           await until(()=>frames.length,'Первый ключевой кадр')
           check(packets[0].key,'Первый пакет не ключевой')
           const {width,height,red,green} = frames[0]
-          if (kind==='screen') {
+          if (kind==='pause') {
+            const start=performance.now()
+            await send(1)
+            await send(2)
+            await until(()=>frames.at(-1).green>160,'Последнее изменение не дошло')
+            const lastUpdateMs=Math.round(performance.now()-start)
+            const keys=packets.filter(p=>p.key).length
+            check(lastUpdateMs<500 && keys===1,'Последнее изменение дожидалось ключевого кадра')
+            const count=packets.length
+            await delay(120)
+            check(packets.length===count,'Повторная отправка неподвижного кадра')
+            results.push({lastUpdateMs,keys})
+            sender.close()
+            await slowOutput(false)
+            await slowOutput(true)
+          } else if (kind==='screen') {
             check(width===1280 && height===720 && red>160 && green<60,'Размер или цвет экрана')
             await until(()=>frames.length>=2,'Неподвижный экран')
             check(packets[1].key && packets[1].time-packets[0].time<=1550,'Интервал ключевых кадров')

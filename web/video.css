@@ -42,6 +42,22 @@
   text-overflow:ellipsis;
 }
 .video-tile .video-stop {inset:9px auto auto 9px;background:#a2233b}
+.video-pause {
+  position:absolute;inset:9px auto auto 9px;width:28px;height:27px;
+  background:#10101cde;color:white;border-radius:8px;
+}
+.video-pause+.video-stop {left:42px}
+.video-tile .video-pause:hover {background:#39384f;color:white}
+.video-tile.paused video {visibility:hidden}
+.video-tile.paused .video-caption {display:none}
+.video-tile.video-self.paused {outline-color:var(--accent)}
+#call .share[data-paused=true][aria-pressed=true] {background:var(--active);color:var(--accent)}
+.video-tile.paused .video-view::before {
+  content:"Показ на паузе";position:absolute;inset:0;
+  background:#11111e;color:white;font:600 14px/1.3 var(--body);
+  display:grid;place-items:center;
+}
+.video-tile.paused .video-pause {background:#bba6ff;color:#201632}
 .video-tile .video-stop:hover {background:#ca304e;color:white}
 .video-view::after {
   content:"";
@@ -63,21 +79,56 @@ dialog.video-focus {
   padding:0;
   border:0;
   border-radius:0;
+  overflow:hidden;
 }
 .video-focus .video-tile {width:100%;height:100%;border-radius:0}
-.video-focus .video-view {cursor:zoom-out;border-radius:0}
-.video-focus .video-view::after {
-  content:"×";
-  clip-path:none;
-  width:36px;
-  height:36px;
-  border:none;
-  background:#0a0a13d6;
-  border-radius:50%;
-  font:24px/36px var(--body);
-  color:white;
+.video-focus .video-view {cursor:zoom-out;border-radius:0;touch-action:none;user-select:none}
+.video-focus .video-view:active {scale:1;opacity:1}
+.video-focus .video-view.zoomed {cursor:grab}
+.video-focus .video-view.zoomed:active {cursor:grabbing}
+.video-focus .video-view::after {display:none}
+.video-focus .video-caption {
+  inset:16px auto auto 16px;font-size:14px;padding:8px 13px;
+  max-width:calc(100% - 88px);border-radius:12px;
 }
-.video-focus .video-caption,.video-focus .video-stop {font-size:14px;padding:8px 14px}
+.video-focus .video-caption[data-size]::after {
+  content:attr(data-size);font-size:12px;font-weight:500;
+  margin-left:12px;color:#cccce1;font-variant-numeric:tabular-nums;
+}
+.video-focus .video-self .video-caption {max-width:calc(100% - 245px)}
+.video-focus .video-stop {inset:16px 63px auto auto;font-size:13px;padding:9px 13px}
+.video-focus .video-pause {inset:16px 170px auto auto;width:36px;height:36px}
+.video-focus .paused .video-view::before {font:700 20px var(--display);padding-bottom:52px}
+.video-focus .paused .video-pause {
+  inset:calc(50% + 8px) auto auto 50%;translate:-50% 0;
+  width:auto;height:40px;padding-inline:16px;border-radius:12px;
+}
+.video-focus .paused .video-pause::after {content:attr(aria-label);font-weight:600;white-space:nowrap}
+.view-tools,.view-close {
+  position:absolute;z-index:1;background:#14141ff2;color:#fff;
+  border:1px solid #ffffff24;box-shadow:0 6px 24px #0004;
+}
+.view-close {inset:16px 16px auto auto;width:36px;height:36px;border-radius:12px}
+.view-tools {
+  left:50%;bottom:22px;translate:-50% 0;display:flex;align-items:center;
+  padding:5px;gap:3px;border-radius:16px;
+}
+.view-tools button {width:38px;height:36px;border-radius:11px}
+.view-tools .view-expand {width:54px;font:600 13px var(--body);font-variant-numeric:tabular-nums}
+.view-tools .view-mic {margin-left:14px;position:relative}
+.view-mic::before {content:"";position:absolute;left:-9px;height:18px;border-left:1px solid #ffffff30}
+.view-tools .off {background:#ff758529;color:#ff9ba7}
+.view-tools button:disabled {opacity:.42}
+.view-tools button:enabled:hover,.video-focus .view-close:hover {background:#ffffff24;color:white}
+.video-focus :is(.view-tools,.view-close,.video-caption) {transition:opacity .15s}
+.video-focus.idle .video-view {cursor:none}
+.video-focus.idle :is(.view-tools,.view-close,.video-caption):not(:hover,:has(:focus-visible),:focus-visible) {
+  opacity:0;pointer-events:none;
+}
+@media (max-width:460px) {
+  .video-focus .video-self .video-caption {display:none}
+  .video-focus .video-caption {font-size:12px}
+}
 .video-caption.limited::before {content:"↓";color:#ffd47c;margin-right:6px}
 
 #dialog:has(#screenOptions) {width:min(456px,94vw);padding:22px}

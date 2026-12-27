@@ -39,23 +39,28 @@ async function seal(bytes, targets, label) {
 // Each POST may contain several small frames or a slice of a large keyframe.
 // The header is authenticated together with the picture. Never queue a long
 // recording behind slow HTTPS. Skip to a new keyframe instead.
-function publisher(intent, fail) {
+export function publisher(intent, fail, encode = encodeScreen) {
   const queue = [];
-  let serial = 0, closed = false, encoder;
+  let serial = 0, closed = false, encoder, waitingKey = true;
   const restart = () => {
     queue.length = 0;
+    waitingKey = true;
     encoder?.adapt(true);
     encoder?.keyframe();
   };
   const output = (bytes, key) => {
-    if (closed) return;
+    // A requested keyframe can take several ticks. Intermediate deltas
+    // depend on discarded frames and would only consume upload credit.
+    if (closed || (waitingKey && !key)) return;
+    if (key && queue.length >= 12) queue.length = 0;
     if (queue.length >= 12 || bytes.length > MAX_FRAME) {
       restart();
       return;
     }
+    waitingKey = false;
     queue.push({bytes, key, id:++serial, offset:0, time:performance.now()});
   };
-  encoder = encodeScreen(intent.track, {...intent.profile, kind:intent.kind}, output, fail);
+  encoder = encode(intent.track, {...intent.profile, kind:intent.kind}, output, fail);
   return {
     intent, restart, adapt:busy => encoder.adapt(busy),
     close() {closed = true; encoder.close(); queue.length = 0;},
@@ -84,7 +89,7 @@ function publisher(intent, fail) {
   };
 }
 
-function subscriber(peer, show, remove, fail) {
+export function subscriber(peer, show, remove, fail, decode = decodeScreen) {
   const kind = peer.videoKind;
   let decoder, part, last, visible = false, at = performance.now();
   let due = 0, timestamp, timer;
@@ -138,13 +143,20 @@ function subscriber(peer, show, remove, fail) {
         const size = view.getUint32(pos); pos += 4;
         const offset = view.getUint32(pos); pos += 4;
         if (key > 1 || !id || size < 3 || size > MAX_FRAME || offset >= size) return reset();
-        if (!offset) {
-          if (!key && id !== last+1) reset();
-          part = {id, key, offset, time, data:new Uint8Array(size)};
-        }
-        if (!part || part.id !== id || part.time !== time || part.key !== key || part.offset !== offset ||
-            part.data.length !== size) return reset();
         const n = Math.min(size-offset, bytes.length-pos);
+        if (!offset) {
+          if (last && id !== last+1) reset();
+          part = key || last ? {id, key, offset, time, data:new Uint8Array(size)} : null;
+        }
+        if (part && part.id === id && (part.time !== time || part.key !== key ||
+            part.data.length !== size || offset < part.offset)) return reset();
+        if (!part || part.id !== id || part.offset !== offset) {
+          // A lost fragment invalidates this frame, not the next complete
+          // keyframe that may already follow its tail in the same packet.
+          reset();
+          pos += n;
+          continue;
+        }
         part.data.set(bytes.subarray(pos,pos+n),offset);
         part.offset += n;
         pos += n;
@@ -153,7 +165,7 @@ function subscriber(peer, show, remove, fail) {
         part = null;
         if (pending.length >= 4) reset();
         if (!key && !last) continue;
-        decoder ??= decodeScreen(fail);
+        decoder ??= decode(fail);
         const now = performance.now();
         const gap = last ? Math.min(100,(time-timestamp)>>>0) : 0;
         due = Math.min(now+100,Math.max(now,due+gap));

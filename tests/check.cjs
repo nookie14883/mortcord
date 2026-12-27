@@ -56,7 +56,7 @@ async function test(script, args=[]) {
 async function run(){
   const preview=process.argv.includes('--preview')?['--preview']:[]
   if(process.argv.includes('--voice')) return test('voice.cjs')
-  if(process.argv.includes('--video')) return test('video.cjs')
+  if(process.argv.includes('--video')) return test('video.cjs',preview)
   if(process.argv.includes('--screen')) return test('screen.cjs')
   if(process.argv.includes('--mentions')) return test('mentions.cjs',preview)
   if(process.argv.includes('--switcher')) return test('switcher.cjs',preview)

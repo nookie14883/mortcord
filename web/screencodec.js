@@ -35,13 +35,15 @@ export function encodeScreen(track, settings, output, fail) {
   const maxW = bound(settings.width,screen ? 1280 : 960);
   const maxH = bound(settings.height,screen ? 720 : 540);
   const maxFps = Math.max(1,bound(settings.fps,20));
-  let encoder, reader, retained, timer, format, closed = false;
+  let encoder, reader, retained, timer, deferred, format, closed = false;
   let level = 0, next = 0, request = true, lastKey = -Infinity, timestamp = 0;
   let changed = -Infinity, stableSince = 0, lastSuccess = 0, overload = 0;
   const active = () => !closed && track.readyState === 'live' && track.enabled && !track.muted;
 
   function discard() {
     clearTimeout(timer);
+    clearTimeout(deferred);
+    deferred = null;
     retained?.close();
     retained = null;
     if (!closed && format && encoder.state === 'configured') encoder.reset();
@@ -84,13 +86,23 @@ export function encodeScreen(track, settings, output, fail) {
     // The transport can still wake us via the call's audio clock when
     // background JS timers are throttled and the desktop hasn't changed.
     if (retained && (now-lastKey >= KEY_MS || (request && now-lastKey >= 250))) refresh();
+    else if (deferred && now >= next) refresh(false);
   }
 
   // Static desktop tracks may stop producing frames. Keep one latest
   // reference for late joiners. Never own or stop the user's capture track.
-  function refresh() {
+  function refresh(periodic = true) {
     if (!active()) return discard();
-    try { submit(retained,true); } catch { error(); }
+    try { submit(retained,periodic); } catch { error(); }
+  }
+  // A desktop may stop producing frames immediately after a mouse click.
+  // Keep the latest change for the next slot, not the next keyframe.
+  function defer(delay) {
+    if (!screen || deferred) return;
+    deferred = setTimeout(() => {
+      deferred = null;
+      refresh(false);
+    }, Math.ceil(delay));
   }
   function schedule(delay) {
     clearTimeout(timer);
@@ -126,10 +138,13 @@ export function encodeScreen(track, settings, output, fail) {
 
   function submit(frame, periodic = false) {
     const now = performance.now();
-    if (!periodic && now < next) return;
+    if (!periodic && now < next) return defer(next-now);
+    clearTimeout(deferred);
+    deferred = null;
     if (encoder.encodeQueueSize >= 2) {
       if (++overload >= 3 && level < profiles.length-1 && now-changed > 1500) change(level+1,now);
       if (periodic) schedule(100);
+      else defer(50);
       return;
     }
     overload = 0;
@@ -161,7 +176,8 @@ export function encodeScreen(track, settings, output, fail) {
     }
     // Keep fractional cadence for 30/60 Hz sources, never catch up in bursts.
     const period = 1000/framerate;
-    next = Math.max(next + period, now + period*.55);
+    if (screen && (!next || now-next > period)) next = now + period;
+    else next = Math.max(next + period, now + period*.55);
   }
 
   async function pump() {
@@ -192,8 +208,10 @@ export function encodeScreen(track, settings, output, fail) {
 export function decodeScreen(fail) {
   const track = new MediaStreamTrackGenerator({kind:'video'});
   const writer = track.writable.getWriter();
-  let decoder, closed = false, writing = false, timestamp = 0;
+  let decoder, latest, closed = false, writing = false, timestamp = 0;
   function reset() {
+    latest?.close();
+    latest = null;
     if (decoder && decoder.state !== 'closed') decoder.close();
     decoder = null;
   }
@@ -210,11 +228,21 @@ export function decodeScreen(fail) {
     fail(new Error('Не удалось воспроизвести видео через сервер.'));
   }
   async function display(frame) {
-    if (closed || writing) return frame.close();
+    if (closed) return frame.close();
+    if (writing) {
+      latest?.close();
+      latest = frame;
+      return;
+    }
     writing = true;
-    try { await writer.write(frame); }
-    catch { error(); }
-    finally { writing = false; frame.close(); }
+    while (frame) {
+      try { await writer.write(frame); }
+      catch { error(); }
+      finally { frame.close(); }
+      frame = latest;
+      latest = null;
+    }
+    writing = false;
   }
   function push(bytes,key) {
     if (closed) return false;

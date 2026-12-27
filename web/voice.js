@@ -206,7 +206,8 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
   });
   const voice = {
     sounds,
-    video: createVideo(peers, () => ({selfId, enabled:!!codecs && !!report, muted:voice.serverMuted, videoRelay}),
+    video: createVideo(peers, () => ({selfId, enabled:!!codecs && !!report, muted:voice.serverMuted,
+      videoRelay, announced:report?.video, voice}),
       () => { publishStatus(); onChange(); }, onError, storagePrefix),
     mic: capture.mic,
     channelId: null, connecting: false, muted: false, deafened: false, serverMuted: false,
@@ -259,6 +260,7 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
   }
 
   function syncAudio() {
+    voice.video.syncControls();
     // Keep the send track disabled up to the first matching server snapshot.
     capture.allow(!!selfId && !voice.serverMuted && !voice.muted && !voice.deafened);
     for (const peer of peers.values()) syncPeer(peer);
@@ -268,7 +270,7 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
   }
 
   // Only explicit controls are reported. Neither local silence nor PTT sends an update.
-  function statusKey(status = voice.status, video = voice.video.active) {
+  function statusKey(status = voice.status, video = voice.video.published) {
     return codecs ? status + ':' + (video || 'off') : status;
   }
 
@@ -282,15 +284,20 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
     if (current.sent === status || current.attempts >= 2) return;
     current.busy = true;
     current.attempts++;
+    const video = voice.video.published;
+    const switching = current.video !== video;
+    if (switching) current.video = null;
     try {
-      await api('voice_status', session, voice.status, ...(codecs ? [voice.video.active || 'off'] : []));
+      await api('voice_status', session, voice.status, ...(codecs ? [video || 'off'] : []));
       current.sent = status;
+      current.video = video;
     } catch (error) {
       // Reconcile on the next regular snapshot, without a separate retry timer.
       current.sent = null;
       if (!temporary(error)) current.attempts = 2;
     }
     current.busy = false;
+    if (current === report && switching && current.video && video === voice.video.published) voice.video.sync();
     if (current === report && status !== statusKey()) publishStatus();
   }
 
@@ -789,7 +796,10 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
     watchdog();
     if (state.status === true) {
       report ??= {};
-      if (!report.busy && !report.sent) report.sent = statusKey(self.status ?? 'on', self.video ?? 'off');
+      if (!report.busy && !report.sent) {
+        report.video = self.video || null;
+        report.sent = statusKey(self.status ?? 'on', self.video ?? 'off');
+      }
       publishStatus();
     } else report = null;
     if (!selfId || voice.serverMuted !== (self.muted !== false)) {

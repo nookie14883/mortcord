@@ -286,8 +286,9 @@ function renderCall() {
   const share=(kind,title,stop)=>{
     const on=voice.video.active===kind
     const waiting=voice.video.pending===kind
-    const label=waiting?'Отменить подключение':on?stop:title
-    return `<button class="icon share" data-action="${kind}" aria-pressed="${on}" aria-busy="${waiting}" title="${label}" aria-label="${label}">${icon(kind)}</button>`
+    const paused=on && !voice.video.published
+    const label=waiting?'Отменить подключение':paused?'Показ на паузе · Остановить показ':on?stop:title
+    return `<button class="icon share" data-action="${kind}" data-paused="${paused}" aria-pressed="${on}" aria-busy="${waiting}" title="${label}" aria-label="${label}">${icon(paused?'pause':kind)}</button>`
   }
   if(lastStatus!==voice.status && server && channel) {
     lastStatus=voice.status
