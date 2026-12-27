@@ -86,12 +86,63 @@ async function main() {
     await a.press('#memberQuery','Escape')
     assert.equal(await a.locator('#people .member:visible').count(),3)
 
+    stage='Вставка в середине строки, замена адресата и повторное открытие списка'
+    const options=a.locator('#mentionList [role=option]')
+    const chooseAt=async (value,pos,id)=>{
+      await draft(a).fill(value)
+      await draft(a).evaluate((el,n)=>{
+        el.setSelectionRange(n,n)
+        el.dispatchEvent(new Event('input',{bubbles:true}))
+      },pos)
+      await options.filter({hasText:'№'+id}).click()
+    }
+    const target='@Саша Ким#'+second
+    await a.setViewportSize({width:400,height:420})
+    await chooseAt('@Са здесь',3,first)
+    await a.keyboard.insertText('уже ')
+    assert.equal(await draft(a).inputValue(),'@Саша Ким#'+first+' уже здесь')
+    await chooseAt(await draft(a).inputValue(),3,second)
+    assert.equal(await draft(a).inputValue(),target+' уже здесь')
+    await chooseAt('@Са, привет!',3,second)
+    assert.equal(await draft(a).inputValue(),target+', привет!')
+    await draft(a).fill('@#'+second)
+    await options.first().waitFor()
+    assert.equal(await options.count(),1)
+    assert.ok(await a.locator('#mentionList').evaluate(el=>el.scrollWidth===el.clientWidth))
+    await draft(a).press('Escape')
+    await hidden(a.locator('#mentionList'))
+    await draft(a).press('ArrowDown')
+    await options.filter({hasText:'№'+second}).waitFor()
+    await draft(a).press('Tab')
+    assert.equal(await draft(a).inputValue(),target+' ')
+    const prefix='я'.repeat(1999-target.length)+' '
+    await draft(a).fill(prefix+'@Са')
+    await options.filter({hasText:'№'+second}).click()
+    assert.equal(await draft(a).inputValue(),prefix+target)
+    await draft(a).fill('')
+    await a.setViewportSize({width:1360,height:820})
+
+    stage='Восстановленная отметка не переходит к новому тёзке'
+    assert.deepEqual(await a.evaluate(async()=>{
+      const {mentionControls}=await import('/mentions.js')
+      const server={members:[{id:7,role:'member'}],roles:[]}
+      const users=new Map([[7,{name:'Лена'}]])
+      const box=document.createElement('textarea')
+      box.maxLength=2000
+      const control=mentionControls({draft:box,context:()=>({server,users,channel:{id:5}})})
+      document.getElementById('board').lastElementChild.remove()
+      control.restore(5,[['@лена','6']])
+      const missing=control.encode('Ждём @Лена')
+      server.members.push({id:6,role:'member'})
+      users.set(6,{name:'Новое имя'})
+      return [missing,control.encode('Ждём @Лена')]
+    }),['Ждём @Лена','Ждём <@6>'])
+
     stage='Непрочитанное без упоминания, выбор конкретного тёзки'
     await send(a,'Почта example@domain.test')
     await room(b).locator('.unread-badge').waitFor()
     assert.equal(await b.locator('.mention-badge').count(),0)
     await draft(a).fill('Привет, @саша к')
-    const options=a.locator('#mentionList [role=option]')
     await options.first().waitFor()
     assert.equal(await options.count(),2)
     await draft(a).press('ArrowDown')

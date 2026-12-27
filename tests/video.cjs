@@ -179,6 +179,13 @@ async function viewer(page) {
   await page.setViewportSize({width:480,height:270})
   await focus.locator('.video-view').click()
   assert.equal(await mini.getAttribute('aria-pressed'),'true')
+  assert.ok(await focus.locator('.video-caption').evaluate(caption=>{
+    const name=caption.firstElementChild, text=name.textContent
+    name.textContent='Ш'.repeat(32)+' · Экран'
+    const fits=caption.scrollWidth<=caption.clientWidth && name.scrollWidth>name.clientWidth
+    name.textContent=text
+    return fits
+  }),'Длинное имя не должно вытеснять информацию о видео')
   await preview(page,'viewer-mini')
   await focus.locator('.view-right').click()
   await focus.locator('.video-self[data-kind=camera]').waitFor()
@@ -205,6 +212,21 @@ async function viewer(page) {
   assert.ok((await position()).x>box.x+200)
   await page.keyboard.press('ArrowRight')
   assert.ok((await position()).x<box.x+180)
+  const centre = () => focus.locator('video').evaluate(video=>{
+    const box=video.getBoundingClientRect()
+    return (innerWidth/2-box.x)/box.width
+  })
+  const before=await centre()
+  await page.setViewportSize({width:480,height:270})
+  const resized=()=>page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>resolve())))
+  await resized()
+  assert.ok(Math.abs((await centre())-before)<.005,'Смена размера сдвинула приближённый участок')
+  await page.setViewportSize({width:1360,height:840})
+  await resized()
+  for(let i=0;i<3;i++) await page.keyboard.press('=')
+  await focus.locator('.view-plus').click()
+  assert.equal(await zoom.innerText(),'400%')
+  assert.ok(await zoom.evaluate(el=>document.activeElement===el),'На границе масштаба фокус ушёл из просмотра')
   await page.keyboard.press('0')
   assert.equal(await zoom.innerText(),'100%')
   assert.equal((await position()).x,0)
@@ -237,6 +259,22 @@ async function changeDisplay(page,viewer) {
   const swap = tile.locator('.video-switch')
   const count = await page.evaluate(()=>prompts.length)
   await preview(page,'source')
+  await tile.locator('.video-view').click()
+  await page.setViewportSize({width:320,height:200})
+  await page.locator('dialog.video-focus .video-settings').click()
+  const panel=page.locator('#dialog:has(#screenOptions)')
+  for(const [width,height] of [[320,200],[480,270]]) {
+    await page.setViewportSize({width,height})
+    assert.ok(await panel.evaluate(el=>el.clientHeight>=el.scrollHeight && el.clientWidth>=el.scrollWidth),
+      'Качество не помещается в мини-режиме '+width+'×'+height)
+  }
+  await preview(page,'quality-mini')
+  await page.keyboard.press('Escape')
+  await panel.waitFor({state:'hidden'})
+  await page.keyboard.press('Escape')
+  await page.locator('dialog.video-focus').waitFor({state:'detached'})
+  await page.setViewportSize({width:1360,height:840})
+  assert.equal(await page.evaluate(()=>prompts.length),count)
   await settings.click()
   await preview(page,'quality')
   await page.locator('#screenOptions input[value="480"]').check()
@@ -338,10 +376,19 @@ async function main() {
     await frame(b,'camera')
     await b.locator('#videos .video-view').click()
     await b.locator('dialog.video-focus[open] video').waitFor()
+    // The viewer covers the whole chat, including in the pinned window.
+    await a.fill('#composer textarea','Сообщение под видео')
+    await a.press('#composer textarea','Enter')
+    await b.bringToFront()
+    await b.locator('#messages .text').filter({hasText:'Сообщение под видео'}).waitFor()
+    const unseen=b.locator('#channels [data-action=open].selected .unread-badge')
+    await delay(550)
+    assert.ok(await unseen.isVisible(),'Полноэкранное видео не должно читать чат')
     assert.equal(await b.locator('.view-mini').count(),0)
     assert.ok(await b.locator('dialog.video-focus .view-right').isHidden())
     await b.keyboard.press('Escape')
     await b.locator('dialog.video-focus').waitFor({state:'detached'})
+    await unseen.waitFor({state:'hidden'})
     await screen(b,[720,30],[1440,120])
     await frame(a,'screen')
     await b.locator('.video-self .video-caption').filter({hasText:'320×180'}).waitFor()

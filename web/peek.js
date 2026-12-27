@@ -29,11 +29,12 @@ export function memberPreview({context,cards,avatar,paintAvatars,escape,api,refr
     close()
     if(same || !node?.isConnected) return
     const {server,channel}=context()
-    panel={node,id,mode,server:server.id,channel:channel.id,bounds:node.getBoundingClientRect()}
+    panel={node,id,mode,server:server.id,channel:channel.id}
     node.setAttribute('aria-expanded','true')
     sync(true)
   }
   function position() {
+    if(panel.node.isConnected) panel.bounds=panel.node.getBoundingClientRect()
     const {left,right,top,bottom}=panel.bounds
     const composer=document.getElementById('composer')
     const edge=!composer.hidden && innerWidth<640?composer.getBoundingClientRect().top:innerHeight
@@ -69,23 +70,38 @@ export function memberPreview({context,cards,avatar,paintAvatars,escape,api,refr
   function profile(server,m,u,own,write) {
     const r=m&&role(server,m.role)
     const tag=r?`<span class="peek-tag" data-tone="${r.id}">${dot}<span class="cut">${escape(r.name)}</span></span>`:''
-    return `<div class="card-cover">${dismiss}</div>
+    return `<div class="peek-content"><div class="card-cover">
+      ${panel.group?'<button data-back aria-label="К участникам роли">'+icon('back',17)+'</button>':''}${dismiss}</div>
       <div class="peek-body">
         <div class="peek-intro">${avatar(u.id,true)}${tag}</div>
         <strong class="peek-name" data-tone="${r?.id||''}" dir="auto">${escape(u.name)}</strong>
         <small>${m?cards.statusLabel(u):'Покинул сервер'} · №${u.id}</small>
-        ${u.bio?`<p dir="auto">${escape(u.bio)}</p>`:''}
+        ${u.bio?`<p dir="auto">${escape(u.bio)}</p>`:''}</div></div>
         <div class="peek-tools">${own?`<button data-action="profile">${icon('pencil',16)}Изменить профиль</button>`:
           (m&&write?`<button data-action="mention" data-id="${u.id}">${icon('mention',17)}Упомянуть</button>`:'')+
           (m?.canAssign?`<button data-assign>${icon('shield',16)}Роль</button>`:'')+
           (m?`<button data-action="member" data-id="${u.id}" title="Профиль и действия" aria-label="Профиль и действия">${icon('right',18)}</button>`:'')}
-        </div></div>`
+        </div>`
   }
   function sync(force=false) {
-    if(!panel || panel.saving) return
+    if(!panel) return
     const {state,server,channel,rights,users}=context()
     const {id,mode}=panel
     if(panel.server!==server?.id || panel.channel!==channel?.id) return close()
+    // A rename or reaction can replace the source row while the card is open.
+    if(!panel.node.isConnected) {
+      const source=panel.node
+      const message=source.closest('[data-message]')
+      const root=message?document.querySelector('#messages [data-message="'+message.dataset.message+'"]'):document
+      const selector=source.matches('.mention')?'.mention':source.matches('.author-face')?'.author-face':
+        source.matches('.listener')?'.listener':source.matches('.member')?'.member':'.meta [data-action=member]'
+      const next=root && [...root.querySelectorAll(selector)].find(el=>el.dataset.id===source.dataset.id)
+      if(!next) return close()
+      panel.node=next
+      next.setAttribute('aria-expanded','true')
+      position()
+    }
+    if(panel.saving) return
     const group=mode==='group' && role(server,id)
     const u=users.get(id),m=server.members.find(p=>p.id===id)
     if(mode==='group'?!group:!u || (mode==='assign' && !m?.canAssign)) return close()
@@ -94,6 +110,8 @@ export function memberPreview({context,cards,avatar,paintAvatars,escape,api,refr
       [mode,m,info(u),server.roles,rights.write])
     if(!force && stamp===next) return
     if(!force && mode==='assign') panel.choice=null
+    const active=!force && box.contains(document.activeElement) && document.activeElement
+    const scroll=!force && box.querySelector('.peek-content,.peek-list')?.scrollTop
     stamp=next
     box.dataset.view=mode
     box.setAttribute('aria-label',group?group.name:u.name)
@@ -106,10 +124,13 @@ export function memberPreview({context,cards,avatar,paintAvatars,escape,api,refr
     paintAvatars(box)
     box.hidden=false
     position()
-    if(force) {
-      const first=box.querySelector('[aria-pressed=true],[data-approve],.peek-tools button,.peek-list button[data-person]')||box.querySelector('button')
+    if(scroll) box.querySelector('.peek-content,.peek-list').scrollTop=scroll
+    if(force || active) {
+      const previous=active && [...box.querySelectorAll('button')].find(b=>
+        ['person','pick','action','assign','close','back'].some(k=>k in active.dataset && active.dataset[k]===b.dataset[k]))
+      const first=previous||box.querySelector('[aria-pressed=true],[data-approve],.peek-tools button,.peek-list button[data-person]')||box.querySelector('button')
       first.focus({preventScroll:true})
-      if(mode==='assign') first.scrollIntoView({block:'nearest'})
+      if(mode!=='profile') first.scrollIntoView({block:'nearest'})
     }
   }
   async function pick(value,confirmed) {
@@ -140,14 +161,21 @@ export function memberPreview({context,cards,avatar,paintAvatars,escape,api,refr
     const d=b.dataset
     if('close' in d) return close(true)
     if(panel.saving) return
-    if(d.action) {close();return action(b).catch(e=>notify(e.message))}
+    if(d.action) {close(true);return action(b).catch(e=>notify(e.message))}
     if(d.pick) return pick(d.pick,false)
     if('approve' in d) return pick(panel.choice,true)
     if('back' in d) {
       if(panel.choice) panel.choice=null
+      else if(panel.mode==='profile' && panel.group) {
+        const person=panel.id
+        panel.id=panel.group
+        panel.mode='group'
+        sync(true)
+        return box.querySelector('[data-person="'+person+'"]')?.focus()
+      }
       else panel.mode='profile'
     } else if('assign' in d) panel.mode='assign'
-    else if(d.person) {panel.id=Number(d.person);panel.mode='profile'}
+    else if(d.person) {panel.group=panel.id;panel.id=Number(d.person);panel.mode='profile'}
     sync(true)
   })
   box.addEventListener('keydown',e=>{
@@ -167,7 +195,11 @@ export function memberPreview({context,cards,avatar,paintAvatars,escape,api,refr
   document.addEventListener('focusin',e=>{
     if(panel && !box.contains(e.target) && !panel.node.contains(e.target)) close()
   })
-  document.addEventListener('scroll',e=>{if(panel && !box.contains(e.target)) close()},true)
-  window.addEventListener('resize',()=>close())
+  document.addEventListener('scroll',e=>{if(panel && e.target.contains(panel.node)) close()},true)
+  window.addEventListener('resize',()=>{
+    if(!panel) return
+    if(!panel.node.getClientRects().length) close()
+    else position()
+  })
   return {open,close,sync}
 }

@@ -181,9 +181,21 @@ async function scenario(browser) {
   await a.selectOption('#edit select[name=status]','dnd')
   await a.locator('#edit .art-picker input').setInputFiles({name:'moon.gif',mimeType:'image/gif',buffer:moon()})
   await art(a,'#edit .art-picker','gif')
+  stage='Аватар сохраняется вместе с черновиком профиля'
+  await a.click('#edit [data-action=userAvatar]')
+  await a.press('#avatarFile','Escape')
+  await hidden(a.locator('#profileAvatar'))
+  await a.click('#edit [data-action=userAvatar]')
+  await a.locator('#avatarFile').setInputFiles({name:'pic.png',mimeType:'image/png',buffer:await landscape(a)})
+  await a.locator('#edit .portrait-row img').waitFor()
+  assert.equal(await a.inputValue('#edit input[name=name]'),name)
+  assert.equal(await a.inputValue('#edit textarea[name=bio]'),bio)
+  assert.equal(await a.inputValue('#edit select[name=status]'),'dnd')
+  await art(a,'#edit .art-picker','gif')
   await snapshot(a,'editor')
   await submit(a)
   await member(b,name).locator('.avatar i.dnd').waitFor()
+  assert.equal(await member(b,name).locator('.avatar img').evaluate(async img=>{await img.decode();return img.naturalWidth}),96)
   await a.reload()
   await a.locator('#profile .bio').getByText('Не беспокоить',{exact:true}).waitFor()
   await profile(a)
@@ -252,6 +264,29 @@ async function scenario(browser) {
   await b.reload()
   await art(b,'#server .cover','jpeg')
   await painted(b,'#people .group[data-role='+role+'] .member-name',custom)
+
+  stage='Карточка остаётся доступной при переименовании и длинном описании'
+  await a.setViewportSize({width:400,height:420})
+  const author=a.locator('#messages .message:not(.own) .meta [data-action=member]').first()
+  await author.click()
+  await a.locator('#peek [data-assign]').focus()
+  await profile(b)
+  await b.fill('#edit input[name=name]','Марк Серов')
+  await b.fill('#edit textarea[name=bio]','Редактор вечернего эфира. '.repeat(6))
+  await submit(b)
+  await a.locator('#peek .peek-name').filter({hasText:'Марк Серов'}).waitFor()
+  assert.ok(await a.locator('#peek [data-assign]:focus').count())
+  assert.ok(await a.locator('#peek .peek-tools').evaluate(el=>{
+    const box=document.querySelector('#peek')
+    return el.getBoundingClientRect().bottom<=box.getBoundingClientRect().bottom &&
+      box.getBoundingClientRect().bottom<=document.querySelector('#composer').getBoundingClientRect().top &&
+      box.scrollWidth<=box.clientWidth
+  }))
+  await a.click('#peek [data-action=member]')
+  await a.locator('#dialog .member-card').waitFor()
+  await a.keyboard.press('Escape')
+  await hidden(a.locator('#dialog'))
+  assert.ok(await author.evaluate(el=>document.activeElement===el))
   assert.deepEqual(errors,[])
 }
 

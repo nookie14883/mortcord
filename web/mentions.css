@@ -1,7 +1,7 @@
 /* Выбор адресата остаётся у поля ввода и не перекрывает набранный текст. */
 #mentionList {
   position:absolute;z-index:3;bottom:100%;left:max(var(--gutter),50% - 530px + var(--gutter));
-  width:min(440px,100% - 2 * var(--gutter));max-height:min(310px,42dvh);
+  width:min(440px,100% - 2 * var(--gutter));max-height:min(310px,42dvh,max(54px,100dvh - 100% - 8px));
   overflow:auto;overscroll-behavior:contain;padding:5px;border:1px solid var(--line);
   background:var(--panel);box-shadow:0 12px 32px #09072033;border-radius:15px;
 }
@@ -11,7 +11,10 @@
 }
 #mentionList [aria-selected=true] {background:var(--active);color:var(--fg)}
 #mentionList [role=option]:hover {box-shadow:inset 0 0 0 1px var(--accent)}
-#mentionList small {margin-left:auto;max-width:45%;flex:none;color:var(--muted);font:12px var(--body)}
+#mentionList small {
+  display:flex;gap:4px;white-space:nowrap;margin-left:auto;max-width:48%;flex:none;
+  color:var(--muted);font:12px var(--body);font-variant-numeric:tabular-nums;
+}
 #mentionList :is(.avatar,.mention-role) {width:30px;height:30px;font-size:13px;flex:none}
 .mention-role {display:grid;place-items:center;background:var(--tint);color:var(--accent);border-radius:9px}
 .mention {

@@ -57,7 +57,7 @@ export function viewerControls(dialog, tile, voice, move, pin) {
   }
 
   const steps = [1,1.25,1.5,2,2.5,3,4];
-  let step = 0, x = 0, y = 0, drag, timer;
+  let step = 0, x = 0, y = 0, drag, timer, fittedWidth, fittedHeight;
   const remote = !root.classList.contains('video-self');
   let sample, statsTimer, fps;
   function measure() {
@@ -87,12 +87,19 @@ export function viewerControls(dialog, tile, voice, move, pin) {
   function position() {
     const w = view.clientWidth, h = view.clientHeight;
     const vw = video.videoWidth || w, vh = video.videoHeight || h;
-    if (!vw || !vh) return;
+    if (!w || !h || !vw || !vh) return;
+    // Keep the same point at the centre when pinning or resizing a zoomed stream.
+    const fit = Math.min(w/vw,h/vh);
+    if (fittedWidth && fittedHeight) {
+      x *= vw*fit/fittedWidth;
+      y *= vh*fit/fittedHeight;
+    }
+    fittedWidth = vw*fit;
+    fittedHeight = vh*fit;
     // Clamp to the actual picture, excluding the letterbox bars.
-    const scale = Math.min(w/vw,h/vh)*steps[step];
     const clamp = (v,limit)=>Math.sign(v)*Math.max(0,Math.min(Math.abs(v),limit/2));
-    x = clamp(x,vw*scale-w);
-    y = clamp(y,vh*scale-h);
+    x = clamp(x,fittedWidth*steps[step]-w);
+    y = clamp(y,fittedHeight*steps[step]-h);
     video.style.translate = x+'px '+y+'px';
     video.style.scale = steps[step];
   }
@@ -109,6 +116,9 @@ export function viewerControls(dialog, tile, voice, move, pin) {
     y = py-(py-y)*ratio;
     step = level;
     view.classList.toggle('zoomed',!!step);
+    // Disabling the focused button would send subsequent keys to the chat.
+    if ((!step && document.activeElement===minus) ||
+        (step===steps.length-1 && document.activeElement===plus)) reset.focus({preventScroll:true});
     minus.disabled = !step;
     plus.disabled = step===steps.length-1;
     reset.textContent = Math.round(steps[step]*100)+'%';

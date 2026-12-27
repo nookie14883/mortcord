@@ -4,12 +4,13 @@ import {icon} from './icons.js'
 const token=/<@([1-9]\d{0,15}|&(?:owner|admin|moderator|member|guest|none|r[1-9]\d{0,15}))>/g
 const lower=s=>s.toLocaleLowerCase('ru')
 const boundary=/[\s([{"'«.,:;!?—]/
+const continues=ch=>/[\p{L}\p{N}_#]/u.test(ch||'')
 const personal=(id,me,role)=>me!=null && (id===String(me)||id==='&'+role)
 
 export function directory(server,users) {
   const people=server.members.map(m=>({
     id:String(m.id),name:users.get(m.id).name,
-    hint:(server.roles.find(r=>r.id===m.role)?.name||'Участник')+' · №'+m.id
+    hint:server.roles.find(r=>r.id===m.role)?.name||'Участник'
   }))
   const roles=server.roles.map(r=>({
     id:'&'+r.id,name:r.name,hint:'Роль · '+server.members.filter(m=>m.role===r.id).length
@@ -53,7 +54,7 @@ export function mentionControls({draft,context,avatar,paintAvatars,escape,notify
   document.querySelector('#board').append(list)
   draft.setAttribute('aria-autocomplete','list')
   draft.setAttribute('aria-controls',list.id)
-  let options=[],index=0,from=0
+  let options=[],index=0,from=0,caret=0
   // Закрепляем выбор в черновике, даже если участника переименовали до отправки.
   const selected=new Map()
   function close() {
@@ -80,28 +81,47 @@ export function mentionControls({draft,context,avatar,paintAvatars,escape,notify
     const query=lower(draft.value.slice(start+1,pos))
     if(query.length>96 || query.includes('\n')) return close()
     const rank=e=>Number(!e.folded.startsWith(query))*2+Number(e.id===String(state.me))
-    options=[...directory(server,users).values()].filter(e=>e.folded.includes(query))
+    options=[...directory(server,users).values()].filter(e=>e.folded.includes(query) ||
+      (!e.id.startsWith('&') && (query==='#'+e.id || query==='№'+e.id)))
       .sort((a,b)=>rank(a)-rank(b))
     if(!options.length) return close()
     from=start
+    caret=pos
     index=0
     list.innerHTML=options.map((entry,i)=>{
       const group=entry.id.startsWith('&')
       const face=group?`<span class="mention-role">${icon('shield',17)}</span>`:avatar(Number(entry.id))
-      return `<div id="mention-${i}" role="option" aria-selected="false" data-index="${i}">
-        ${face}<span class="cut">${escape(entry.name)}</span><small class="cut">${escape(entry.hint)}</small></div>`
+      const number=group?'':' · №'+entry.id
+      return `<div id="mention-${i}" role="option" aria-selected="false" data-index="${i}"
+        title="${escape(entry.name+' · '+entry.hint+number)}">
+        ${face}<span class="cut">${escape(entry.name)}</span>
+        <small><span class="cut">${escape(entry.hint)}</span>${number}</small></div>`
     }).join('')
     paintAvatars(list)
     list.hidden=false
     highlight(0)
   }
   function insert(entry,start) {
-    const {channel}=context()
-    const end=draft.selectionEnd
-    const space=start && !/\s/.test(draft.value[start-1]) && start===draft.selectionStart?' ':''
-    const text=space+entry.label+(draft.value[end]===' '?'':' ')
-    if(draft.value.length+text.length-(end-start)>draft.maxLength) return notify('Недостаточно места для упоминания.')
+    const {channel,rights}=context()
+    if(!channel || !rights?.write) return close()
+    const value=draft.value
+    let end=draft.selectionEnd
+    if(!list.hidden) {
+      if(draft.selectionStart!==caret || end!==caret || value[start]!=='@') return close()
+      // Editing an existing mention in the middle must replace its suffix too.
+      const tail=lower(value.slice(start,start+160))
+      for(const row of options) {
+        const label=lower(row.label)
+        if(tail.startsWith(label) && !continues(value[start+label.length])) end=Math.max(end,start+label.length)
+      }
+    }
+    const space=start && !boundary.test(value[start-1]) && start===draft.selectionStart?' ':''
+    let text=space+entry.label
+    const spare=draft.maxLength-value.length-text.length+(end-start)
+    if(spare<0 || (!spare && continues(value[end]))) return notify('Недостаточно места для упоминания.')
+    if(spare && !/[\s.,:;!?)}\]»]/.test(value[end]||'')) text+=' '
     draft.setRangeText(text,start,end,'end')
+    if(value[end]===' ') draft.setSelectionRange(draft.selectionEnd+1,draft.selectionEnd+1)
     if(!selected.has(channel.id)) selected.set(channel.id,new Map())
     selected.get(channel.id).set(lower(entry.label),entry.id)
     draft.focus()
@@ -118,14 +138,16 @@ export function mentionControls({draft,context,avatar,paintAvatars,escape,notify
     const {server,users,channel}=context()
     const entries=directory(server,users)
     const labels=new Map([...entries.values()].map(e=>[lower(e.label),e.id]))
-    for(const [label,id] of selected.get(channel.id)||[]) if(entries.has(id)) labels.set(label,id)
+    // A stored recipient who left must not silently redirect to a namesake.
+    for(const [label,id] of selected.get(channel.id)||[]) labels.set(label,entries.has(id)?id:null)
     const order=[...labels.keys()].sort((a,b)=>b.length-a.length)
     const folded=lower(value)
     let result='',last=0
     for(let i=0;i<value.length;i++) {
       if(value[i]!=='@'||i && !boundary.test(value[i-1])) continue
-      const label=order.find(name=>folded.startsWith(name,i) && !/[\p{L}\p{N}_#]/u.test(value[i+name.length]||''))
+      const label=order.find(name=>folded.startsWith(name,i) && !continues(value[i+name.length]))
       if(!label) continue
+      if(!labels.get(label)) {i+=label.length-1;continue}
       result+=value.slice(last,i)+'<@'+labels.get(label)+'>'
       last=i+label.length
       i=last-1
@@ -141,7 +163,18 @@ export function mentionControls({draft,context,avatar,paintAvatars,escape,notify
   draft.addEventListener('click',suggest)
   draft.addEventListener('blur',close)
   draft.addEventListener('keydown',e=>{
-    if(list.hidden || e.isComposing) return
+    if(e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return
+    if(list.hidden && !e.shiftKey && draft.selectionStart===draft.value.length &&
+      (e.key==='ArrowDown' || e.key==='ArrowUp')) {
+      suggest()
+      if(list.hidden) return
+      if(e.key==='ArrowUp') highlight(-1)
+      e.preventDefault()
+      e.stopPropagation()
+      return
+    }
+    if(list.hidden) return
+    if(e.shiftKey && (e.key==='ArrowUp' || e.key==='ArrowDown')) return close()
     if(e.key==='ArrowDown'||e.key==='ArrowUp') highlight(index+(e.key==='ArrowDown'?1:-1))
     else if(e.key==='Escape') close()
     else if((e.key==='Enter'||e.key==='Tab')&&!e.shiftKey) insert(options[index],from)
@@ -177,7 +210,7 @@ function total(rows) {
   return {unread,mentions}
 }
 
-export function readReceipts({feed,dialog,context,renderNav,storage}) {
+export function readReceipts({feed,context,renderNav,storage}) {
   const channels=new Map(),servers=new Map()
   let book={},slot,timer,watching,blurred=false
   function save() {
@@ -235,7 +268,7 @@ export function readReceipts({feed,dialog,context,renderNav,storage}) {
   function reading() {
     const {channel}=context()
     return channels.get(channel?.id)?.unread && !blurred && document.hasFocus() && !document.hidden &&
-      !dialog.open && !feed.closest('main').inert && document.querySelector('#search').hidden &&
+      !document.querySelector('dialog[open]') && !feed.closest('main').inert && document.querySelector('#search').hidden &&
       feed.clientHeight>0 && feed.scrollHeight-feed.scrollTop-feed.clientHeight<8
   }
   function check() {
@@ -262,7 +295,9 @@ export function readReceipts({feed,dialog,context,renderNav,storage}) {
   window.addEventListener('focus',()=>{blurred=false;check()})
   window.addEventListener('blur',()=>{blurred=true;check()})
   window.addEventListener('visibilitychange',check)
-  dialog.addEventListener('close',check)
+  // The expanded player owns a separate dialog. Its tile moves back into
+  // the chat on close, so check the final scroll position on the next frame.
+  document.addEventListener('close',()=>requestAnimationFrame(check),true)
   const channel=id=>channels.get(id)||empty
   const server=id=>servers.get(id)||empty
   function markRead(id,all) {

@@ -5,7 +5,10 @@
   color:var(--fg);background:var(--panel);border:1px solid var(--line);border-radius:18px;
   box-shadow:0 12px 40px #09082046,0 2px 6px #08071823;
 }
+#peek:not([hidden]) {display:flex;flex-direction:column;overflow:hidden}
+#peek .peek-content,#peek .peek-list,#peek .grant {overflow:auto;overscroll-behavior:contain}
 #peek .card-cover {border-radius:0;aspect-ratio:3.2}
+#peek .card-cover [data-back] {margin-right:auto;background:#100c26a6;color:#fff}
 #peek .peek-close,#peek [data-back] {width:27px;height:27px;flex:none;border-radius:50%;color:var(--soft)}
 #peek .card-cover .peek-close {background:#100c26a6;color:#fff}
 #peek .card-cover .peek-close:hover {background:#100c26}
@@ -19,12 +22,12 @@
 .peek-name {display:block;font-size:18px;line-height:1.28;overflow-wrap:anywhere}
 .peek-body small,#peek .grant small {color:var(--muted);font-size:12.5px}
 #peek p {margin:11px 0 0;white-space:pre-wrap;overflow-wrap:anywhere;font-size:14px;color:var(--soft);line-height:1.5}
-.peek-tools:not(:empty) {display:flex;gap:6px;margin-top:15px}
+.peek-tools:not(:empty) {display:flex;flex:none;gap:6px;padding:10px 16px 14px;border-top:1px solid var(--line)}
 .peek-tools button {flex:auto;height:36px;font-size:13px;font-weight:600;background:var(--field);gap:5px}
 .peek-tools button:first-child {background:var(--active);color:var(--accent)}
 .peek-tools button:hover {color:var(--accent-ink);background:var(--accent)}
 .peek-tools [data-action=member] {width:34px;flex:none}
-#peek header {display:flex;align-items:center;gap:8px;margin:0 8px;padding:10px 0;border-bottom:1px solid var(--line)}
+#peek header {display:flex;flex:none;align-items:center;gap:8px;margin:0 8px;padding:10px 0;border-bottom:1px solid var(--line)}
 #peek header strong {flex:1;font-size:14px;margin-left:6px}
 .peek-list {padding:6px}
 .peek-list p {padding:0 10px 10px}
@@ -55,6 +58,10 @@
 .portrait-row [data-action=userAvatar] svg {position:absolute;top:-2px;right:-3px;background:var(--field);color:var(--fg);padding:5px;width:25px;height:25px;border:2px solid var(--panel);border-radius:50%}
 .copy-id,.profile-tools button {color:var(--muted);font-size:13px;padding:6px 8px;gap:7px}
 .copy-id {font:12px Consolas,monospace}
+#profileAvatar {display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:6px 12px;margin:0 0 14px}
+#profileAvatar #avatarFile {padding:6px}
+#profileAvatar button {font-size:13px;padding:8px}
+#profileAvatar small {grid-column:1/-1;color:var(--muted);font-size:12px}
 .profile-tools {display:flex;justify-content:space-between;margin-top:12px}
 .name-status {display:grid;grid-template-columns:1fr minmax(150px,43%);gap:10px;margin-bottom:12px}
 .name-status label {min-width:0}

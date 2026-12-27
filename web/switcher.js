@@ -25,6 +25,12 @@ export function channelSwitcher({context,dialog,modal,escape,mentions,go,hasDraf
       <label>${icon('search',18)}<input id="switchQuery" autofocus type="text" autocomplete="off" spellcheck="false"
         placeholder="Чат или сервер" aria-label="Чат или сервер" role="combobox" aria-autocomplete="list"
         aria-controls="switchList" aria-expanded="true"></label>
+      <div id="switchFilters" role="group" aria-label="Фильтры чатов" hidden>
+        <button type="button" data-filter="all">Все</button>
+        <button type="button" data-filter="unread" title="Чаты с непрочитанными сообщениями">Новые <span></span></button>
+        <button type="button" data-filter="mentions" title="Чаты с упоминаниями вас или вашей роли">${icon('mention',15)}<span></span></button>
+        <button type="button" data-filter="drafts" title="Чаты с черновиками">${icon('pencil',14)}Черновики <span></span></button>
+      </div>
       <div id="switchList" role="listbox" aria-label="Текстовые чаты"></div>
       <div id="switchEmpty" role="status" hidden>Чатов не найдено</div>
       <footer aria-hidden="true"><kbd>↑</kbd><kbd>↓</kbd> Выбрать <kbd>Enter</kbd> Открыть <kbd>Esc</kbd> Закрыть</footer>
@@ -32,8 +38,22 @@ export function channelSwitcher({context,dialog,modal,escape,mentions,go,hasDraf
     const input=dialog.querySelector('#switchQuery')
     const list=dialog.querySelector('#switchList')
     const empty=dialog.querySelector('#switchEmpty')
+    const filters=dialog.querySelector('#switchFilters')
     const avatars=new Map()
     let active,previous
+    let scope='all'
+    function updateFilters(totals) {
+      filters.hidden=scope==='all' && !totals.unread && !totals.mentions && !totals.drafts
+      for(const button of filters.children) {
+        const key=button.dataset.filter
+        button.setAttribute('aria-pressed',String(key===scope))
+        if(key==='all')continue
+        const count=totals[key]
+        button.querySelector('span').textContent=count>99?'99+':count
+        button.setAttribute('aria-label',button.title+' · '+count)
+        button.disabled=!count && key!==scope
+      }
+    }
     function highlight(row) {
       active?.setAttribute('aria-selected','false')
       active=row
@@ -47,6 +67,7 @@ export function channelSwitcher({context,dialog,modal,escape,mentions,go,hasDraf
       const {state,channel}=context()
       const q=fold(input.value), words=q.split(' ')
       const rows=[]
+      const totals={unread:0,mentions:0,drafts:0}
       const names=new Set(),duplicates=new Set()
       for(const s of state.servers) {
         if(avatars.get(s.id)!==s.avatar) {
@@ -58,17 +79,24 @@ export function channelSwitcher({context,dialog,modal,escape,mentions,go,hasDraf
         names.add(name)
         for(const c of s.channels) {
           if(c.kind!=='text')continue
+          const count=mentions.channel(c.id), draft=hasDraft(c.id)
+          if(count.unread)totals.unread++
+          if(count.mentions)totals.mentions++
+          if(draft)totals.drafts++
+          if(scope==='drafts' && !draft)continue
+          if((scope==='unread'||scope==='mentions') && !count[scope])continue
           const score=match(q,words,fold(c.name),name)
           if(score<0)continue
-          const count=mentions.channel(c.id)
           const priority=count.mentions?0:count.unread?1:2
           const index=recent.indexOf(c.id)
           const age=index>0?index:recent.length+(c.id===channel.id?1:0)
-          rows.push({s,c,name,score,priority,age,count})
+          rows.push({s,c,name,score,priority,age,count,draft})
         }
       }
       rows.sort((a,b)=>a.score-b.score||a.priority-b.priority||a.age-b.age)
-      const html=rows.map(({s,c,name,count})=>{
+      updateFilters(totals)
+      empty.textContent=q?'Чатов не найдено':({unread:'Всё прочитано',mentions:'Нет новых упоминаний',drafts:'Нет черновиков'})[scope]||'Чатов не найдено'
+      const html=rows.map(({s,c,name,count,draft})=>{
         const server=escape(s.name)+(duplicates.has(name)?' · №'+s.id:'')
         const face=s.avatar?'<img loading="lazy" decoding="async" alt="">':escape(Array.from(s.name)[0].toUpperCase())
         return `<button type="button" id="switch-${c.id}" data-channel="${c.id}" data-server="${s.id}"
@@ -76,7 +104,7 @@ export function channelSwitcher({context,dialog,modal,escape,mentions,go,hasDraf
           <span class="switch-face" aria-hidden="true">${face}</span>
           <span class="switch-name"><strong>${icon(c.private?'lock':'hash',15)}<span class="cut">${escape(c.name)}</span></strong>
           <small class="cut">${server}</small></span>
-          ${hasDraft(c.id)?`<span class="switch-draft" role="img" aria-label="Черновик" title="Черновик">${icon('pencil',15)}</span>`:''}
+          ${draft?`<span class="switch-draft" role="img" aria-label="Черновик" title="Черновик">${icon('pencil',15)}</span>`:''}
           ${mentions.badge(count)}
           ${c.id===channel.id?'<small>Открыт</small>':''}
         </button>`
@@ -105,7 +133,7 @@ export function channelSwitcher({context,dialog,modal,escape,mentions,go,hasDraf
     }
     function key(e) {
       if(e.isComposing || !input.isConnected)return
-      if((e.ctrlKey||e.metaKey)&&e.code==='KeyJ')input.select()
+      if((e.ctrlKey||e.metaKey)&&e.code==='KeyJ') {input.focus();input.select()}
       else if(e.key==='Escape')dialog.close()
       else if(e.target!==input)return
       else if(e.key==='Enter')choose(active)
@@ -116,6 +144,13 @@ export function channelSwitcher({context,dialog,modal,escape,mentions,go,hasDraf
       e.stopPropagation()
     }
     input.oninput=()=>render(true)
+    filters.onclick=e=>{
+      const button=e.target.closest('button')
+      if(!button || button.disabled)return
+      scope=button.dataset.filter
+      render(true)
+      input.focus({preventScroll:true})
+    }
     list.onclick=e=>choose(e.target.closest('[role=option]'))
     dialog.addEventListener('keydown',key)
     function cleanup() {

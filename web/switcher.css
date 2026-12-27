@@ -3,6 +3,17 @@
 }
 #dialog:has(#switcher) header {margin:0 2px 10px 6px}
 #dialog:has(#switcher) h2 {font-size:19px}
+#dialog[open]:has(#switcher),#switcher {display:flex;flex-direction:column;min-height:0}
+#switcher label,#switcher footer,#switchFilters {flex:none}
+#switchFilters {display:flex;gap:3px;margin:2px 3px 11px}
+#switchFilters button {
+  border-radius:9px;min-height:31px;gap:5px;padding:4px 9px;
+  font-size:13px;font-weight:600;color:var(--soft);white-space:nowrap;
+}
+#switchFilters span {font-size:12px;font-variant-numeric:tabular-nums;color:var(--muted)}
+#switchFilters button[aria-pressed=true] {background:var(--active);color:var(--accent)}
+#switchFilters button[aria-pressed=true] span {color:inherit}
+#switchFilters button:disabled {color:var(--muted);background:none;opacity:.65}
 #switcher label {position:relative;display:flex;align-items:center;margin:0 3px 8px}
 #switcher label svg {position:absolute;left:13px;color:var(--muted);pointer-events:none}
 #switcher label:focus-within svg {color:var(--accent)}
@@ -39,4 +50,8 @@
   #switchList {max-height:clamp(106px,94dvh - 135px,326px)}
   #switchList [role=option] {padding:6px 8px;gap:8px}
   #switcher footer {display:none}
+}
+@media(max-width:440px) {
+  #switchFilters button {gap:3px;padding:4px 6px;font-size:12px}
+  #switchFilters [data-filter=drafts] svg {display:none}
 }

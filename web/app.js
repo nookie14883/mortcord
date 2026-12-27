@@ -51,7 +51,7 @@ const mentionInput=mentionControls({draft,context,avatar,paintAvatars,escape,not
 const peek=memberPreview({context,cards,avatar,paintAvatars,escape,api,refresh,notify,action})
 const chat=chatControls({context,draft,feed,escape,notify,api,refresh,syncDraft,onReply:()=>drafts.edited()})
 const drafts=createDrafts({draft,context,chat,mentionInput,notify})
-const mentions=readReceipts({feed,dialog,context,renderNav,storage})
+const mentions=readReceipts({feed,context,renderNav,storage})
 const switcher=channelSwitcher({context,dialog,modal,escape,mentions,go:goToChat,hasDraft:drafts.has})
 const links=invitationsUI({context,dialog,modal,api,refresh,notify,escape})
 const manage=management({context,dialog,modal,api,refresh,notify,escape,action,mentions,
@@ -554,7 +554,7 @@ function render() {
     if(dialog.querySelector('.file-view')) dialog.close()
     drafts.flush()
     mentionInput.close()
-    draft.value=drafts.text(channelId)
+    drafts.switchTo(old,channelId)
     collapsed.delete(channel.section)
     search.value=''
     $('#search').hidden=true
@@ -567,6 +567,10 @@ function render() {
   switcher.sync()
   renderNav()
   renderMessages(old!==channelId)
+  if(old!==channelId) {
+    $('.server-tile.current')?.scrollIntoView({block:'nearest'})
+    $('#channels [data-action=open].selected')?.scrollIntoView({block:'nearest'})
+  }
   roles.sync()
 }
 async function refresh() {

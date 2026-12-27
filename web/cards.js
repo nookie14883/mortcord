@@ -1,6 +1,7 @@
 // Профиль, статус и оформление.
 import {icon} from './icons.js'
 import {bannerFile} from './banner.js'
+import {prepareAvatar} from './profile.js'
 
 const labels={online:'В сети',away:'Нет на месте',dnd:'Не беспокоить',offline:'Не в сети'}
 export const statusOf=u=>!u.online?'offline':u.status==='away'||u.status==='dnd'?u.status:'online'
@@ -75,7 +76,8 @@ export function profileCards({context,dialog,modal,escape,avatar,api,notify,reso
     const remove=area.querySelector('.erase'),choose=area.querySelector('.choose'),input=area.querySelector('input')
     const error=form.querySelector('#error')
     function loading(value) {
-      choose.disabled=remove.disabled=form.querySelector('.primary').disabled=value
+      choose.disabled=remove.disabled=value
+      form.querySelector('.primary').disabled=value || !!form.avatarBusy
       form.artBusy=value
     }
     function set(data) {
@@ -106,18 +108,68 @@ export function profileCards({context,dialog,modal,escape,avatar,api,notify,reso
       finally {loading(false)}
     }
   }
+  // Keep the entire profile draft in this form while choosing a new avatar.
+  function bindAvatar(form,u) {
+    const toggle=form.querySelector('[data-action=userAvatar]')
+    const panel=form.querySelector('#profileAvatar')
+    const input=panel.querySelector('input'), clear=panel.querySelector('button')
+    const face=toggle.querySelector('.avatar'), error=form.querySelector('#error')
+    function show(open) {
+      panel.hidden=!open
+      toggle.setAttribute('aria-expanded',String(open))
+      if(open) input.focus()
+      else toggle.focus()
+    }
+    toggle.onclick=e=>{e.stopPropagation();show(panel.hidden)}
+    panel.onkeydown=e=>{
+      if(e.key==='Escape') { e.preventDefault();e.stopPropagation();show(false) }
+    }
+    function preview(data) {
+      form.thumbnail=data
+      // Snapshot refreshes must not overwrite this unsaved preview.
+      delete face.dataset.userId
+      const picture=document.createElement(data?'img':'b')
+      if(data) {picture.alt='';picture.src='data:image/jpeg;base64,'+data}
+      else picture.textContent=Array.from(form.elements.name.value.trim()||u.name)[0].toLocaleUpperCase()
+      face.querySelector('b,img').replaceWith(picture)
+      input.value=''
+      error.textContent=''
+      show(false)
+    }
+    clear.onclick=e=>{e.stopPropagation();preview('')}
+    input.onchange=async()=>{
+      const file=input.files[0]
+      if(!file) return
+      const save=form.querySelector('.primary')
+      form.avatarBusy=input.disabled=clear.disabled=save.disabled=true
+      try {
+        const data=await prepareAvatar(file,true)
+        if(form.isConnected) preview(data)
+      } catch(e) {input.value='';error.textContent=e.message}
+      finally {
+        form.avatarBusy=input.disabled=clear.disabled=false
+        save.disabled=!!form.artBusy
+      }
+    }
+  }
   function edit() {
     const {state,users,profile,client}=context()
     const u=users.get(state.me)
     const status=preferred()
     modal('Мой профиль',picker+`<div class="portrait-row">
-      <button type="button" data-action="userAvatar" title="Изменить аватар">${avatar(u.id,true)}${icon('pencil',14)}</button>
+      <button type="button" data-action="userAvatar" aria-label="Изменить аватар" aria-expanded="false" aria-controls="profileAvatar" title="Изменить аватар">${avatar(u.id,true)}${icon('pencil',14)}</button>
       <button type="button" data-action="copyId" title="Скопировать ID" class="copy-id">ID · ${profile.id.toUpperCase().match(/.{1,4}/g).join(' ')}${icon('copy',14)}</button></div>
+      <div id="profileAvatar" hidden>
+        <input type="file" id="avatarFile" aria-label="Выбрать аватар" accept="image/jpeg,image/png,image/webp">
+        <button type="button" class="danger" data-action="clearAvatar">Убрать</button>
+        <small>PNG, JPEG или WebP до 8 МБ. Аватар виден на всех серверах.</small>
+      </div>
       <div class="name-status"><label>Ник<input required maxlength="32" name="name" autocomplete="off" value="${escape(u.name)}"></label>
       <label>Статус<select name="status">${statuses.map(s=>`<option value="${s}" ${s===status?'selected':''}>${labels[s]}</option>`).join('')}</select></label></div>
       <label>О себе<textarea rows="2" name="bio" maxlength="180" placeholder="Чем увлекаетесь?">${escape(u.bio||'')}</textarea></label>`,'profile')
     bind('user',u)
     const form=dialog.querySelector('form')
+    bindAvatar(form,u)
     form.elements.status.onchange=()=>{
       const dot=form.querySelector('.avatar i')
       dot.className=form.elements.status.value
@@ -151,9 +203,10 @@ export function profileCards({context,dialog,modal,escape,avatar,api,notify,reso
     const {users,state,voice}=context()
     const u=users.get(state.me)
     const bio=data.get('bio').trim(),status=data.get('status')
-    const art=checked(form)
-    if(bio!==(u.bio||'') || art!==form.original) await api('profile_save',bio,art)
+    if(form.avatarBusy) throw new Error('Дождитесь загрузки аватара.')
+    if(bio!==(u.bio||'') || form.art!==form.original) await api('profile_save',bio,checked(form))
     if(name!==u.name) await api('rename',name)
+    if(form.thumbnail!==undefined && form.thumbnail!==(u.avatar||'')) await api('user_avatar',form.thumbnail)
     if(status!==preferred() || status!==u.status) {
       await api('presence',status)
       lastSent=Date.now()

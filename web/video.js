@@ -65,7 +65,7 @@ function choose(modal, key, count, start, mixed, live) {
   const choice = (name, value, label, detail = '') => `<label>
     <input type="radio" name="${name}" value="${value}" ${value === current[name] ? 'checked' : ''}>
     <span>${label}${detail ? '<small>'+detail+'</small>' : ''}</span></label>`;
-  modal(live ? 'Качество трансляции' : 'Показ экрана', `<section id="screenOptions">
+  modal(live ? 'Качество трансляции' : 'Показ экрана', `<section id="screenOptions" class="${live ? 'quality-live' : ''}">
     <fieldset><legend>Разрешение</legend><div class="screen-sizes">
       ${resolutions.map(s => choice('height',s.height,s.label,s.width+'×'+s.height)).join('')}
     </div></fieldset>
@@ -73,7 +73,7 @@ function choose(modal, key, count, start, mixed, live) {
       ${rates.map(f => choice('fps',f,f+' FPS')).join('')}
     </div></fieldset>
     <p>${mixed ? 'Через сервер доступно до 720p и '+SCREEN_FPS+' FPS.' :
-      count > 1 ? 'Для этой группы до '+limit.label+' и '+limit.fps+' FPS.' : 'Качество подстраивается под скорость соединения.'}</p>
+      count > 1 ? 'Для этой группы до '+limit.label+' и '+limit.fps+' FPS.' : 'Качество зависит от скорости сети.'}</p>
     <button type="button" class="primary" id="screenStart">${live ? icon('check',18)+'Применить' : icon('screen',18)+'Выбрать экран или окно'}</button>
     ${live ? '' : '<small>Без системного звука</small>'}
   </section>`);
@@ -311,7 +311,16 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
       });
     }
     const text = (local ? 'Вы' : api.name(id)) + ' · ' + kinds[kind].label;
-    if (tile.caption.textContent !== text) tile.caption.textContent = text;
+    if (tile.caption.textContent !== text) {
+      if (local) tile.caption.textContent = text;
+      else {
+        const name = document.createElement('span');
+        name.textContent = text;
+        tile.caption.replaceChildren(name);
+        tile.caption.title = text;
+        tile.dialog?.setAttribute('aria-label',text);
+      }
+    }
     if (tile.root.dataset.kind !== kind) tile.root.dataset.kind = kind;
   }
 
@@ -458,7 +467,7 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
     const intent = sharing;
     if (!api.modal || !intent?.live || intent.track !== tile.track || intent.editing) return;
     if (!intent.targets.length) {
-      api.modal('Качество трансляции',`<section id="screenOptions">
+      api.modal('Качество трансляции',`<section id="screenOptions" class="quality-live">
         <p>Показ через сервер. Если у зрителя замирает картинка, попробуйте 20 FPS.</p>
         ${relayModes.map(mode=>`<button type="button" class="relay-mode" data-fps="${mode.fps}" aria-pressed="${mode===intent.profile}">
           <strong>${mode.label}</strong><span>${relayLabel(mode)}</span>${icon('check',16)}

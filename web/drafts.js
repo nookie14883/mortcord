@@ -9,6 +9,7 @@ const valid=row=>positive(row?.server) && positive(row.channel) &&
 
 export function createDrafts({draft,context,chat,mentionInput,notify}) {
   const rows=new Map()
+  const positions=new Map()
   let bridge,profile,scope,user,loaded,timer,dirty=false,full=false,pending=0,quietAfter=0
   function unavailable() {
     if(!bridge) return
@@ -65,6 +66,7 @@ export function createDrafts({draft,context,chat,mentionInput,notify}) {
     try {bridge.postMessage('drafts:save:'+data)} catch {unavailable()}
   }
   function remove(id) {
+    positions.delete(id)
     if(rows.delete(id)) dirty=true
     mentionInput.forget(id)
     chat.forget(id)
@@ -101,6 +103,20 @@ export function createDrafts({draft,context,chat,mentionInput,notify}) {
     loaded=null
     if(changed) flush()
   }
+  // Selection and scrolling stay local to this window and never enter the
+  // serialized draft. Two channels can have exactly the same draft text.
+  function switchTo(from,to) {
+    if(rows.has(from) && rows.get(from).text===draft.value) {
+      positions.set(from,{start:draft.selectionStart,end:draft.selectionEnd,
+        direction:draft.selectionDirection,top:draft.scrollTop})
+    }
+    draft.value=rows.get(to)?.text||''
+    const saved=positions.get(to)
+    const end=draft.value.length
+    draft.setSelectionRange(saved?.start??end,saved?.end??end,saved?.direction??'none')
+    draft.scrollTop=saved?.top??draft.scrollHeight
+    positions.delete(to)
+  }
   function edited() {
     const {channel,server}=context()
     if(!channel) return
@@ -117,6 +133,7 @@ export function createDrafts({draft,context,chat,mentionInput,notify}) {
     if(row) {
       row.parent=chat.parent(id)
       if(row.text===value) {
+        positions.delete(id)
         row.text=''
         row.mentions=[]
         mentionInput.forget(id)
@@ -134,5 +151,5 @@ export function createDrafts({draft,context,chat,mentionInput,notify}) {
     if(performance.now()<quietAfter) return 'Черновик сохранён. Обновление продолжится через минуту после ввода.'
     return ''
   }
-  return {load,reconcile,flush,edited,sent,blockUpdate,text:id=>rows.get(id)?.text||'',has:id=>rows.has(id)}
+  return {load,reconcile,flush,switchTo,edited,sent,blockUpdate,text:id=>rows.get(id)?.text||'',has:id=>rows.has(id)}
 }

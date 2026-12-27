@@ -58,6 +58,7 @@ async function scenario(browser) {
   await b.locator('.cover').filter({hasText:'Студия'}).waitFor()
   const note='Закончить черновик'
   await draft(b).fill(note)
+  await draft(b).evaluate(el=>el.setSelectionRange(2,7,'backward'))
   await room(a,'встречи').click()
   await draft(a).fill('План на завтра')
   await draft(a).press('Enter')
@@ -91,6 +92,33 @@ async function scenario(browser) {
     await b.locator('#dialog').screenshot({path,animations:'disabled'})
     console.log('Превью '+path)
   }
+  stage='Фильтры всех серверов и узкое окно'
+  const filter=name=>b.locator('#switchFilters [data-filter='+name+']')
+  assert.equal(await filter('unread').locator('span').textContent(),'2')
+  assert.equal(await filter('mentions').locator('span').textContent(),'1')
+  assert.equal(await filter('drafts').locator('span').textContent(),'1')
+  await b.setViewportSize({width:384,height:380})
+  assert.ok(await b.locator('#switchFilters').evaluate(el=>el.clientWidth>=el.scrollWidth))
+  assert.ok(await b.locator('#dialog').evaluate(el=>el.clientHeight>=el.scrollHeight))
+  if(process.argv.includes('--preview')) {
+    const path=require('node:path').join(process.env.TEMP,'switcher-small.png')
+    await b.locator('#dialog').screenshot({path,animations:'disabled'})
+  }
+  await filter('mentions').click()
+  assert.equal(await options.count(),1)
+  assert.match(await selected.innerText(),/вести/)
+  assert.ok(await query.evaluate(el=>document.activeElement===el))
+  await query.fill('студия')
+  await b.locator('#switchEmpty').waitFor()
+  await filter('drafts').click()
+  assert.equal(await query.inputValue(),'студия')
+  assert.equal(await options.count(),1)
+  await selected.locator('.switch-draft').waitFor()
+  await query.fill('')
+  await filter('unread').click()
+  assert.equal(await options.count(),2)
+  await filter('all').click()
+  await b.setViewportSize({width:1360,height:820})
   await query.press('ArrowDown')
   await selected.filter({hasText:'встречи'}).locator('.unread-badge').waitFor()
   await query.press('ArrowUp')
@@ -123,6 +151,8 @@ async function scenario(browser) {
   await query.press('Enter')
   await arrived('общий')
   assert.equal(await draft(b).inputValue(),note)
+  assert.deepEqual(await draft(b).evaluate(el=>[el.selectionStart,el.selectionEnd,el.selectionDirection]),
+    [2,7,'backward'],'Курсор и выделение в черновике')
   await b.locator('.server-tile[aria-label="Сосны"]').click()
   await b.locator('.topic').getByText('встречи',{exact:true}).waitFor()
   await b.locator('.server-tile[aria-label="Студия"]').click()
@@ -131,6 +161,8 @@ async function scenario(browser) {
 
   stage='Изменение прав во время поиска'
   await open()
+  assert.ok(await filter('unread').isDisabled())
+  assert.ok(await filter('mentions').isDisabled())
   await query.fill('Сосны #встречи')
   assert.equal(await options.count(),1)
   await room(a,'встречи').click({button:'right'})
