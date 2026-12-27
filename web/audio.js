@@ -50,6 +50,42 @@ export function wheelVoices(e,voice) {
   shown.volumeTimer=setTimeout(()=>delete shown.dataset.wheelLevel,900)
 }
 
+// A menu can stay open across a reconnect or a moderator action. Each command
+// targets a particular state, never a blind toggle in the next call.
+export function callTray(voice,host,revision,leave) {
+  if(!host)return ()=>{}
+  let live,session,status='',key=''
+  function sync() {
+    const active=!!(voice.connecting||voice.channelId)
+    if(active!==live) {
+      live=active
+      host.postMessage(active?'call:active':'call:idle')
+    }
+    const ready=!!voice.session && !!voice.channelId && !voice.connecting
+    const blocked=voice.deafened||voice.serverMuted||voice.mic.missing||voice.mic.testing||voice.mic.switching
+    const mic=blocked?'blocked':voice.muted?'off':'on'
+    const state=ready?mic+(voice.deafened?':off':':on'):''
+    if(session===voice.session && status===state)return
+    session=voice.session
+    status=state
+    key=state?revision():''
+    if(active)host.postMessage(state?'tray:'+key+':'+state:'tray:idle')
+  }
+  host.addEventListener('message',({data})=>{
+    if(typeof data!=='string' || !data.startsWith('tray:'))return
+    sync()
+    const prefix='tray:'+key+':'
+    if(!key || !data.startsWith(prefix))return
+    const command=data.slice(prefix.length)
+    if(command==='leave')return leave()
+    if((command==='mic-off' && status==='on:on') || (command==='mic-on' && status==='off:on'))
+      return voice.toggleMute()
+    if(command==='sound-off' && status.endsWith(':on'))return voice.toggleDeafen()
+    if(command==='sound-on' && status==='blocked:off')voice.toggleDeafen(true)
+  })
+  return sync
+}
+
 export function audioControls(voice,dialog,modal,notify) {
   const mic=voice.mic
   const native=window.chrome?.webview

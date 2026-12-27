@@ -16,7 +16,7 @@ assert.equal(path.dirname(target), root)
 assert.equal(path.dirname(exe), path.join(target, 'debug'))
 const host = 'http://127.0.0.1:4141'
 const api = 'http://127.0.0.1:47831/mortcord/v1'
-const version = '0.27.0'
+const version = '0.28.0'
 const hash = text => createHash('sha256').update(text, 'ascii').digest('hex')
 const random = size => randomBytes(size).toString('hex')
 const assets = new Set(['index.html', 'app.js', 'profile.js', 'protocol.js', 'icons.js', 'voice.js', 'sounds.js', 'sealed.js','mic.js','audio.js','settings.css','updates.js','manage.js','manage.css','invitations.js',
@@ -108,7 +108,18 @@ async function client(browser, master) {
   })
   await context.addInitScript(identity => {
     const webview = new EventTarget()
+    window.testTray={
+      status:'',
+      select(action,status=this.status) {
+        const key=status.split(':')[1]
+        webview.dispatchEvent(new MessageEvent('message',{data:'tray:'+key+':'+action}))
+      }
+    }
     webview.postMessage = async request => {
+      if(request==='call:idle' || request.startsWith('tray:')) {
+        window.testTray.status=request
+        return
+      }
       if(request==='identity:bind') window.testBound=true
       if(request==='invites:enable') window.testLinks=true
       const data=['identity:','identity:bind'].includes(request)?identity:await window.testVault(request)
@@ -300,10 +311,36 @@ async function magic(browser,admin,participant,server,history,key) {
   for(const [page,id] of [[participant,state.me],[guest,source.id]]) {
     await page.locator('#channels .listener[data-id="'+id+'"] .avatar.speaking').waitFor()
   }
-  // Дождаться тишины, чтобы не слать кадры уже вышедшему собеседнику до следующего опроса.
-  await participant.click('#call [data-action=mute]')
+  stage='Управление из трея и защита от устаревших команд'
+  const listener=guest.locator('#channels .listener[data-id="'+source.id+'"]')
+  const initial=await participant.evaluate(()=>testTray.status)
+  assert.match(initial,/^tray:[0-9a-f]{16}:on:on$/)
+  await participant.evaluate(()=>testTray.select('sound-off'))
+  await guest.waitForFunction(id=>document.querySelector('#channels .listener[data-id="'+id+'"]')?.dataset.voiceStatus==='deaf',source.id)
+  assert.match(await participant.evaluate(()=>testTray.status),/:blocked:off$/)
+  await participant.evaluate(()=>{
+    testTray.select('mic-on')
+    if(!testTray.status.endsWith(':blocked:off'))throw Error('При отключённом звуке открылся микрофон')
+    testTray.select('sound-on')
+  })
   await guest.locator('#channels .listener[data-id="'+source.id+'"][data-voice-status=mic]').waitFor()
-  await guest.click('#call [data-action=leave]')
+  const silent=await participant.evaluate(()=>testTray.status)
+  assert.match(silent,/:off:on$/)
+  await participant.evaluate(old=>{
+    testTray.select('mic-on',old)
+    testTray.select('leave',old)
+    testTray.select('mic-off')
+  },initial)
+  assert.equal(await participant.evaluate(()=>testTray.status),silent)
+  await participant.evaluate(()=>testTray.select('mic-on'))
+  await listener.locator('.avatar.speaking').waitFor()
+  assert.match(await participant.evaluate(()=>testTray.status),/:on:on$/)
+  await participant.evaluate(()=>testTray.select('mic-off'))
+  await participant.evaluate(old=>testTray.select('mic-on',old),silent)
+  assert.match(await participant.evaluate(()=>testTray.status),/:off:on$/)
+  await guest.locator('#channels .listener[data-id="'+source.id+'"][data-voice-status=mic]').waitFor()
+  await guest.evaluate(()=>testTray.select('leave'))
+  await guest.waitForFunction(()=>testTray.status==='call:idle')
   await participant.locator('#channels .listener').filter({hasText:'Тася'}).waitFor({state:'hidden'})
   await participant.click('#call [data-action=leave]')
   await guest.reload()

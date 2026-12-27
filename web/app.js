@@ -1,13 +1,13 @@
 import {icon} from './icons.js'
 import {createVoice} from './voice.js'
-import {identity,prepareAvatar} from './profile.js'
+import {identity,prepareAvatar,randomHex} from './profile.js'
 import {profileCards,statusOf,statusLabel} from './cards.js'
 import {memberPreview} from './peek.js'
 import {keyring,parseInvite} from './sealed.js'
 import {invitationsUI} from './invitations.js'
 import {management,serverPreview} from './manage.js'
 import {checkState,readPayload,normalizeRoles} from './protocol.js'
-import {audioControls} from './audio.js'
+import {audioControls,callTray} from './audio.js'
 import {releaseCenter} from './updates.js'
 import {fileControls,thumbnail} from './files.js'
 import {createTimeline,messageLinks} from './timeline.js'
@@ -34,6 +34,7 @@ voice.video.modal=modal
 const dialog = $('#dialog')
 const network=()=>Boolean(ring)
 const audio=audioControls(voice,dialog,modal,notify)
+const syncTray=callTray(voice,window.chrome?.webview,()=>randomHex(8),leaveCall)
 const feed = $('#feed')
 const draft = $('#composer textarea')
 const search = $('#search input')
@@ -56,7 +57,7 @@ const chat=chatControls({context,draft,feed,escape,notify,api,refresh,syncDraft,
 const drafts=createDrafts({draft,context,chat,mentionInput,notify})
 const mentions=readReceipts({feed,context,renderNav,storage})
 const switcher=channelSwitcher({context,dialog,modal,escape,mentions,go:goToChat,hasDraft:drafts.has})
-const bookmarks=createBookmarks({context,dialog,modal,escape,notify,storage,
+const bookmarks=createBookmarks({context,dialog,modal,escape,notify,storage,mentions,
   go(sid,cid,id,match){goToChat(sid,cid);chat.jump(id,match)},onChange:()=>renderMessages()})
 const links=invitationsUI({context,dialog,modal,api,refresh,notify,escape})
 const manage=management({context,dialog,modal,api,refresh,notify,escape,action,mentions,bookmarks,
@@ -291,13 +292,13 @@ const collapsed=new Set()
 function renderChannels(){
   put('#channels',renderGroup('text')+renderGroup('voice')+(server.sections||[]).map(s=>renderGroup('section',s)).join(''))
 }
-let lastCall,lastStatus
+async function leaveCall() {
+  await voice.leave()
+  await refresh()
+}
+let lastStatus
 function renderCall() {
-  const activeCall=Boolean(voice.connecting||voice.channelId)
-  if(activeCall!==lastCall){
-    lastCall=activeCall
-    window.chrome?.webview?.postMessage(activeCall?'call:active':'call:idle')
-  }
+  syncTray()
   if(!state?.me) return audio.sync()
   const origin=voice.channelId && state.servers.find(s=>s.channels.some(c=>c.id===voice.channelId))
   const room=origin?.channels?.find(c=>c.id===voice.channelId)
@@ -519,7 +520,10 @@ function render() {
   const onboarding=!state.me || state.needsName
   const start=onboarding || !state.servers.length
   drafts.reconcile(state)
-  if(!onboarding) bookmarks.sync()
+  if(!onboarding) {
+    mentions.observe(state,profile.id)
+    bookmarks.sync()
+  }
   $('#loading').hidden=true
   $('#app').hidden=start
   $('#start').hidden=!start
@@ -572,7 +576,6 @@ function render() {
     localStorage.setItem(storage+'channel',channelId)
   }
   document.title='#'+channel.name+' · '+server.name+' · Mortcord'
-  mentions.observe(state,profile.id)
   switcher.sync()
   renderNav()
   renderMessages(old!==channelId)
@@ -740,7 +743,8 @@ async function action(button) {
     case 'homeMenu':
       modal('Mortcord',state.me?
         magicButton()+(state.canCreateServer===false?'':option('create','plus','Создать сервер'))+
-        option('join','compass','Войти на сервер')+option('bookmarks','bookmark','Закладки')+
+        option('join','compass','Войти на сервер')+option('inbox','mention','Для вас')+
+        option('bookmarks','bookmark','Закладки')+
         option('profile','settings','Мой профиль')+resources():
         option('theme','palette','Оформление')+option('updates','download','Обновления')+resources())
       break
@@ -776,6 +780,7 @@ async function action(button) {
     case 'searchAll': searchAll();break
     case 'switchChat': drawer();switcher.show();break
     case 'bookmarks': drawer();bookmarks.show();break
+    case 'inbox': drawer();bookmarks.inbox();break
     case 'bookmark': bookmarks.toggle(n);break
     case 'findMember': findMember(true); break
     case 'endFind': findMember(false); break
@@ -941,7 +946,7 @@ async function action(button) {
       else await voice.video.toggle(a)
       break
     case 'deafen': voice.toggleDeafen(); break
-    case 'leave': await voice.leave(); await refresh(); break
+    case 'leave': await leaveCall(); break
   }
 }
 
@@ -1096,9 +1101,13 @@ document.addEventListener('keydown',e=>{
     if(server && !document.querySelector('dialog[open]') && !e.repeat)searchAll()
     return
   }
-  if((e.ctrlKey||e.metaKey) && !e.altKey && !e.shiftKey && e.code==='KeyB' && !e.isComposing && !e.defaultPrevented) {
+  if((e.ctrlKey||e.metaKey) && !e.altKey && !e.shiftKey && (e.code==='KeyB'||e.code==='KeyI') && !e.isComposing && !e.defaultPrevented) {
     e.preventDefault()
-    if(server && !document.querySelector('dialog[open]') && !e.repeat) {drawer();bookmarks.show()}
+    if(server && !document.querySelector('dialog[open]') && !e.repeat) {
+      drawer()
+      if(e.code==='KeyI')bookmarks.inbox()
+      else bookmarks.show()
+    }
     return
   }
   if((e.ctrlKey||e.metaKey) && !e.altKey && e.code==='KeyJ') {

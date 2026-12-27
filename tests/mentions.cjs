@@ -46,6 +46,87 @@ async function badge(p,count) {
   }
 }
 
+async function inbox(a,b,c,first) {
+  stage='Для вас — ответы от тёзки и обычный счётчик упоминаний'
+  const common=p=>p.locator('#channels [data-action=open]').filter({hasText:'общий'})
+  const question='Во сколько встречаемся?'
+  const answer='Собираемся к семи'
+  const reply=async(source,text)=>{
+    const row=c.locator('#messages .message').filter({has:c.locator('.text').filter({hasText:source})})
+    await row.hover()
+    await row.locator('[data-action=reply]').click()
+    await c.locator('#replying').waitFor()
+    await send(c,text)
+  }
+  await b.setViewportSize({width:1360,height:820})
+  await common(b).click()
+  await send(b,question)
+  await room(b).click()
+  await reply(question,answer)
+  await common(b).locator('.unread-badge').waitFor()
+  await reply(answer,'Уточню время')
+  await reply(question,'До встречи, @Саша Ким#'+first+'!')
+  const counter=common(b).locator('.mention-badge')
+  await counter.filter({hasText:'@1'}).waitFor()
+  await b.bringToFront()
+
+  stage='Для вас — прочитанные и непрочитанные без своих и повторов'
+  const query=b.locator('#inboxQuery')
+  const rows=b.locator('#inboxList .bookmark-row')
+  const row=text=>rows.filter({hasText:text})
+  const open=async()=>{
+    await b.keyboard.press('Control+i')
+    await query.waitFor()
+    assert.ok(await query.evaluate(el=>document.activeElement===el))
+  }
+  await open()
+  // В «событиях» одно личное упоминание и четыре по роли. В «общем» два ответа.
+  assert.equal(await rows.count(),7)
+  assert.equal(await row('До встречи').count(),1)
+  assert.doesNotMatch(await b.innerText('#inboxList'),/Проверка|Уточню время|Почта|Старая запись/)
+  assert.match(await row('Привет,').textContent(),/Упоминание/)
+  assert.match(await row('Ждём').textContent(),/Роль/)
+  const caption=await row(answer).textContent()
+  for(const name of ['Ответ','Саша Ким','общий','Клуб'])assert.ok(caption.includes(name))
+  if(process.argv.includes('--preview')) {
+    const shot=name=>b.locator('#dialog').screenshot({path:path.join(process.env.TEMP,name+'.png'),animations:'disabled'})
+    await shot('inbox')
+    await b.setViewportSize({width:384,height:380})
+    assert.ok(await b.locator('#dialog').evaluate(el=>el.clientWidth>=el.scrollWidth))
+    await shot('inbox-small')
+    await b.setViewportSize({width:1360,height:820})
+  }
+  stage='Для вас — фильтры и переход только в выбранный чат'
+  await query.fill('Ника')
+  assert.equal(await rows.count(),5)
+  await query.fill('Проверка')
+  await b.locator('#inboxEmpty').waitFor()
+  await query.press('Enter')
+  assert.ok(await query.isVisible())
+  await query.fill('Ждём')
+  assert.equal(await rows.count(),1)
+  await query.press('Enter')
+  await b.locator('#messages .reply-target:focus').filter({hasText:'Ждём'}).waitFor()
+  assert.equal(await counter.innerText(),'@1')
+  await open()
+  await query.fill('общий')
+  assert.equal(await rows.count(),2)
+  await row(answer).locator('.bookmark-open').click()
+  await b.locator('#messages .reply-target:focus').filter({hasText:answer}).waitFor()
+  await hidden(counter)
+
+  stage='Для вас — смена роли сохраняет личные упоминания и ответы'
+  await a.locator('#people .member[data-id="'+first+'"]').click({button:'right'})
+  await a.click('#actions [data-action=quickRole]')
+  await a.click('#peek [data-pick=member]')
+  await b.locator('#people [data-role=member] [data-id="'+first+'"]').waitFor()
+  await open()
+  assert.equal(await rows.count(),3)
+  assert.equal(await row('Привет,').count(),1)
+  assert.equal(await row(answer).count(),1)
+  assert.equal(await row('До встречи').count(),1)
+}
+
 async function main() {
   const browser=await chromium.launch({
     executablePath:process.env.MORTCORD_CHROMIUM||undefined,chromiumSandbox:true,
@@ -324,8 +405,9 @@ async function main() {
     await b.locator('#latest').waitFor()
     await hidden(next)
     assert.ok(!await b.evaluate(()=>JSON.stringify(localStorage).includes('Длинная запись')))
+    await inbox(a,b,c,first)
     assert.deepEqual(errors,[])
-    console.log('OK: упоминания людей и ролей, ПКМ, подсказки, непрочитанные, история и перезагрузка')
+    console.log('OK: упоминания людей и ролей, лента «Для вас», ПКМ, подсказки, непрочитанные, история и перезагрузка')
   } finally {await browser.close()}
 }
 main().catch(error=>{

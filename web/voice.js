@@ -243,7 +243,8 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
       syncAudio();
       if (session) sounds.play(capture.context, voice.muted ? 'mute' : 'unmute');
     },
-    toggleDeafen() {
+    toggleDeafen(keepMicOff = false) {
+      if (voice.deafened && keepMicOff) voice.muted = true;
       voice.deafened = !voice.deafened;
       if (voice.deafened) voice.mic.test(false);
       syncAudio();

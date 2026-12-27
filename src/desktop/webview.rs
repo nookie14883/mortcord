@@ -402,14 +402,14 @@ fn opens_only_the_two_explicit_destinations() {
 }
 
 // TryGetWebMessageAsString возвращает NUL-терминированную строку. Не даём
-// встроенному NUL превратить сохранение в запись обрезанного черновика.
-unsafe fn intact_draft(args: Raw, event: &WebMessage) -> bool {
+// встроенному NUL превратить префикс в команду или обрезать черновик.
+unsafe fn intact_message(args: Raw, event: &WebMessage, limit: usize) -> bool {
     let mut json = null_mut();
     unsafe {
         if (event.json)(args, &mut json) < 0 || json.is_null() {
             return false;
         }
-        let limit = super::drafts::MAX_COMMAND * 6 + 2;
+        let limit = limit * 6 + 2;
         let mut len = 0;
         while len <= limit && *json.add(len) != 0 {
             len += 1;
@@ -438,6 +438,7 @@ fn drafts_detect_truncation_but_allow_literal_json_escapes() {
     let has_nul = |s: &str| encoded_nul(&s.encode_utf16().collect::<Vec<_>>());
     assert!(has_nul(r#""drafts:save:{}\u0000more""#));
     assert!(has_nul(r#""drafts:load\\\u0000""#));
+    assert!(has_nul(r#""tray:0123456789abcdef:off:on\u0000suffix""#));
     assert!(!has_nul(r#""drafts:save:{\"k\":\"\\u0000\"}""#));
 }
 
@@ -475,7 +476,7 @@ unsafe extern "system" fn profile_message(_: Raw, view: Raw, args: Raw) -> HRESU
         if draft {
             let result = value.ok().and_then(|command| {
                 let origin = crate::endpoint()?;
-                if command.len() > super::drafts::MAX_COMMAND || !intact_draft(args, event) {
+                if command.len() > limit || !intact_message(args, event, limit) {
                     return None;
                 }
                 let exe = std::env::current_exe().ok()?;
@@ -492,8 +493,17 @@ unsafe extern "system" fn profile_message(_: Raw, view: Raw, args: Raw) -> HRESU
             super::ptt::configure(key);
             return S_OK;
         }
-        if matches!(value.as_str(), "call:active" | "call:idle") {
-            super::set_call(value == "call:active");
+        if value.starts_with("tray:") || matches!(value.as_str(), "call:active" | "call:idle") {
+            if intact_message(args, event, limit) {
+                match value.as_str() {
+                    "call:active" => super::set_call(true),
+                    "call:idle" => {
+                        super::tray::update("tray:idle");
+                        super::set_call(false);
+                    }
+                    _ => super::tray::update(&value),
+                }
+            }
             return S_OK;
         }
         if matches!(value.as_str(), "viewer:mini" | "viewer:normal") {
@@ -581,6 +591,7 @@ unsafe extern "system" fn navigating(_: Raw, _: Raw, args: Raw) -> HRESULT {
         if !trusted_page(args, methods.uri) {
             return (methods.cancel)(args, 1);
         }
+        super::tray::update("tray:idle");
         super::invites::navigating();
     }
     S_OK
@@ -635,6 +646,10 @@ pub(super) fn viewer_mode(mini: bool) {
 pub(super) fn post_invite(link: &str) -> bool {
     let message = wide(std::ffi::OsStr::new(&format!("invite:{link}")));
     post(message.as_ptr())
+}
+pub(super) fn post_tray(command: &str) {
+    let message = wide(command.as_ref());
+    post(message.as_ptr());
 }
 fn post(text: PCWSTR) -> bool {
     let mut sent = false;

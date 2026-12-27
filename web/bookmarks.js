@@ -1,6 +1,6 @@
 import {icon} from './icons.js'
-import {directory} from './mentions.js'
-import {preview} from './replies.js'
+import {addressedTo,directory} from './mentions.js'
+import {preview,unpack} from './replies.js'
 
 const fold=text=>text.normalize('NFKC').toLowerCase().replaceAll('ё','е')
 const date=new Intl.DateTimeFormat('ru',{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'})
@@ -16,37 +16,55 @@ function excerpt(text,match,escape) {
     escape(after)+(end+after.length<text.length?'…':'')
 }
 
-function searchableMessages(state,users) {
+function searchableMessages(state,users,inbox) {
   const rows=[]
   for(const server of state.servers) {
+    const role=inbox && server.members.find(m=>m.id===state.me)?.role
     let entries
     const roster=()=>entries??=directory(server,users)
     for(const channel of server.channels) {
       if(channel.kind!=='text')continue
+      const mine=inbox && new Set(channel.messages.filter(m=>m.author===state.me).map(m=>m.id))
       for(const message of channel.messages) {
+        let reason=''
+        if(inbox) {
+          if(message.author===state.me)continue
+          reason=mine.has(unpack(message).reply)?'Ответ':addressedTo(message.text,state.me,role)
+          if(!reason)continue
+        }
         const {author,text}=preview(message,users,roster,true)
-        rows.push({server,channel,message,author,text})
+        rows.push({server,channel,message,author,text,reason})
       }
     }
   }
   return rows.sort((a,b)=>b.message.time-a.message.time||b.message.id-a.message.id)
 }
 
-function findMessages(index,{state,users},query) {
-  if(!query)return []
-  if(!index.has(state))index.set(state,searchableMessages(state,users))
+function findMessages(index,{state,users},query,inbox) {
+  if(!query && !inbox)return []
+  if(!index.has(state))index.set(state,searchableMessages(state,users,inbox))
+  const rows=index.get(state)
+  if(!query)return rows
   const literal=query.replace(/[.*+?^{}()|[\]\\$]/g,'\\$&').replace(/[её]/giu,'[её]')
   const pattern=new RegExp(literal,'iu')
+  const words=inbox && queryWords(query)
   const results=[]
-  for(const row of index.get(state)) {
+  for(const row of rows) {
     const match=pattern.exec(row.text)
     if(match)results.push({...row,match})
+    else if(inbox && includesWords(words,row,row.author,row.text))results.push(row)
   }
   return results
 }
 
+const queryWords=query=>fold(query).split(/\s+/).map(w=>w.replace(/^[#@]/,''))
+function includesWords(words,{server,channel},author,text) {
+  const haystack=fold([author,server.name,channel.name,text].join(' '))
+  return words.every(w=>haystack.includes(w))
+}
+
 // Keep references only. The current snapshot is the sole source of message contents.
-export function createBookmarks({context,dialog,modal,escape,notify,storage,go,onChange}) {
+export function createBookmarks({context,dialog,modal,escape,notify,storage,go,onChange,mentions}) {
   const saved=new Map()
   let key
   function load(next) {
@@ -94,15 +112,15 @@ export function createBookmarks({context,dialog,modal,escape,notify,storage,go,o
     sync()
     onChange()
   }
-  function show(all=false,initial='') {
-    const prefix=all?'all':'bookmark'
-    const heading=all?'Поиск по всем чатам':'Закладки'
-    modal(heading,`<section class="message-picker" id="${all?'allSearch':'bookmarks'}">
+  function show(prefix='bookmark',initial='') {
+    const inbox=prefix==='inbox', savedOnly=prefix==='bookmark'
+    const heading=inbox?'Для вас':savedOnly?'Закладки':'Поиск по всем чатам'
+    modal(heading,`<section class="message-picker" id="${inbox?'inbox':savedOnly?'bookmarks':'allSearch'}">
       <label>${icon('search',18)}<input id="${prefix}Query" autofocus type="text" autocomplete="off" spellcheck="false" maxlength="120"
-        placeholder="${all?'Текст сообщения или имя файла':'Текст, автор или канал'}" aria-label="${all?heading:'Поиск по закладкам'}" aria-controls="${prefix}List"></label>
+        placeholder="${prefix==='all'?'Текст сообщения или имя файла':'Текст, автор или канал'}" aria-label="${inbox?'Поиск в ответах и упоминаниях':savedOnly?'Поиск по закладкам':heading}" aria-controls="${prefix}List"></label>
       <div id="${prefix}List" class="picker-list"></div>
       <div id="${prefix}Empty" class="picker-empty" role="status" hidden></div>
-      ${all?'<footer><span role="status"></span><kbd>Ctrl+Shift+F</kbd></footer>':
+      ${!savedOnly?`<footer><span role="status"></span><kbd>${inbox?'Ctrl+I':'Ctrl+Shift+F'}</kbd></footer>`:
         `<footer>${icon('bookmark',15)}Только на этом компьютере <kbd>Ctrl+B</kbd></footer>`}
     </section>`)
     const panel=dialog.querySelector('.message-picker')
@@ -125,27 +143,27 @@ export function createBookmarks({context,dialog,modal,escape,notify,storage,go,o
     panel.update=savedRows=>{
       const {users}=context()
       const query=input.value.trim().replace(/\s+/g,' ')
-      const rows=all?findMessages(index,context(),query):savedRows
-      if(count)count.textContent=query?'Найдено в истории · '+rows.length:'В доступной истории'
-      const words=fold(input.value).trim().split(/\s+/).map(w=>w.replace(/^[#@]/,''))
+      const rows=savedOnly?savedRows:findMessages(index,context(),query,inbox)
+      if(count)count.textContent=query?'Найдено в истории · '+rows.length:
+        inbox?'Ответы и упоминания · '+rows.length:'В доступной истории'
+      const words=savedOnly && queryWords(query)
       let html=''
-      for(const row of all?rows.slice(0,limit):rows) {
-        const {server,channel,message,match}=row
-        const {author,text}=all?row:preview(message,users,()=>directory(server,users),true)
-        if(!all) {
-          const haystack=fold([author,server.name,channel.name,text].join(' '))
-          if(!words.every(w=>haystack.includes(w)))continue
-        }
+      for(const row of savedOnly?rows:rows.slice(0,limit)) {
+        const {server,channel,message,match,reason}=row
+        const {author,text}=savedOnly?preview(message,users,()=>directory(server,users),true):row
+        if(savedOnly && !includesWords(words,row,author,text))continue
+        const first=inbox && mentions.channel(channel.id).first
+        const unread=first && message.id>=first
         html+=`<div class="bookmark-row" data-id="${message.id}" data-channel="${channel.id}" data-server="${server.id}">
           <button class="bookmark-open">
-            <span class="bookmark-head"><strong class="cut">${escape(author)}</strong><time>${date.format(message.time*1000)}</time></span>
+            <span class="bookmark-head">${unread?'<span class="unread-badge" role="img" aria-label="Новое"></span>':''}<strong class="cut">${escape(author)}</strong><time>${date.format(message.time*1000)}</time></span>
             <span class="bookmark-text">${excerpt(text,match,escape)}</span>
-            <small class="cut">#${escape(channel.name)} · ${escape(server.name)}</small>
+            <small class="cut">${reason?`<span class="inbox-kind">${reason}</span> · `:''}#${escape(channel.name)} · ${escape(server.name)}</small>
           </button>
-          ${all?'':`<button class="icon bookmark-remove" aria-label="Убрать из закладок" title="Убрать из закладок">${icon('close',16)}</button>`}
+          ${savedOnly?`<button class="icon bookmark-remove" aria-label="Убрать из закладок" title="Убрать из закладок">${icon('close',16)}</button>`:''}
         </div>`
       }
-      if(all && rows.length>limit)
+      if(!savedOnly && rows.length>limit)
         html+=`<button class="picker-more">Показать ещё ${Math.min(batch,rows.length-limit)}</button>`
       if(html===previous)return
       previous=html
@@ -153,8 +171,8 @@ export function createBookmarks({context,dialog,modal,escape,notify,storage,go,o
       if(list.contains(document.activeElement))input.focus({preventScroll:true})
       list.innerHTML=html
       empty.hidden=!!html
-      empty.textContent=all?(query?'Ничего не найдено':'Введите слово или фразу для поиска на всех серверах.'):
-        rows.length?'Ничего не найдено':'Нажмите правой кнопкой на сообщение и выберите «В закладки».'
+      empty.textContent=query?'Ничего не найдено':inbox?'Здесь появятся ответы на ваши сообщения и упоминания вас или вашей роли.':
+        savedOnly?'Нажмите правой кнопкой на сообщение и выберите «В закладки».':'Введите слово или фразу для поиска на всех серверах.'
       highlight(list.querySelector('[data-id="'+selected+'"]')||list.firstElementChild)
     }
     function more() {
@@ -169,7 +187,7 @@ export function createBookmarks({context,dialog,modal,escape,notify,storage,go,o
       const row=e.target.closest('.bookmark-row')
       if(!row)return
       const id=Number(row.dataset.id)
-      if(!all && e.target.closest('.bookmark-remove') && saved.has(id))return toggle(id)
+      if(savedOnly && e.target.closest('.bookmark-remove') && saved.has(id))return toggle(id)
       if(e.target.closest('.bookmark-open')) {
         const sid=Number(row.dataset.server),cid=Number(row.dataset.channel)
         const server=context().state.servers.find(s=>s.id===sid)
@@ -190,5 +208,5 @@ export function createBookmarks({context,dialog,modal,escape,notify,storage,go,o
     }
     sync()
   }
-  return {sync,toggle,show,search:initial=>show(true,initial),has:id=>saved.has(id)}
+  return {sync,toggle,show,inbox:()=>show('inbox'),search:initial=>show('all',initial),has:id=>saved.has(id)}
 }

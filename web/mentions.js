@@ -7,6 +7,17 @@ const boundary=/[\s([{"'«.,:;!?—]/
 const continues=ch=>/[\p{L}\p{N}_#]/u.test(ch||'')
 const personal=(id,me,role)=>me!=null && (id===String(me)||id==='&'+role)
 
+// Only encoded IDs count. Names can change or be shared by several members.
+export function addressedTo(text,me,role) {
+  if(!text.includes('<@') || /^(?:mc-reply-1:\d+\n)?mc-file-1:/.test(text))return ''
+  let group=false
+  for(const [,id] of text.matchAll(token)) {
+    if(id===String(me))return 'Упоминание'
+    if(id==='&'+role)group=true
+  }
+  return group?'Роль':''
+}
+
 export function directory(server,users) {
   const people=server.members.map(m=>({
     id:String(m.id),name:users.get(m.id).name,
@@ -249,8 +260,7 @@ export function readReceipts({feed,context,renderNav,storage}) {
             if(m.id<=row.last || m.author===state.me) continue
             if(!row.unread) row.first=m.id
             row.unread++
-            if(!/^(?:mc-reply-1:\d+\n)?mc-file-1:/.test(m.text) &&
-              [...m.text.matchAll(token)].some(match=>personal(match[1],state.me,role))) row.mentions++
+            if(addressedTo(m.text,state.me,role))row.mentions++
           }
           row.last=end
           changed=true

@@ -48,14 +48,51 @@ async function send(p, text) {
   await message(p, text).waitFor()
 }
 
-async function checkPicture(p,action) {
+async function checkPicture(p,action,bytes) {
   const picture=p.locator('.file-view .file-preview')
   const img=picture.locator('img')
   await img.evaluate(image=>image.decode())
+  const copy=p.locator('.file-view .file-copy')
+  const note=p.locator('.file-copy-note')
+  await copy.waitFor()
+  await p.evaluate(()=>{
+    window.pictureWrites=0
+    Object.defineProperty(navigator,'clipboard',{configurable:true,value:{
+      async write([item]) {
+        window.pictureWrites++
+        if(window.pictureWrites===2) throw Error('Denied')
+        const blob=await item.getType('image/png')
+        window.pictureBytes=Array.from(new Uint8Array(await blob.arrayBuffer()))
+      }
+    }})
+  })
+  assert.ok(await copy.evaluate(el=>{
+    const r=el.getBoundingClientRect()
+    el.focus()
+    const selection=getSelection()
+    selection.selectAllChildren(document.querySelector('.file-info strong'))
+    const native=el.dispatchEvent(new KeyboardEvent('keydown',{code:'KeyC',ctrlKey:true,bubbles:true,cancelable:true}))
+    selection.removeAllRanges()
+    return native && !window.pictureWrites && r.left>=0 && r.right<=innerWidth && r.bottom<=innerHeight
+  }),'Копирование фрагмента имени сохраняет стандартное поведение')
+  await copy.click()
+  await note.filter({hasText:'Картинка скопирована'}).waitFor()
+  assert.ok(Buffer.from(await p.evaluate(()=>window.pictureBytes)).equals(bytes))
+  assert.equal(await picture.getAttribute('aria-expanded'),'false')
   const initial=await img.boundingBox()
   await img.click()
   assert.equal(await picture.getAttribute('aria-expanded'),'true')
   assert.ok((await img.boundingBox()).height>initial.height)
+  await p.keyboard.press('Control+c')
+  await note.filter({hasText:'Не удалось скопировать'}).waitFor()
+  assert.equal(await p.evaluate(()=>window.pictureWrites),2)
+  assert.equal(await picture.evaluate(el=>el===document.activeElement),true)
+  assert.equal(await picture.getAttribute('aria-expanded'),'true')
+  await p.evaluate(()=>{
+    delete navigator.clipboard
+    delete window.pictureWrites
+    delete window.pictureBytes
+  })
   assert.ok(await p.locator('.file-view '+action).evaluate(el=>{
     const r=el.getBoundingClientRect()
     return r.width>0 && r.height>0 && r.top>=0 && r.bottom<=innerHeight && r.left>=0 && r.right<=innerWidth
@@ -359,6 +396,7 @@ async function main() {
     assert.equal(await page.locator('.file-view').count(),0)
     assert.ok(await drop(1))
     await page.locator('.file-view strong').filter({hasText:'file0.txt'}).waitFor()
+    assert.equal(await page.locator('.file-copy').isVisible(),false)
     await page.click('.file-view .secondary')
     const pictureBytes=Buffer.from(await page.evaluate(()=>{
       const canvas=document.createElement('canvas')
@@ -382,8 +420,11 @@ async function main() {
       console.log('Превью '+process.env.TEMP)
     }
     await page.setViewportSize({width:384,height:380})
-    await checkPicture(page,'button.primary')
-    if(process.env.MORTCORD_PREVIEW==='1') await page.screenshot({path:path.join(process.env.TEMP,'upload-small.png'),animations:'disabled'})
+    await checkPicture(page,'button.primary',pictureBytes)
+    if(process.env.MORTCORD_PREVIEW==='1') {
+      await page.locator('.file-copy-note:empty').waitFor({state:'attached'})
+      await page.screenshot({path:path.join(process.env.TEMP,'upload-small.png'),animations:'disabled'})
+    }
     assert.ok(await page.locator('.file-view .primary').evaluate(el=>{
       const r=el.getBoundingClientRect()
       return r.bottom<=innerHeight && r.left>=0 && r.right<=innerWidth
@@ -391,15 +432,40 @@ async function main() {
     await page.keyboard.press('Escape')
     assert.equal(await page.inputValue('#composer textarea'),'Черновик к картинке')
     assert.equal(await peer.locator('.file-card').count(),0)
+    // JPEG в буфере WebView2, отмена предпросмотра во время записи.
+    const jpeg=await page.evaluate(()=>{
+      Object.defineProperty(navigator,'clipboard',{configurable:true,value:{
+        async write([item]) {
+          window.pictureType=item.types[0]
+          await new Promise(resolve=>{window.finishPictureCopy=resolve})
+          throw Error('Denied')
+        }
+      }})
+      return document.createElement('canvas').toDataURL('image/jpeg').split(',')[1]
+    })
+    await page.locator('#attachment').setInputFiles({name:'кадр.jpg',mimeType:'image/jpeg',buffer:Buffer.from(jpeg,'base64')})
+    await page.click('.file-copy')
+    await page.waitForFunction(()=>!!window.finishPictureCopy)
+    assert.equal(await page.evaluate(()=>window.pictureType),
+      await page.evaluate(()=>ClipboardItem.supports?.('image/jpeg')?'image/jpeg':'image/png'))
+    await page.keyboard.press('Escape')
     await page.setViewportSize({width:1440,height:890})
     await page.locator('#attachment').setInputFiles(attachment)
+    await page.locator('.file-copy').waitFor()
+    await page.evaluate(()=>{
+      window.finishPictureCopy()
+      delete window.finishPictureCopy
+      delete window.pictureType
+      delete navigator.clipboard
+    })
+    assert.equal(await page.locator('.file-copy-note').textContent(),'')
     await page.locator('.file-preview').press('Space')
     await page.locator('.file-preview[aria-expanded=true]').waitFor()
     await page.click('.file-view button.primary')
     await peer.locator('.file-card').click()
     assert.equal(await page.inputValue('#composer textarea'),'Черновик к картинке')
     await page.fill('#composer textarea','')
-    await checkPicture(peer,'a[download]')
+    await checkPicture(peer,'a[download]',pictureBytes)
     await peer.locator('.file-preview').click()
     const [download]=await Promise.all([peer.waitForEvent('download'),peer.locator('.file-view a[download]').click()])
     assert.equal(download.suggestedFilename(),'preview.png')

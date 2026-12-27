@@ -167,6 +167,8 @@ async function attachments() {
       dialog.open=true
       elements={button:{},strong:{},progress:{},p:{},bdi:{},'[role=alert]':{scrollIntoView(){}}}
       elements['button.primary']=elements.button
+      elements['.file-copy']={...element(),hidden:true}
+      elements['.file-copy-note']={}
       for(const field of ['button.secondary','.file-status','.file-status span']) elements[field]={}
       elements['.file-body']=elements['.file-actions']=dialog.querySelector()
     },
@@ -188,7 +190,18 @@ async function attachments() {
     assert.equal(Boolean(elements.img),preview)
     const local=elements.img?.src
     assert.equal(Boolean(elements.preview),preview)
+    const copy=elements['.file-copy']
+    const lateLoad=elements.img?.onload
+    assert.ok(copy.hidden)
+    assert.equal(typeof copy.onclick,'undefined')
     if(preview) {
+      Object.assign(elements.img,{naturalWidth:8193,naturalHeight:64})
+      elements.img.onload()
+      assert.ok(copy.hidden)
+      elements.img.naturalWidth=64
+      elements.img.onload()
+      assert.equal(copy.hidden,false)
+      assert.equal(typeof copy.onclick,'function')
       elements.preview.onclick()
       assert.equal(elements.preview['aria-expanded'],'true')
       assert.equal(dialog.dispatchEvent(new Event('cancel',{cancelable:true})),false)
@@ -198,13 +211,20 @@ async function attachments() {
       assert.equal(chunks.length,0)
     }
     await elements.button.onclick()
+    assert.equal(copy.onclick,null)
     if(local) assert.equal(resolveObjectURL(local),undefined)
     assert.equal(chunks.length,Math.ceil(bytes.length/32768))
     await files.open({text})
+    lateLoad?.()
+    assert.equal(copy.onclick,null,'Отложенная загрузка старого превью устарела')
     assert.equal(elements.a.download,name)
     assert.equal(Boolean(elements.img),preview)
     const url=elements.a.href
+    assert.ok(elements['.file-copy'].hidden)
     if(preview) {
+      Object.assign(elements.img,{naturalWidth:64,naturalHeight:64})
+      elements.img.onload()
+      assert.equal(elements['.file-copy'].hidden,false)
       elements.preview.onclick()
       assert.equal(elements.img.src,url)
       elements.preview.onclick()

@@ -1,6 +1,10 @@
 //! Значок существует только пока окно скрыто. Все обращения идут из UI-потока.
-use super::{activate, call_active};
-use std::{cell::Cell, ptr::null};
+use super::{activate, call_active, webview, window};
+use std::{
+    cell::Cell,
+    ptr::null,
+    time::{Duration, Instant},
+};
 use windows_sys::{
     Win32::{
         Foundation::{HWND, LPARAM, POINT},
@@ -16,6 +20,117 @@ thread_local! {
     static TASKBAR: Cell<u32> = const { Cell::new(0) };
     static PRESENT: Cell<bool> = const { Cell::new(false) };
     static NOTIFIED: Cell<bool> = const { Cell::new(false) };
+    static CALL: Cell<Option<Call>> = const { Cell::new(None) };
+    static GENERATION: Cell<u64> = const { Cell::new(0) };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Audio {
+    Live,
+    Muted,
+    Blocked,
+    Deafened,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Call {
+    revision: u64,
+    audio: Audio,
+}
+
+const FIRST_CALL_ITEM: usize = 3;
+const MAX_MENU_AGE: Duration = Duration::from_secs(60);
+
+impl Call {
+    fn parse(message: &str) -> Option<Self> {
+        let (revision, state) = message.strip_prefix("tray:")?.split_once(':')?;
+        if revision.len() != 16
+            || !revision
+                .bytes()
+                .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return None;
+        }
+        let audio = match state {
+            "on:on" => Audio::Live,
+            "off:on" => Audio::Muted,
+            "blocked:on" => Audio::Blocked,
+            "blocked:off" => Audio::Deafened,
+            _ => return None,
+        };
+        Some(Self {
+            revision: u64::from_str_radix(revision, 16).ok()?,
+            audio,
+        })
+    }
+
+    fn items(self) -> [(PCWSTR, Option<&'static str>); 3] {
+        let mic = match self.audio {
+            Audio::Live => (w!("Выключить микрофон"), Some("mic-off")),
+            Audio::Muted => (w!("Включить микрофон"), Some("mic-on")),
+            Audio::Blocked => (w!("Микрофон недоступен"), None),
+            Audio::Deafened => (w!("Микрофон выключен"), None),
+        };
+        let sound = if self.audio == Audio::Deafened {
+            (w!("Включить звук без микрофона"), Some("sound-on"))
+        } else {
+            (w!("Отключить звук и микрофон"), Some("sound-off"))
+        };
+        [mic, sound, (w!("Покинуть голосовой канал"), Some("leave"))]
+    }
+
+    fn command(self, selected: i32, age: Duration) -> Option<String> {
+        if age >= MAX_MENU_AGE {
+            return None;
+        }
+        let index = (selected as usize).checked_sub(FIRST_CALL_ITEM)?;
+        let action = self.items().get(index)?.1?;
+        Some(format!("tray:{:016x}:{action}", self.revision))
+    }
+}
+
+fn tooltip() -> &'static str {
+    match CALL.get().map(|call| call.audio) {
+        None => "Mortcord",
+        Some(Audio::Live) => "Mortcord · Микрофон включён",
+        Some(Audio::Muted) => "Mortcord · Микрофон выключен",
+        Some(Audio::Blocked) => "Mortcord · Микрофон недоступен",
+        Some(Audio::Deafened) => "Mortcord · Звук и микрофон выключены",
+    }
+}
+
+// TrackPopupMenu запускает вложенный цикл сообщений. За это время окно
+// может открыться и снова скрыться, а звонок — смениться другим.
+fn invalidate_menu() {
+    GENERATION.set(GENERATION.get().wrapping_add(1));
+}
+
+fn current_menu(generation: u64, visible: bool) -> bool {
+    PRESENT.get() && !visible && generation == GENERATION.get()
+}
+
+pub(super) fn update(message: &str) {
+    let next = match message {
+        "tray:idle" => None,
+        _ if !call_active() => return,
+        _ => match Call::parse(message) {
+            Some(call) => Some(call),
+            None => return,
+        },
+    };
+    let old = CALL.replace(next);
+    if old == next {
+        return;
+    }
+    invalidate_menu();
+    if PRESENT.get() && old.map(|c| c.audio) != next.map(|c| c.audio) {
+        let mut data = icon(window());
+        data.uFlags = NIF_TIP | NIF_SHOWTIP;
+        data.szTip = label(tooltip());
+        unsafe {
+            Shell_NotifyIconW(NIM_MODIFY, &data);
+        }
+    }
 }
 
 pub(super) fn init() {
@@ -49,7 +164,7 @@ fn add(hwnd: HWND) -> bool {
         data.uCallbackMessage = EVENT;
         data.hIcon = LoadIconW(GetModuleHandleW(null()), 1 as PCWSTR);
         data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
-        data.szTip = label("Mortcord");
+        data.szTip = label(tooltip());
         if data.hIcon.is_null() || Shell_NotifyIconW(NIM_ADD, &data) == 0 {
             return false;
         }
@@ -65,6 +180,7 @@ fn add(hwnd: HWND) -> bool {
 
 pub(super) fn remove(hwnd: HWND) {
     if PRESENT.replace(false) {
+        invalidate_menu();
         unsafe {
             Shell_NotifyIconW(NIM_DELETE, &icon(hwnd));
         }
@@ -72,6 +188,7 @@ pub(super) fn remove(hwnd: HWND) {
 }
 
 pub(super) fn recover(hwnd: HWND) {
+    invalidate_menu();
     if PRESENT.replace(false) && !add(hwnd) {
         activate(hwnd);
     }
@@ -125,6 +242,30 @@ fn exit(hwnd: HWND, missing: bool) {
     }
 }
 
+fn popup(call: Option<Call>) -> HMENU {
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return menu;
+        }
+        AppendMenuW(menu, MF_STRING, 1, w!("Открыть Mortcord"));
+        if let Some(call) = call {
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            for (i, (text, action)) in call.items().into_iter().enumerate() {
+                let flags = if action.is_some() {
+                    MF_STRING
+                } else {
+                    MF_GRAYED
+                };
+                AppendMenuW(menu, flags, FIRST_CALL_ITEM + i, text);
+            }
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        }
+        AppendMenuW(menu, MF_STRING, 2, w!("Выйти"));
+        menu
+    }
+}
+
 pub(super) fn event(hwnd: HWND, lp: LPARAM) {
     if !PRESENT.get() || (lp as u32 >> 16) != 1 {
         return;
@@ -132,16 +273,20 @@ pub(super) fn event(hwnd: HWND, lp: LPARAM) {
     match (lp as u32) & 0xffff {
         NIN_SELECT | KEY_SELECT | NIN_BALLOONUSERCLICK | WM_LBUTTONUP => activate(hwnd),
         WM_CONTEXTMENU => unsafe {
+            let generation = GENERATION.get();
+            if !current_menu(generation, IsWindowVisible(hwnd) != 0) {
+                return;
+            }
+            let call = CALL.get().filter(|_| call_active());
+            let opened = Instant::now();
             let mut point = POINT::default();
             if GetCursorPos(&mut point) == 0 {
                 return;
             }
-            let menu = CreatePopupMenu();
+            let menu = popup(call);
             if menu.is_null() {
                 return;
             }
-            AppendMenuW(menu, MF_STRING, 1, w!("Открыть Mortcord"));
-            AppendMenuW(menu, MF_STRING, 2, w!("Выйти"));
             SetForegroundWindow(hwnd);
             let selected = TrackPopupMenu(
                 menu,
@@ -154,9 +299,18 @@ pub(super) fn event(hwnd: HWND, lp: LPARAM) {
             );
             DestroyMenu(menu);
             PostMessageW(hwnd, WM_NULL, 0, 0);
+            if !current_menu(generation, IsWindowVisible(hwnd) != 0) {
+                return;
+            }
             match selected {
                 1 => activate(hwnd),
                 2 => exit(hwnd, false),
+                _ if call_active() => {
+                    if let Some(command) = call.and_then(|c| c.command(selected, opened.elapsed()))
+                    {
+                        webview::post_tray(&command);
+                    }
+                }
                 _ => {}
             }
         },
@@ -165,7 +319,97 @@ pub(super) fn event(hwnd: HWND, lp: LPARAM) {
 }
 
 #[test]
+fn tray_native_menu_limits_actions_to_the_active_call() {
+    // Build the real Win32 menus without showing a window or touching the tray.
+    unsafe {
+        let idle = popup(None);
+        assert_eq!(GetMenuItemCount(idle), 2);
+        assert_eq!(GetMenuItemID(idle, 1), 2);
+        DestroyMenu(idle);
+        for audio in [Audio::Live, Audio::Muted, Audio::Blocked, Audio::Deafened] {
+            let menu = popup(Some(Call { revision: 1, audio }));
+            assert_eq!(GetMenuItemCount(menu), 7);
+            for i in 0..3 {
+                assert_eq!(GetMenuItemID(menu, 2 + i), 3 + i as u32);
+            }
+            let disabled = GetMenuState(menu, 3, MF_BYCOMMAND) & MF_GRAYED != 0;
+            assert_eq!(disabled, matches!(audio, Audio::Blocked | Audio::Deafened));
+            assert_eq!(GetMenuItemID(menu, 6), 2);
+            DestroyMenu(menu);
+        }
+    }
+}
+
+#[test]
 fn tray_labels_are_bounded_and_terminated() {
     assert_eq!(label::<4>("Mortcord"), [77, 111, 114, 0]);
     assert_eq!(label::<4>("Я"), [0x42f, 0, 0, 0]);
+}
+
+#[test]
+fn tray_rejects_malformed_and_inconsistent_states() {
+    for message in [
+        "call:active",
+        "tray:idle",
+        "tray::on:on",
+        "tray:1234567890abcde:on:on",
+        "tray:1234567890abcdef0:on:on",
+        "tray:1234567890abcdeF:on:on",
+        "tray:1234567890abcdeg:on:on",
+        "tray:+234567890abcdef:on:on",
+        "tray:1234567890abcdef:on:on:leave",
+        "tray:1234567890abcdef:on:on\0",
+        "tray:1234567890abcdef:on:off",
+        "tray:1234567890abcdef:off:off",
+        "tray:1234567890abcdef:off:blocked",
+        "tray:1234567890abcdef:muted:on",
+        "tray:1234567890abcdef:mic-on",
+    ] {
+        assert!(Call::parse(message).is_none(), "{message}");
+    }
+}
+
+#[test]
+fn tray_actions_are_explicit_and_never_enable_a_blocked_mic() {
+    for (state, mic, sound) in [
+        ("on:on", Some("mic-off"), "sound-off"),
+        ("off:on", Some("mic-on"), "sound-off"),
+        ("blocked:on", None, "sound-off"),
+        ("blocked:off", None, "sound-on"),
+    ] {
+        let tag = "tray:0123456789abcdef";
+        let call = Call::parse(&format!("{tag}:{state}")).unwrap();
+        let select = |id| call.command(id, Duration::ZERO);
+        assert_eq!(select(3), mic.map(|action| format!("{tag}:{action}")));
+        assert_eq!(select(4), Some(format!("{tag}:{sound}")));
+        assert_eq!(select(5), Some(format!("{tag}:leave")));
+        assert!(call.command(3, MAX_MENU_AGE).is_none());
+        assert!(call.command(5, MAX_MENU_AGE).is_none());
+        for id in [-1, 0, 1, 2, 6, i32::MAX] {
+            assert!(select(id).is_none());
+        }
+    }
+}
+
+#[test]
+fn tray_ignores_stale_menus_and_updates_outside_calls() {
+    let first = "tray:0123456789abcdef:off:on";
+    update(first);
+    assert!(CALL.get().is_none());
+    super::IN_CALL.set(true);
+    update(first);
+    let generation = GENERATION.get();
+    assert!(!current_menu(generation, false));
+    PRESENT.set(true);
+    assert!(current_menu(generation, false));
+    assert!(!current_menu(generation, true));
+    update(first);
+    assert!(current_menu(generation, false));
+    update("tray:fedcba9876543210:off:on");
+    assert!(!current_menu(generation, false));
+    PRESENT.set(false);
+    update("tray:idle");
+    assert!(CALL.get().is_none());
+    assert_eq!(tooltip(), "Mortcord");
+    super::IN_CALL.set(false);
 }

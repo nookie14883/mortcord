@@ -18,6 +18,7 @@ function decode(s,expected) {
 }
 const sizeLabel=n=>n<1024? n+' Б' : n<1048576?Math.ceil(n/1024)+' КБ':(n/1048576).toFixed(1)+' МБ'
 const validSize=n=>Number.isSafeInteger(n) && n>0 && n<=limit
+const previewSize=(w,h)=>w>0 && h>0 && w<=8192 && h<=8192 && w*h<=16*1024*1024
 const images={png:'image/png',jpg:'image/jpeg',jpeg:'image/jpeg',webp:'image/webp'}
 const extension=name=>name.split('.').pop().toLowerCase()
 const previewType=name=>Object.hasOwn(images,extension(name))?images[extension(name)]:''
@@ -39,7 +40,7 @@ function canPreview(type,first,side=0) {
   const view=new DataView(first), length=view.byteLength
   const byte=i=>view.getUint8(i), word=i=>view.getUint16(i)
   const tag=i=>String.fromCharCode(byte(i),byte(i+1),byte(i+2),byte(i+3))
-  const fits=(w,h)=>side ? w===side && h===side : w>0 && h>0 && w<=8192 && h<=8192 && w*h<=16*1024*1024
+  const fits=(w,h)=>side ? w===side && h===side : previewSize(w,h)
   if(type==='image/png' && length>=33 && tag(0)==='\x89PNG' && tag(4)==='\r\n\x1a\n' &&
     view.getUint32(8)===13 && tag(12)==='IHDR' && fits(view.getUint32(16),view.getUint32(20))) {
     for(let i=33;i+8<=length;i+=view.getUint32(i)+12) {
@@ -149,8 +150,24 @@ async function transfer(api,network,channel,meta,file,active,progress) {
   return pieces
 }
 
+// WebView2 обычно принимает только PNG. Используем уже загруженный кадр,
+// ограничиваем дополнительный буфер пикселей и освобождаем его сразу.
+async function asPng(image) {
+  const {naturalWidth:w,naturalHeight:h}=image
+  if(w*h>4*1024*1024) return
+  const canvas=document.createElement('canvas')
+  canvas.width=w
+  canvas.height=h
+  try {
+    canvas.getContext('2d').drawImage(image,0,0)
+    const png=await new Promise(resolve=>canvas.toBlob(resolve,'image/png'))
+    if(!png || png.type!=='image/png') throw Error()
+    if(validSize(png.size)) return png
+  } finally {canvas.width=canvas.height=0}
+}
+
 export function fileControls({api,modal,dialog,notify,network,current,destination,send}) {
-  let url,view,previewButton
+  let url,view,previewButton,copyImage,copyTimer
   function expand(on) {
     previewButton.setAttribute('aria-expanded',String(on))
     previewButton.title=on?'Уменьшить изображение (Esc)':'Увеличить изображение'
@@ -162,11 +179,25 @@ export function fileControls({api,modal,dialog,notify,network,current,destinatio
     expand(false)
     previewButton.focus({preventScroll:true})
   })
+  dialog.addEventListener('keydown',e=>{
+    if(!copyImage || !dialog.open || e.defaultPrevented || e.isComposing || e.code!=='KeyC' ||
+      !(e.ctrlKey||e.metaKey) || e.altKey || e.shiftKey || !getSelection()?.isCollapsed ||
+      e.target.closest('input,textarea,[contenteditable]')) return
+    e.preventDefault()
+    if(e.isTrusted && !e.repeat) copyImage()
+  })
   function release() {
     previewButton=null
+    copyImage=null
+    clearTimeout(copyTimer)
     if(view) {
       view.querySelector('button.primary').onclick=null
-      view.querySelector('img')?.removeAttribute('src')
+      view.querySelector('.file-copy').onclick=null
+      const image=view.querySelector('img')
+      if(image) {
+        image.onload=image.onerror=null
+        image.removeAttribute('src')
+      }
       view.querySelector('a')?.removeAttribute('href')
       view=null
     }
@@ -193,6 +224,8 @@ export function fileControls({api,modal,dialog,notify,network,current,destinatio
       </div>
       ${upload?`<div class="file-destination">${icon('hash',16)}<bdi></bdi></div>`:''}
       <div class="file-actions">
+        <button class="file-copy icon" type="button" aria-label="Копировать картинку" title="Копировать картинку (Ctrl+C)" aria-keyshortcuts="Control+C" hidden>${icon('copy',18)}</button>
+        <output class="file-copy-note"></output>
         <div class="file-status" hidden>
           <span></span><progress value="0" max="${meta.size}" aria-label="Передача файла"></progress>
         </div>
@@ -223,8 +256,40 @@ export function fileControls({api,modal,dialog,notify,network,current,destinatio
         if(active()) expand(zoom.getAttribute('aria-expanded')!=='true')
       }
       image.alt='Предпросмотр вложения'
+      const copy=box.querySelector('.file-copy')
+      const note=box.querySelector('.file-copy-note')
+      function feedback(text) {
+        if(!active()) return
+        clearTimeout(copyTimer)
+        note.textContent=text
+        copyTimer=setTimeout(()=>{note.textContent=''},2400)
+      }
+      async function write() {
+        if(!active() || copy.hidden || copy.getAttribute('aria-busy')==='true') return
+        clearTimeout(copyTimer)
+        note.textContent=''
+        copy.setAttribute('aria-busy','true')
+        try {
+          if(!navigator.clipboard?.write || !globalThis.ClipboardItem) return feedback('Копирование картинок недоступно')
+          const direct=blob.type==='image/png' || ClipboardItem.supports?.(blob.type)
+          const value=direct?blob:await asPng(image)
+          if(!active()) return
+          if(!value) return feedback('Картинка слишком большая для буфера')
+          await navigator.clipboard.write([new ClipboardItem({[value.type]:value})])
+          feedback('Картинка скопирована')
+        } catch {feedback('Не удалось скопировать картинку')}
+        finally {copy.removeAttribute('aria-busy')}
+      }
+      image.onload=()=>{
+        if(!active() || !previewSize(image.naturalWidth,image.naturalHeight)) return
+        copy.hidden=false
+        copyImage=write
+        copy.onclick=e=>{if(e.isTrusted) write()}
+      }
       image.onerror=()=>{
         if(!active()) return
+        copy.hidden=true
+        copyImage=copy.onclick=null
         zoom.remove()
         previewButton=null
         box.querySelector('p').textContent='Предпросмотр недоступен. '+box.querySelector('p').textContent

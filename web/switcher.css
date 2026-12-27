@@ -17,7 +17,7 @@
 :is(#switcher,.message-picker) label {position:relative;display:flex;align-items:center;margin:0 3px 8px}
 :is(#switcher,.message-picker) label svg {position:absolute;left:13px;color:var(--muted);pointer-events:none}
 :is(#switcher,.message-picker) label:focus-within svg {color:var(--accent)}
-:is(#switcher,.message-picker) :is(#switchQuery,#bookmarkQuery,#allQuery) {margin:0;padding:11px 12px 11px 40px;font-size:15px}
+:is(#switcher,.message-picker) :is(#switchQuery,#bookmarkQuery,#allQuery,#inboxQuery) {margin:0;padding:11px 12px 11px 40px;font-size:15px}
 #switchList {max-height:clamp(110px,94dvh - 194px,368px);overflow-y:auto;overscroll-behavior:contain}
 #switchList [role=option] {
   justify-content:start;text-align:start;width:100%;padding:8px 11px;gap:11px;
@@ -80,9 +80,11 @@
 .picker-empty {padding:28px 22px;text-align:center;color:var(--soft);font-size:14px}
 .picker-more {width:100%;padding:10px;font-size:13px;font-weight:600;color:var(--accent)}
 .picker-list .current mark {color:var(--accent-ink);background:var(--accent)}
-#allList .bookmark-row {padding-right:0}
-#allSearch .bookmark-open {gap:4px}
-#allSearch .bookmark-text {font-weight:400}
+:is(#allSearch,#inbox) .bookmark-row {padding-right:0}
+:is(#allSearch,#inbox) .bookmark-open {gap:4px}
+:is(#allSearch,#inbox) .bookmark-text {font-weight:400}
+#inbox .unread-badge {align-self:center;margin:0}
+.inbox-kind {color:var(--accent);font-weight:600}
 @media(max-height:500px) {
   .picker-list {max-height:calc(94dvh - 128px)}
   .bookmark-open {padding:7px 10px}
