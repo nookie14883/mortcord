@@ -132,6 +132,8 @@ dialog.video-focus {
 .view-tools .off {background:#ff758529;color:#ff9ba7}
 .view-tools button:disabled {opacity:.42}
 .view-tools button:enabled:hover {background:#ffffff24;color:white}
+.view-tools .view-mini[aria-pressed=true] {background:#bcaaff;color:#1b1234}
+.video-focus.compact:not(.idle) .video-view:not(.zoomed) {cursor:default}
 .video-focus :is(.view-left,.view-right,.view-close):hover {background:#383849;color:white}
 .video-focus :is(.view-tools,.view-close,.view-left,.view-right,.video-caption) {transition:opacity .15s}
 .video-focus.idle .video-view {cursor:none}
@@ -141,6 +143,21 @@ dialog.video-focus {
 @media (max-width:460px) {
   .video-focus .video-self .video-caption {display:none}
   .video-focus .video-caption {font-size:12px}
+}
+@media (max-height:360px) {
+  .video-focus .video-caption {inset:9px auto auto 9px;padding:6px 9px;font-size:12px;max-width:calc(100% - 60px)}
+  .video-focus .video-self .video-caption {display:none}
+  .video-focus .video-actions {inset:6px auto auto 8px;gap:2px}
+  .video-focus .video-actions button {width:32px;height:30px}
+  .video-focus .video-actions .video-stop {padding-inline:9px}
+  .video-focus .paused .video-view::before {font-size:15px;padding-bottom:38px}
+  .video-focus .paused .video-actions .video-pause {top:50dvh;height:32px}
+  .view-close {inset:9px 9px auto auto;width:30px;height:30px;border-radius:10px}
+  .view-left,.view-right {width:29px;height:36px;border-radius:10px}
+  .view-left {left:8px}
+  .view-right {right:8px}
+  .view-tools {bottom:9px;padding:3px;gap:1px;border-radius:13px}
+  .view-tools button {width:33px;height:32px;border-radius:10px}
 }
 @media (max-width:560px),(max-height:590px) {
   #videos .video-actions {gap:2px;inset:6px auto auto 6px}

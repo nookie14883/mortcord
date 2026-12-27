@@ -3,6 +3,7 @@ pub(crate) mod drafts;
 mod github;
 mod install;
 mod invites;
+mod mini;
 mod options;
 mod ptt;
 mod tray;
@@ -93,6 +94,9 @@ fn call_active() -> bool {
 }
 
 fn set_call(active: bool) {
+    if !active && mini::active() {
+        mini::request(false);
+    }
     if IN_CALL.replace(active) != active {
         let hwnd = window();
         let visible = unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 };
@@ -157,9 +161,14 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         match msg {
             WM_GETMINMAXINFO => {
                 let dpi = GetDpiForWindow(hwnd) as i32;
+                let (width, height) = if mini::active() {
+                    (336, 240)
+                } else {
+                    (400, 420)
+                };
                 (*(lp as *mut MINMAXINFO)).ptMinTrackSize = POINT {
-                    x: 400 * dpi / 96,
-                    y: 420 * dpi / 96,
+                    x: width * dpi / 96,
+                    y: height * dpi / 96,
                 };
                 return 0;
             }
@@ -192,7 +201,15 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 webview::resize(call_active() || wp != 0);
                 return DefWindowProcW(hwnd, msg, wp, lp);
             }
-            WM_CLOSE if !UPDATING.get() => tray::hide(hwnd),
+            WM_SYSCOMMAND if wp as u32 & 0xfff0 == SC_MAXIMIZE && mini::active() => {
+                mini::request(false);
+            }
+            WM_CLOSE if !UPDATING.get() => {
+                if mini::active() {
+                    mini::request(false);
+                }
+                tray::hide(hwnd);
+            }
             WM_ENDSESSION if wp == 0 => return DefWindowProcW(hwnd, msg, wp, lp),
             WM_CLOSE | WM_ENDSESSION => {
                 DestroyWindow(hwnd);

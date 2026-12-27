@@ -36,10 +36,21 @@ async function seal(bytes, targets, label) {
   return [keys.join(','), data];
 }
 
+// A newer keyframe and everything after it can be decoded independently.
+// Only the first item of the upload queue can have a nonzero offset.
+function keepLatestKey(queue) {
+  for (let i=queue.length-1; i>0; i--) {
+    if (!queue[i].key) continue;
+    queue.splice(0,i);
+    return true;
+  }
+  return false;
+}
+
 // Each POST may contain several small frames or a slice of a large keyframe.
 // The header is authenticated together with the picture. Never queue a long
 // recording behind slow HTTPS. Skip to a new keyframe instead.
-export function publisher(intent, fail, encode = encodeScreen) {
+export function publisher(intent, fail, encode = encodeScreen, clock = globalThis) {
   const queue = [];
   let serial = 0, closed = false, encoder, waitingKey = true;
   let carry = 0, stalled = false, pressure = 0;
@@ -55,13 +66,16 @@ export function publisher(intent, fail, encode = encodeScreen) {
     // A requested keyframe can take several ticks. Intermediate deltas
     // depend on discarded frames and would only consume upload credit.
     if (closed || (waitingKey && !key)) return;
-    if (key && queue.length >= 12) queue.length = 0;
+    if (queue.length >= 12) {
+      if (key) queue.length = 0;
+      else if (keepLatestKey(queue)) encoder?.adapt(true);
+    }
     if (queue.length >= 12 || bytes.length > MAX_FRAME) {
       restart();
       return;
     }
     waitingKey = false;
-    queue.push({bytes, key, id:++serial, offset:0, time:performance.now()});
+    queue.push({bytes, key, id:++serial, offset:0, time:clock.performance.now()});
   };
   encoder = encode(intent.track, {...intent.profile, kind:intent.kind}, output, fail);
   return {
@@ -80,7 +94,10 @@ export function publisher(intent, fail, encode = encodeScreen) {
         carry = 0;
         return;
       }
-      if (now - queue[0].time > 600) { restart(); return; }
+      if (now - queue[0].time > 600) {
+        keepLatestKey(queue);
+        if (now - queue[0].time > 600) { restart(); return; }
+      }
       const buffer = new Uint8Array(limit);
       const view = new DataView(buffer.buffer);
       let pos = 0;
@@ -145,6 +162,13 @@ export function subscriber(peer, show, remove, fail, decode = decodeScreen, cloc
         timer = clock.setTimeout(play, Math.ceil(delay));
         return;
       }
+      // Do not lose an entire chain of dependent frames to a short decoder
+      // stall. Use only the time left in this frame's existing playout budget.
+      const head = pending[0];
+      if (!head.key && decoder.busy && head.deadline > now) {
+        timer = clock.setTimeout(play, Math.min(8, Math.ceil(head.deadline-now)));
+        return;
+      }
       const {frame,key} = pending.shift();
       queued -= frame.length;
       if (!decoder.push(frame,key)) return reset();
@@ -157,7 +181,15 @@ export function subscriber(peer, show, remove, fail, decode = decodeScreen, cloc
   }
   return {
     peer, kind, close, reset,
-    expire(now) {if (visible && now-at > 3000) close();},
+    expire(now) {
+      if (part && now-part.started > 1000) part = null;
+      if (!visible || now-at <= 3000) return;
+      // Hide the stale picture on time. A replacement keyframe may
+      // already be arriving across several polls on this same route.
+      const fresh = part?.key ? part : null;
+      close();
+      part = fresh;
+    },
     push(bytes) {
       if (bytes[0] !== (kind === 'screen' ? 1 : 2)) return;
       const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -173,7 +205,7 @@ export function subscriber(peer, show, remove, fail, decode = decodeScreen, cloc
         const n = Math.min(size-offset, bytes.length-pos);
         if (!offset) {
           if (last && id !== last+1) reset();
-          part = key || last ? {id, key, offset, time, data:new Uint8Array(size)} : null;
+          part = key || last ? {id, key, offset, time, started:clock.performance.now(), data:new Uint8Array(size)} : null;
         }
         if (part && part.id === id && (part.time !== time || part.key !== key ||
             part.data.length !== size || offset < part.offset)) return reset();
@@ -191,7 +223,12 @@ export function subscriber(peer, show, remove, fail, decode = decodeScreen, cloc
         const frame = part.data;
         part = null;
         // More small deltas, same memory ceiling as four large keyframes.
-        if (pending.length >= 12 || queued + frame.length > 4*MAX_FRAME) reset();
+        if (pending.length >= 12 || queued + frame.length > 4*MAX_FRAME) {
+          if (!key && keepLatestKey(pending)) {
+            queued = pending.reduce((total,row) => total + row.frame.length,0);
+            if (queued + frame.length > 4*MAX_FRAME) reset();
+          } else reset();
+        }
         if (!key && !last) continue;
         decoder ??= decode(fail);
         const now = clock.performance.now();

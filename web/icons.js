@@ -42,6 +42,7 @@ const paths = {
   phone:'M2 14q0-5 10-5t10 5l-1 3-6-2v-3H9v3l-6 2Z',
   menu:'M3 6h18M3 12h18M3 18h18',
   expand:'M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6',
+  mini:'M8 19H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h15a2 2 0 0 1 2 2v3M5.5 7.5l4 4m-4 0h4v-4M13 12h8q1 0 1 1v6q0 1-1 1h-8q-1 0-1-1v-6q0-1 1-1Z',
   check:'m4 12 5 5L20 6',
   star:'m12 1 2.4 8.6L23 12l-8.6 2.4L12 23l-2.4-8.6L1 12l8.6-2.4Z',
   announcement:'M4 9h4l12-5v15L8 14H4q-2 0-2-2v-1q0-2 2-2Zm4 0v5l2 6H6l-2-6',

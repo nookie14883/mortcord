@@ -29,7 +29,7 @@ async function main() {
       check(screenCodecAvailable(),'Нет WebCodecs или потокового видео')
       const delay = ms => new Promise(resolve=>setTimeout(resolve,ms))
       const results = []
-      for (const [kind,hz=0] of [['motion',30],['motion',60],['camera',60],['pause'],['screen'],['spike'],['noise']]) {
+      for (const [kind,hz=0] of [['motion',30],['motion',60],['camera',60],['pause'],['screen'],['spike'],['budget'],['noise']]) {
         const source = new MediaStreamTrackGenerator({kind:'video'})
         const writer = source.writable.getWriter()
         const canvas = new OffscreenCanvas(1600,900), paint = canvas.getContext('2d')
@@ -65,7 +65,8 @@ async function main() {
         window.VideoEncoder = class extends NativeEncoder {
           constructor(init) {
             super({...init,output(chunk) {
-              if (kind==='spike' && chunk.type==='delta' && spikes<2) {
+              const inject = kind==='spike' ? 2 : kind==='budget' ? 1 : 0
+              if (chunk.type==='delta' && spikes<inject) {
                 spikes++
                 return init.output({type:'delta',byteLength:16001})
               }
@@ -191,6 +192,26 @@ async function main() {
             sender.close()
             await slowOutput(false)
             await slowOutput(true)
+          } else if (kind==='budget') {
+            await send(1)
+            await until(()=>frames.length>=2,'Восстановление одиночной дельты')
+            check(spikes===1 && configs[0].bitrate===1100000 && configs.at(-1).bitrate===800000,
+              'Временное ограничение бюджета VP8')
+            // Advance the call clock while the shared window is idle.
+            const now=performance.now.bind(performance)
+            let offset=0
+            performance.now=()=>now()+offset
+            try {
+              for (const [elapsed,rate,reset] of [[1250,800000,true],[8000,1100000,true],[1250,1100000,false]]) {
+                const count=frames.length, before=configs.length
+                offset+=elapsed
+                sender.adapt(false)
+                await until(()=>frames.length>count,'Неподвижный экран после потери')
+                check(configs.length===before+Number(reset) && configs.at(-1).bitrate===rate,
+                  'Возврат к штатным настройкам VP8')
+                check(packets.at(-1).key && frames.at(-1).height===720,'Опорный кадр в паузе')
+              }
+            } finally {delete performance.now}
           } else if (kind==='spike') {
             for(let i=1;i<=2;i++) {
               await send(i)

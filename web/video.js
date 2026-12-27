@@ -176,6 +176,26 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
     dialog.className = 'video-focus';
     const marker = document.createComment('video');
     let tile, controls;
+    // The pinned window belongs to the viewer, not to an individual stream.
+    const host = window.chrome?.webview;
+    let requested = false;
+    function pin(on) {
+      requested = on;
+      host.postMessage(on ? 'viewer:mini' : 'viewer:normal');
+    }
+    function mode({data}) {
+      if (data !== 'viewer:mini' && data !== 'viewer:normal') return;
+      requested = data === 'viewer:mini';
+      dialog.classList.toggle('compact',requested);
+      controls.sync();
+    }
+    function unpin() {
+      if (requested) pin(false);
+    }
+    if (host) {
+      host.addEventListener('message',mode);
+      window.addEventListener('pagehide',unpin);
+    }
     function restore() {
       controls.destroy();
       if (focused === controls) focused = null;
@@ -192,7 +212,7 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
       dialog.setAttribute('aria-label',tile.caption.textContent);
       tile.view.title = 'Масштаб колёсиком · Свернуть (Esc)';
       dialog.append(tile.root);
-      controls = focused = viewerControls(dialog,tile,context().voice,move);
+      controls = focused = viewerControls(dialog,tile,context().voice,move,host && pin);
       controls.sync();
       controls.navigation(tiles.size);
       if (dialog.open) tile.view.focus({preventScroll:true});
@@ -203,6 +223,9 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
       present(all[(all.indexOf(tile)+delta+all.length)%all.length]);
     }
     dialog.addEventListener('close', () => {
+      host?.removeEventListener('message',mode);
+      window.removeEventListener('pagehide',unpin);
+      unpin();
       restore();
       if (tiles.get(tile.id) === tile) tile.view.focus({preventScroll:true});
       dialog.remove();

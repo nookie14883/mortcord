@@ -15,25 +15,25 @@ async function fragments(url) {
   const decoded=[]
   const pressure=[]
   const noop=()=>{}
+  const upload=timeline()
   const tx=publisher({kind:'screen'},noop,(_track,_settings,output)=>{
     emit=(id,key,size=64)=>output(new Uint8Array(size).fill(id),key)
     return {adapt:busy=>pressure.push(busy),keyframe:noop,close:noop}
-  })
+  },upload)
   const rx=subscriber({videoKind:'screen'},noop,noop,noop,()=>({
     push(data,key) {decoded.push([data[0],data.length,key]);return true},
     close:noop, reset:noop
   }))
-  const take=()=>tx.take(44500,performance.now())
-  // Replay 30 fps over an irregular delivery clock. Several POSTs may
-  // reach the viewer together. No actual sleep, browser timers or network.
-  function pacing(fps,batches) {
-    let now=0,timer,count=0,largest=0
+  const take=()=>tx.take(44500,upload.performance.now())
+  function timeline() {
+    let now=0,timer
     const clock={
       performance:{now:()=>now},
       setTimeout(run,delay) {return timer={at:now+Math.max(1,Math.ceil(delay)),run}},
-      clearTimeout() {timer=null}
+      clearTimeout() {timer=null},
+      get waiting() {return !!timer}
     }
-    const advance=end=>{
+    clock.advance=end=>{
       while(timer && timer.at<=end) {
         const job=timer
         timer=null
@@ -42,10 +42,18 @@ async function fragments(url) {
       }
       now=end
     }
+    return clock
+  }
+  // Replay 30 fps over an irregular delivery clock. Several POSTs may
+  // reach the viewer together. No actual sleep, browser timers or network.
+  function pacing(fps,batches) {
+    const clock=timeline()
+    let count=0,largest=0
     const seen=[],arrived=[],gaps=[],waits=[]
     let previous
     const player=subscriber({videoKind:'screen'},noop,noop,noop,()=>({
       push(bytes) {
+        const now=clock.performance.now()
         seen.push(bytes[0])
         waits.push(now-arrived[bytes[0]])
         if(previous!==undefined)gaps.push(now-previous)
@@ -56,9 +64,9 @@ async function fragments(url) {
     }),clock)
     tx.restart()
     for(const [at,n] of batches) {
-      advance(at)
+      clock.advance(at)
       for(let i=0;i<n;i++) {
-        arrived[++count]=now
+        arrived[++count]=at
         emit(count,count===1)
       }
       for(let packet=take();packet;packet=take()) {
@@ -72,15 +80,92 @@ async function fragments(url) {
         player.push(packet)
       }
     }
-    advance(1100)
+    clock.advance(1100)
     const result={count,played:seen.length,ordered:seen.every((id,i)=>id===i+1),largest,
       wait:Math.max(...waits),minGap:Math.min(...gaps),maxGap:Math.max(...gaps)}
     emit(41,false)
     emit(42,false)
     player.push(take())
-    const waiting=!!timer
+    const waiting=clock.waiting
     player.close()
-    result.cancelled=waiting && !timer
+    result.cancelled=waiting && !clock.waiting
+    return result
+  }
+  function decoderPause() {
+    const clock=timeline(),seen=[],missed=[]
+    let resume=60
+    const player=subscriber({videoKind:'screen'},noop,noop,noop,()=>({
+      get busy() {return clock.performance.now()<resume},
+      push(bytes,key) {
+        if(!key && this.busy) {missed.push(clock.performance.now());return false}
+        seen.push([bytes[0],clock.performance.now()])
+        return true
+      },
+      reset:noop,close:noop
+    }),clock)
+    tx.restart()
+    for(let i=1;i<=3;i++)emit(i,i===1)
+    player.push(take())
+    clock.advance(110)
+    resume=Infinity
+    emit(4,false)
+    player.push(take())
+    clock.advance(300)
+    emit(5,true)
+    player.push(take())
+    player.close()
+    return {seen,missed}
+  }
+  function recovery() {
+    const clock=timeline(),seen=[]
+    let hidden=0
+    const player=subscriber({videoKind:'screen'},noop,()=>hidden++,noop,()=>({
+      push(bytes) {seen.push(bytes[0]);return true},
+      close:noop,reset:noop
+    }),clock)
+    tx.restart()
+    emit(1,true)
+    player.push(take())
+    // The old image expires between the first and second parts of a new key.
+    clock.advance(2910)
+    emit(2,true,90000)
+    player.push(take())
+    clock.advance(3012)
+    player.expire(clock.performance.now())
+    player.push(take())
+    clock.advance(3114)
+    player.push(take())
+    // The relay can deliver up to six POSTs from a single publisher at once.
+    for(let id=3;id<=18;id++) {
+      emit(id,id===3 || id===13)
+      if((id-2)%4===0)player.push(take())
+    }
+    clock.advance(3300)
+    // A stalled upload has already produced a usable key near the tail.
+    for(let id=19;id<=31;id++)emit(id,id===28)
+    const packet=take()
+    if(packet)player.push(packet)
+    clock.advance(3500)
+    // An abandoned fragment must not survive the relay retention window.
+    emit(32,true,46000)
+    player.push(take())
+    clock.advance(4600)
+    player.expire(clock.performance.now())
+    player.push(take())
+    // Skip an expired upload, keeping the fresh key already behind it.
+    emit(33,false)
+    upload.advance(650)
+    emit(34,true)
+    const fresh=take()
+    if(fresh)player.push(fresh)
+    // Explicit cancellation must always revoke partial video.
+    emit(35,true,46000)
+    player.push(take())
+    player.reset()
+    player.push(take())
+    clock.advance(4800)
+    const result={seen,hidden}
+    player.close()
     return result
   }
   try {
@@ -109,6 +194,8 @@ async function fragments(url) {
     rx.push(invalid)
     const timing=pacing(30,[[0,3],[102,3],[304,6],[393,3],[514,3],[703,6],[783,3],[909,3]])
     const legacy=pacing(20,[[0,2],[102,2],[204,2],[306,2]])
+    const recovered=recovery()
+    const pause=decoderPause()
     pressure.length=0
     for(let i=0;i<3;i++) {
       for(let n=0;n<5;n++)emit(10,false)
@@ -120,7 +207,7 @@ async function fragments(url) {
     const backlog=pressure.splice(0)
     for(const low of [true,true,false,true,true,true,false])tx.adapt(false,low)
     tx.adapt(true,false)
-    return {decoded,sentDelta,timing,legacy,backlog,pressure}
+    return {decoded,sentDelta,timing,legacy,backlog,pressure,recovered,pause}
   } finally {tx.close();rx.close()}
 }
 function checkFragments(result) {
@@ -137,6 +224,13 @@ function checkFragments(result) {
   assert.deepEqual(result.backlog,[false,false,true,false],'Снижение скорости при устойчивом накоплении')
   assert.deepEqual(result.pressure,[false,false,false,false,false,true,false,true],
     'Краткий пик не снижает качество, высокий RTT вызывает немедленную реакцию')
+  assert.equal(result.recovered.hidden,1,'Старая картинка исчезает через три секунды')
+  assert.deepEqual(result.recovered.seen,[1,2,13,14,15,16,17,18,28,29,30,31,34],
+    'Сборка после паузы и сохранение последней цепочки кадров при переполнении')
+  assert.deepEqual(result.pause.seen.map(([id])=>id),[1,2,3,5],
+    'Краткая перегрузка декодера не должна прерывать показ')
+  assert.ok(result.pause.seen[1][1]>=60 && result.pause.seen[2][1]<=100)
+  assert.deepEqual(result.pause.missed,[210],'Не ждать декодер дольше 100 мс')
 }
 
 // Устанавливается поверх синтетического микрофона и блокировки WebRTC из relay.cjs.

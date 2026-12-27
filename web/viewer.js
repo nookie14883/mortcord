@@ -2,7 +2,7 @@ import {icon} from './icons.js';
 
 // Only transform the existing playback surface. No new capture, decoder,
 // canvas copy or network request when zooming or moving around the picture.
-export function viewerControls(dialog, tile, voice,move) {
+export function viewerControls(dialog, tile, voice, move, pin) {
   const {video,view,caption,root} = tile;
   const events = new AbortController();
   const listen = (target,name,fn) => target.addEventListener(name,fn,{signal:events.signal});
@@ -27,6 +27,8 @@ export function viewerControls(dialog, tile, voice,move) {
   const plus = button('plus','Увеличить (+)',()=>zoom(1));
   const mic = button('mic','Микрофон',()=>voice.toggleMute());
   const audio = button('headphones','Звук',()=>voice.toggleDeafen());
+  const compact = () => dialog.classList.contains('compact');
+  const mini = pin && button('mini','Поверх окон',()=>pin(!compact()));
   const close = button('close','Свернуть (Esc)',()=>dialog.close(),dialog);
   const previous = button('right','Предыдущее видео (←)',()=>move(-1),dialog);
   previous.className = 'view-left';
@@ -40,6 +42,11 @@ export function viewerControls(dialog, tile, voice,move) {
     button.innerHTML = icon(glyph,19);
   }
   function sync() {
+    if (mini) {
+      const on = compact();
+      mini.setAttribute('aria-pressed',String(on));
+      state(mini,false,on?'expand':'mini',on?'Вернуть размер окна':'Поверх окон');
+    }
     const blocked = voice.serverMuted || voice.mic.missing;
     const muted = blocked || voice.muted || voice.deafened;
     mic.disabled = blocked;
@@ -51,8 +58,29 @@ export function viewerControls(dialog, tile, voice,move) {
 
   const steps = [1,1.25,1.5,2,2.5,3,4];
   let step = 0, x = 0, y = 0, drag, timer;
+  const remote = !root.classList.contains('video-self');
+  let sample, statsTimer, fps;
+  function measure() {
+    statsTimer = null;
+    if (dialog.classList.contains('idle') || document.hidden) {
+      sample = fps = null;
+    } else {
+      const {totalVideoFrames,droppedVideoFrames} = video.getVideoPlaybackQuality();
+      const frames = totalVideoFrames - droppedVideoFrames;
+      const now = performance.now();
+      fps = sample && Math.round(1000*(frames-sample.frames)/(now-sample.now));
+      sample = {frames,now};
+      statsTimer = setTimeout(measure,1200);
+    }
+    size();
+  }
+  function size() {
+    if (remote && video.videoWidth) caption.dataset.size = video.videoWidth+'×'+video.videoHeight+
+      (fps>0 ? ' · '+fps+' FPS' : '');
+  }
   function wake() {
     dialog.classList.remove('idle');
+    if (remote && !statsTimer && video.getVideoPlaybackQuality) measure();
     clearTimeout(timer);
     timer = setTimeout(()=>dialog.classList.add('idle'),2600);
   }
@@ -69,8 +97,7 @@ export function viewerControls(dialog, tile, voice,move) {
     video.style.scale = steps[step];
   }
   function resize() {
-    if (video.videoWidth && !root.classList.contains('video-self'))
-      caption.dataset.size = video.videoWidth+'×'+video.videoHeight;
+    size();
     position();
   }
   function zoom(delta,event) {
@@ -104,7 +131,7 @@ export function viewerControls(dialog, tile, voice,move) {
     y = e.clientY-drag.y;
     position();
   });
-  listen(view,'click',()=>{ if (!step) dialog.close(); });
+  listen(view,'click',()=>{ if (!step && !compact()) dialog.close(); });
   listen(dialog,'pointermove',wake);
   listen(dialog,'pointerdown',wake);
   listen(dialog,'keydown',e=>{
@@ -132,6 +159,7 @@ export function viewerControls(dialog, tile, voice,move) {
     navigation(count) { previous.hidden = next.hidden = count < 2; },
     destroy() {
       clearTimeout(timer);
+      clearTimeout(statsTimer);
       events.abort();
       for (const control of [tools,close,previous,next]) control.remove();
       delete caption.dataset.size;

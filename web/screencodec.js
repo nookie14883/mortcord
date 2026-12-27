@@ -163,15 +163,22 @@ export function encodeScreen(track, settings, output, fail) {
     const width = Math.max(2,2*Math.floor(frame.displayWidth*scale/2));
     const height = Math.max(2,2*Math.floor(frame.displayHeight*scale/2));
     const framerate = Math.min(screen ? screenFps : baseFps,maxFps);
-    if (!format || width !== format.width || height !== format.height || level !== format.level) {
+    // On dense text VP8 can overspend its budget after *every* periodic
+    // key. Reinitialize at the usual key boundaries for a few seconds so
+    // the next delta fits. Leave camera and uncomplicated screens alone.
+    const periodicKey = periodic || now-lastKey >= KEY_MS;
+    const guard = screen && !level && now-lastOverflow < 8000;
+    if (!format || width !== format.width || height !== format.height || level !== format.level ||
+        (periodicKey && (guard || format.guard))) {
       if (format) encoder.reset();
-      const bitrate = Math.min(rate, maxRate, Math.max(130000, Math.round(width*height*Math.min(baseFps,maxFps)*.18)));
+      const cap = guard ? Math.min(rate,800000) : rate;
+      const bitrate = Math.min(cap, maxRate, Math.max(130000, Math.round(width*height*Math.min(baseFps,maxFps)*.18)));
       encoder.configure({codec:'vp8', width,height,framerate,bitrate,bitrateMode:'constant',
         latencyMode:'realtime', contentHint:screen ? 'text' : 'motion'});
-      format = {width,height,level};
+      format = {width,height,level,guard};
       request = true;
     }
-    const keyFrame = !format.sent || periodic || now-lastKey >= KEY_MS || (request && now-lastKey >= 250);
+    const keyFrame = !format.sent || periodicKey || (request && now-lastKey >= 250);
     timestamp = Math.max(timestamp+1, Math.round(now*1000));
     const timed = new VideoFrame(frame,{timestamp});
     try { encoder.encode(timed,{keyFrame}); }
@@ -253,10 +260,11 @@ export function decodeScreen(fail) {
     }
     writing = false;
   }
+  const busy = () => decoder?.decodeQueueSize >= 4;
   function push(bytes,key) {
     if (closed) return false;
     if (!valid(bytes,key)) { reset(); return false; }
-    if (decoder?.decodeQueueSize >= 4) reset();
+    if (busy()) reset();
     try {
       if (!decoder) {
         if (!key) return false;
@@ -271,5 +279,5 @@ export function decodeScreen(fail) {
       return true;
     } catch { reset(); return false; }
   }
-  return {track,push,reset,close};
+  return {track,push,reset,close,get busy() {return busy();}};
 }

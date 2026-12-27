@@ -496,6 +496,10 @@ unsafe extern "system" fn profile_message(_: Raw, view: Raw, args: Raw) -> HRESU
             super::set_call(value == "call:active");
             return S_OK;
         }
+        if matches!(value.as_str(), "viewer:mini" | "viewer:normal") {
+            super::mini::request(value == "viewer:mini");
+            return S_OK;
+        }
         if value == "presence:check" {
             use windows_sys::Win32::System::SystemInformation::GetTickCount;
             use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -620,6 +624,13 @@ pub(super) fn focus() {
 }
 pub(super) fn ptt(down: bool) {
     post(if down { w!("ptt:down") } else { w!("ptt:up") });
+}
+pub(super) fn viewer_mode(mini: bool) {
+    post(if mini {
+        w!("viewer:mini")
+    } else {
+        w!("viewer:normal")
+    });
 }
 pub(super) fn post_invite(link: &str) -> bool {
     let message = wide(std::ffi::OsStr::new(&format!("invite:{link}")));

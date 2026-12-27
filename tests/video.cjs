@@ -157,12 +157,37 @@ async function frame(page, kind) {
 
 async function viewer(page) {
   const focus = page.locator('dialog.video-focus[open]')
+  await page.evaluate(()=>{
+    // Simulate only the two trusted WebView2 window messages.
+    const bridge = new EventTarget()
+    window.viewRequests = []
+    bridge.postMessage = data=>{
+      if (!data.startsWith('viewer:')) return
+      viewRequests.push(data)
+      bridge.dispatchEvent(new MessageEvent('message',{data}))
+    }
+    window.chrome ??= {}
+    window.chrome.webview = bridge
+  })
   await page.locator('#videos .video-tile:not(.video-self) .video-view').click()
-  await focus.locator('.video-caption[data-size]').waitFor()
+  await focus.locator('.video-caption[data-size$=" FPS"]').waitFor({timeout:6000})
   const zoom = focus.locator('.view-expand')
   assert.equal(await zoom.innerText(),'100%')
+  const mini = focus.locator('.view-mini')
+  assert.equal(await mini.getAttribute('aria-pressed'),'false')
+  await mini.click()
+  await page.setViewportSize({width:480,height:270})
+  await focus.locator('.video-view').click()
+  assert.equal(await mini.getAttribute('aria-pressed'),'true')
+  await preview(page,'viewer-mini')
   await focus.locator('.view-right').click()
   await focus.locator('.video-self[data-kind=camera]').waitFor()
+  assert.equal(await mini.getAttribute('title'),'Вернуть размер окна')
+  await page.setViewportSize({width:320,height:200})
+  await preview(page,'viewer-mini-small')
+  await mini.click()
+  assert.equal(await mini.getAttribute('aria-pressed'),'false')
+  await page.setViewportSize({width:1360,height:840})
   await page.keyboard.press('ArrowLeft')
   await focus.locator('.video-tile:not(.video-self)[data-kind=screen]').waitFor()
   assert.equal(await focus.locator('.view-tools').count(),1)
@@ -194,11 +219,16 @@ async function viewer(page) {
   await page.setViewportSize({width:400,height:640})
   await page.keyboard.press('=')
   await preview(page,'viewer-narrow')
+  await mini.click()
   await focus.locator('.view-close').click()
   await page.locator('dialog.video-focus').waitFor({state:'detached'})
+  assert.deepEqual(await page.evaluate(()=>viewRequests),['viewer:mini','viewer:normal','viewer:mini','viewer:normal'])
   await page.setViewportSize({width:1360,height:840})
   await frame(page,'screen')
   assert.equal(await page.locator('#videos .video-tile:not(.video-self) video').evaluate(v=>v.style.scale),'')
+  // The next remote pause must release the pin even without a local click.
+  await page.locator('#videos .video-tile:not(.video-self) .video-view').click()
+  await mini.click()
 }
 
 async function changeDisplay(page,viewer) {
@@ -308,6 +338,7 @@ async function main() {
     await frame(b,'camera')
     await b.locator('#videos .video-view').click()
     await b.locator('dialog.video-focus[open] video').waitFor()
+    assert.equal(await b.locator('.view-mini').count(),0)
     assert.ok(await b.locator('dialog.video-focus .view-right').isHidden())
     await b.keyboard.press('Escape')
     await b.locator('dialog.video-focus').waitFor({state:'detached'})
@@ -345,6 +376,11 @@ async function main() {
     await viewer(a)
     await b.locator('#videos .video-pause').click()
     await b.locator('#videos .paused').waitFor()
+    await a.locator('dialog.video-focus').waitFor({state:'detached'})
+    assert.deepEqual(await a.evaluate(()=>{
+      delete window.chrome.webview
+      return viewRequests.slice(4)
+    }),['viewer:mini','viewer:normal'])
     await a.locator('#videos .video-tile:not(.video-self)').waitFor({state:'detached'})
     assert.ok(await b.evaluate(()=>!sources[0].enabled && sources[0].readyState==='live'))
     await preview(b,'paused')
