@@ -664,6 +664,7 @@ function render() {
   renderNav()
   renderMessages(old!==channelId)
   if(old!==channelId) {
+    mentions.resume(old)
     $('.server-tile.current')?.scrollIntoView({block:'nearest'})
     $('#channels [data-action=open].selected')?.scrollIntoView({block:'nearest'})
   }
@@ -864,12 +865,24 @@ async function action(button) {
     case 'dismiss': drawer(); break
     case 'search': toggleSearch(); break
     case 'searchAll': searchAll();break
+    case 'searchUser':
+      if(n===state.me || server?.members.some(m=>m.id===n)) {
+        drawer()
+        bookmarks.byUser(n,$('#search').hidden?'':search.value)
+      }
+      break
     case 'switchChat': drawer();switcher.show();break
     case 'bookmarks': drawer();bookmarks.show();break
     case 'inbox': drawer();bookmarks.inbox();break
     case 'bookmark': bookmarks.toggle(n);break
     case 'findMember': findMember(true); break
     case 'endFind': findMember(false); break
+    case 'unreadFrom':
+      if(!mentions.markUnread(n)) return notify('Сообщение уже недоступно')
+      if(!$('#search').hidden) toggleSearch()
+      else renderMessages()
+      timeline.toUnread()
+      break
     case 'readServer':
     case 'readChannel': mentions.markRead(n,a==='readServer'); renderMessages();break
     case 'server':

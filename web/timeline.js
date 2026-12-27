@@ -24,7 +24,7 @@ export function createTimeline({feed,latest,firstUnread,onResults,escape,avatar,
   // Remember a message, not a document offset. History may be trimmed meanwhile.
   function remember() {
     bookmarks.delete(viewed)
-    if(atBottom()) return
+    if(receipt?.manual || atBottom()) return
     const top=feed.getBoundingClientRect().top
     for(const [id,{node}] of rows) {
       const rect=node.getBoundingClientRect()
@@ -48,13 +48,14 @@ export function createTimeline({feed,latest,firstUnread,onResults,escape,avatar,
   function showStart(node) {
     feed.scrollTop+=node.getBoundingClientRect().top-feed.getBoundingClientRect().top-12
   }
-  firstUnread.addEventListener('click',()=>{
+  function toUnread() {
     const row=rows.get(boundary)
     if(!row) return
     showStart(row.node)
     feed.focus({preventScroll:true})
     updateJump()
-  })
+  }
+  firstUnread.addEventListener('click',toUnread)
   feed.addEventListener('scroll',updateJump,{passive:true})
   // Keep the last line visible when the composer, reply preview or video
   // takes space from the feed. Leave readers of older messages in place.
@@ -101,7 +102,7 @@ export function createTimeline({feed,latest,firstUnread,onResults,escape,avatar,
     // Keep the separator stable while reading. Do not insert one for every
     // live message in an active chat. Only use IDs still in the short history.
     if(jump || filter || !receipt.unread || boundary<receipt.first) boundary=null
-    if(!filter && receipt.first && (jump || changedQuery || !near || !visible)) {
+    if(!filter && receipt.first && (receipt.manual || jump || changedQuery || !near || !visible)) {
       boundary=channel.messages.find(m=>m.id>=receipt.first && m.author!==me)?.id
     }
     const pattern=filter?new RegExp('('+filter.replace(/[.*+?^{}()|[\]\\$]/g,'\\$&')+')','iu'):null
@@ -123,6 +124,7 @@ export function createTimeline({feed,latest,firstUnread,onResults,escape,avatar,
       const date=new Date(m.time*1000)
       const label=date.toDateString()===today?'Сегодня':calendar.format(date)
       const split=!filter && m.id===boundary
+      const held=split && !!receipt.manual
       const grouped=!filter && !split && day===label && previous?.author===m.author &&
         m.time>=previous.time && m.time-previous.time<300
       const divider=day===label?'':label
@@ -131,7 +133,7 @@ export function createTimeline({feed,latest,firstUnread,onResults,escape,avatar,
       const reactions=m.reactions||[]
       // Reuse unchanged nodes even when the API returns new objects or trims history.
       const saved=bookmarked(m.id)
-      const fields=[m.author,m.time,m.text,user.name,!!user.avatar,me,rights.write,filter,divider,grouped,split,saved]
+      const fields=[m.author,m.time,m.text,user.name,!!user.avatar,me,rights.write,filter,divider,grouped,split,held,saved]
       if(tagged) fields.push(display,rights.member.role)
       if(body.reply) fields.push(quote?.author,quote?.text)
       for(const r of reactions) fields.push(r.emoji,r.count,r.mine)
@@ -147,7 +149,8 @@ export function createTimeline({feed,latest,firstUnread,onResults,escape,avatar,
         `<button class="author-face" data-action="member" data-id="${m.author}" aria-label="Профиль · ${escape(user.name)}">${avatar(m.author)}</button>`
       template.innerHTML=`<article data-message="${m.id}" data-user-id="${m.author}" ${saved?'data-bookmarked aria-label="В закладках"':''} class="message ${me===m.author?'own':''} ${grouped?'grouped':''}">
         ${divider?`<div class="day">${divider}</div>`:''}
-        ${split?'<div class="day new-line" role="separator" aria-label="Новые сообщения">Новые</div>':''}
+        ${held?`<div class="day new-line">Читать отсюда<button data-action="readChannel" data-id="${channel.id}" title="Отметить канал прочитанным">${icon('check',14)}Прочитано</button></div>`:
+          split?'<div class="day new-line" role="separator" aria-label="Новые сообщения">Новые</div>':''}
         ${head}<div class="copy">
           ${grouped?'':`<div class="meta"><button data-action="member" data-id="${m.author}">${escape(user.name)}</button><time>${time}</time>
             ${filter?`<button class="hit-jump" data-action="showResult" data-id="${m.id}" title="Показать в чате">В чат${icon('right',14)}</button>`:''}</div>`}
@@ -200,5 +203,5 @@ export function createTimeline({feed,latest,firstUnread,onResults,escape,avatar,
     updateJump()
     if(changed || jump || changedQuery) onResults(filter,rows,changedQuery)
   }
-  return {render,clear}
+  return {render,clear,toUnread}
 }

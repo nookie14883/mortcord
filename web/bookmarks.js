@@ -16,7 +16,7 @@ function excerpt(text,match,escape) {
     escape(after)+(end+after.length<text.length?'…':'')
 }
 
-function searchableMessages(state,users,inbox) {
+function searchableMessages(state,users,inbox,authorId) {
   const rows=[]
   for(const server of state.servers) {
     const role=inbox && server.members.find(m=>m.id===state.me)?.role
@@ -26,6 +26,7 @@ function searchableMessages(state,users,inbox) {
       if(channel.kind!=='text')continue
       const mine=inbox && new Set(channel.messages.filter(m=>m.author===state.me).map(m=>m.id))
       for(const message of channel.messages) {
+        if(authorId && message.author!==authorId)continue
         let reason=''
         if(inbox) {
           if(message.author===state.me)continue
@@ -41,9 +42,9 @@ function searchableMessages(state,users,inbox) {
   return rows.sort((a,b)=>b.message.time-a.message.time||b.message.id-a.message.id)
 }
 
-function findMessages(index,{state,users},query,inbox,scope) {
-  if(!query && !inbox && scope==='all')return []
-  if(!index.has(state))index.set(state,searchableMessages(state,users,inbox))
+function findMessages(index,{state,users},query,inbox,scope,authorId) {
+  if(!query && !inbox && !authorId && scope==='all')return []
+  if(!index.has(state))index.set(state,searchableMessages(state,users,inbox,authorId))
   const rows=index.get(state)
   if(!query && scope==='all')return rows
   const literal=query.replace(/[.*+?^{}()|[\]\\$]/g,'\\$&').replace(/[её]/giu,'[её]')
@@ -115,12 +116,15 @@ export function createBookmarks({context,dialog,modal,escape,notify,storage,go,o
     sync()
     onChange()
   }
-  function show(prefix='bookmark',initial='') {
+  function show(prefix='bookmark',initial='',authorId=0) {
     const inbox=prefix==='inbox', savedOnly=prefix==='bookmark'
     const heading=inbox?'Для вас':savedOnly?'Закладки':'Поиск по всем чатам'
     modal(heading,`<section class="message-picker" id="${inbox?'inbox':savedOnly?'bookmarks':'allSearch'}">
-      <label>${icon('search',18)}<input id="${prefix}Query" autofocus type="text" autocomplete="off" spellcheck="false" maxlength="120"
-        placeholder="${prefix==='all'?'Текст сообщения или имя файла':'Текст, автор или канал'}" aria-label="${inbox?'Поиск в ответах и упоминаниях':savedOnly?'Поиск по закладкам':heading}" aria-controls="${prefix}List"></label>
+      <div class="picker-query">
+        <label>${icon('search',18)}<input id="${prefix}Query" autofocus type="text" autocomplete="off" spellcheck="false" maxlength="120"
+          placeholder="${prefix==='all'?'Текст сообщения или имя файла':'Текст, автор или канал'}" aria-label="${inbox?'Поиск в ответах и упоминаниях':savedOnly?'Поиск по закладкам':heading}" aria-controls="${prefix}List"></label>
+        ${authorId?`<button id="allAuthor" type="button"><span class="cut"></span>${icon('close',15)}</button>`:''}
+      </div>
       ${prefix==='all'?`<div id="allFilters" role="group" aria-label="Тип сообщения">
         <button type="button" data-filter="all" aria-pressed="true">Все</button>
         <button type="button" data-filter="files" aria-pressed="false" title="Все вложения, включая изображения">${icon('file',15)}Файлы</button>
@@ -135,11 +139,12 @@ export function createBookmarks({context,dialog,modal,escape,notify,storage,go,o
     const input=panel.querySelector('input')
     const placeholder=input.placeholder
     const filters=panel.querySelector('#allFilters')
+    const authorFilter=panel.querySelector('#allAuthor')
     const list=panel.querySelector('.picker-list')
     const empty=panel.querySelector('.picker-empty')
     const count=panel.querySelector('footer span')
     // Reuse formatted text only while searching this snapshot in this dialog.
-    const index=new WeakMap()
+    let index=new WeakMap()
     input.value=initial
     if(initial)input.select()
     let previous,active,limit=batch,scope='all'
@@ -151,10 +156,20 @@ export function createBookmarks({context,dialog,modal,escape,notify,storage,go,o
       row.scrollIntoView({block:'nearest'})
     }
     panel.update=savedRows=>{
-      const {users}=context()
+      const {users,state}=context()
+      const unavailable=authorId && (!users.has(authorId) || !state.servers.some(s=>s.members.some(m=>m.id===authorId)))
+      if(authorId) {
+        const name=unavailable?'Недоступен':'@'+users.get(authorId).name
+        if(authorFilter.firstElementChild.textContent!==name) {
+          authorFilter.firstElementChild.textContent=name
+          authorFilter.title='Снять фильтр по автору · '+name
+          authorFilter.setAttribute('aria-label',authorFilter.title)
+          previous=null
+        }
+      }
       const query=input.value.trim().replace(/\s+/g,' ')
-      const rows=savedOnly?savedRows:findMessages(index,context(),query,inbox,scope)
-      if(count)count.textContent=query || scope!=='all'?'Найдено в истории · '+rows.length:
+      const rows=savedOnly?savedRows:unavailable?[]:findMessages(index,{state,users},query,inbox,scope,authorId)
+      if(count)count.textContent=query || scope!=='all' || authorId?'Найдено в истории · '+rows.length:
         inbox?'Ответы и упоминания · '+rows.length:'В доступной истории'
       const words=savedOnly && queryWords(query)
       let html=''
@@ -181,8 +196,9 @@ export function createBookmarks({context,dialog,modal,escape,notify,storage,go,o
       if(list.contains(document.activeElement))input.focus({preventScroll:true})
       list.innerHTML=html
       empty.hidden=!!html
-      empty.textContent=query?'Ничего не найдено':inbox?'Здесь появятся ответы на ваши сообщения и упоминания вас или вашей роли.':
+      empty.textContent=unavailable?'Участник больше недоступен.':query?'Ничего не найдено':inbox?'Здесь появятся ответы на ваши сообщения и упоминания вас или вашей роли.':
         savedOnly?'Нажмите правой кнопкой на сообщение и выберите «В закладки».':
+        authorId?'У этого автора нет подходящих сообщений в доступной истории.':
         scope==='files'?'В доступной истории нет файлов.':scope==='images'?'В доступной истории нет изображений.':
         'Введите текст или выберите тип вложения.'
       highlight(list.querySelector('[data-id="'+selected+'"]')||list.firstElementChild)
@@ -210,6 +226,13 @@ export function createBookmarks({context,dialog,modal,escape,notify,storage,go,o
     }
     function reset() {active=null;previous=null;limit=batch;sync()}
     input.oninput=reset
+    if(authorFilter)authorFilter.onclick=()=>{
+      authorId=0
+      authorFilter.remove()
+      index=new WeakMap()
+      reset()
+      input.focus({preventScroll:true})
+    }
     if(filters)filters.onclick=e=>{
       const button=e.target.closest('button')
       if(!button)return
@@ -230,5 +253,9 @@ export function createBookmarks({context,dialog,modal,escape,notify,storage,go,o
     }
     sync()
   }
-  return {sync,toggle,show,inbox:()=>show('inbox'),search:initial=>show('all',initial),has:id=>saved.has(id)}
+  function byUser(id,initial='') {
+    if(!context().users.has(id))return notify('Участник больше недоступен.')
+    show('all',initial,id)
+  }
+  return {sync,toggle,show,byUser,inbox:()=>show('inbox'),search:initial=>show('all',initial),has:id=>saved.has(id)}
 }

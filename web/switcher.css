@@ -15,6 +15,14 @@
 #switchFilters button[aria-pressed=true] span {color:inherit}
 #switchFilters button:disabled {color:var(--muted);background:none;opacity:.65}
 :is(#switcher,.message-picker) label {position:relative;display:flex;align-items:center;margin:0 3px 8px}
+.picker-query {display:flex;flex:none;align-items:center;gap:6px;margin-bottom:8px}
+#dialog .picker-query label {flex:1;min-width:0;margin-block:0}
+#allAuthor {
+  max-width:42%;height:34px;padding:0 9px;margin-right:3px;gap:5px;
+  background:var(--active);color:var(--accent);font-size:13px;font-weight:600;
+}
+#allAuthor svg {flex:none}
+#allAuthor:hover {background:var(--field);color:var(--fg)}
 :is(#switcher,.message-picker) label svg {position:absolute;left:13px;color:var(--muted);pointer-events:none}
 :is(#switcher,.message-picker) label:focus-within svg {color:var(--accent)}
 :is(#switcher,.message-picker) :is(#switchQuery,#bookmarkQuery,#allQuery,#inboxQuery) {margin:0;padding:11px 12px 11px 40px;font-size:15px}

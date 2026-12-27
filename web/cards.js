@@ -1,7 +1,18 @@
 // Профиль, статус и оформление.
 import {icon} from './icons.js'
-import {bannerFile} from './banner.js'
 import {prepareAvatar} from './profile.js'
+
+// Failed imports stay in the document's module map. Retry once with a
+// distinct local URL, and never retry decoding a user-selected file.
+let bannerTools
+function loadBannerTools() {
+  return bannerTools??=import('./banner.js').catch(error=>{
+    if(!(error instanceof TypeError)) throw error
+    return import('./banner.js?retry=1')
+  }).catch(()=>{
+    throw new Error('Не удалось загрузить редактор обложки. Перезапустите Mortcord и попробуйте снова.')
+  })
+}
 
 const labels={online:'В сети',away:'Нет на месте',dnd:'Не беспокоить',offline:'Не в сети'}
 export const statusOf=u=>!u.online?'offline':u.status==='away'||u.status==='dnd'?u.status:'online'
@@ -99,6 +110,8 @@ export function profileCards({context,dialog,modal,escape,avatar,api,notify,reso
       loading(true)
       error.textContent=''
       try {
+        const {bannerFile}=await loadBannerTools()
+        if(!form.isConnected) return
         const data=await bannerFile(file,kind==='server')
         const img=new Image()
         img.src=data

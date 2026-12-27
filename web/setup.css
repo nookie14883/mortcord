@@ -1,6 +1,11 @@
 #loading {display:grid;place-items:center;min-height:100dvh;color:var(--soft);text-align:center;padding:24px;overflow-wrap:anywhere}
 #loading img {display:block;margin:0 auto 15px}
-#loading section {max-width:38ch;min-width:0}
+#loading section {position:relative;max-width:38ch;min-width:0}
+#reloadStart {
+  position:absolute;inset:auto 0 auto 0;padding:8px 0;
+  text-underline-offset:3px;animation:wait-for-boot 1.5s;
+}
+@keyframes wait-for-boot {from,to {visibility:hidden}}
 #start {display:flex;flex-direction:column;min-height:100dvh}
 .start-header,#start-tools,.profile-id,.invite-code,.avatar-picker {display:flex;align-items:center;gap:12px}
 .start-header {justify-content:space-between;padding:16px clamp(16px,3vw,54px)}

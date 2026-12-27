@@ -34,6 +34,82 @@ export function viewerControls(dialog, tile, voice, move, pin) {
   const previous = button('right','Предыдущее видео (←)',()=>move(-1),dialog);
   previous.className = 'view-left';
   const next = button('right','Следующее видео (→)',()=>move(1),dialog);
+  const remote = !root.classList.contains('video-self');
+  const speaker = remote && Number.isSafeInteger(tile.id) && tile.id > 0
+    ? personalVolume(tile.id) : null;
+
+  // Keep the author's level separate from the headphones, which control the whole call.
+  function personalVolume(id) {
+    const group = document.createElement('div');
+    group.className = 'view-person';
+    dialog.append(group);
+    const mute = button('volume','Громкость собеседника',()=>{
+      set(voice.volume(id) ? 0 : voice.previousVolume(id),true);
+    },group);
+    mute.setAttribute('aria-keyshortcuts','Shift+F10');
+    const panel = document.createElement('div');
+    panel.className = 'view-level';
+    panel.hidden = true;
+    panel.innerHTML = '<input type="range" min="0" max="200" aria-label="Громкость собеседника">' +
+      '<button type="button" title="Вернуть 100%" aria-label="Вернуть громкость собеседника на 100%"></button>';
+    group.append(panel);
+    const range = panel.firstElementChild, value = panel.lastElementChild;
+    function sync() {
+      const level = voice.volume(id);
+      if (value.textContent === level+'%') return;
+      if (mute.getAttribute('aria-pressed')!==String(!level)) {
+        const label = level ? 'Заглушить собеседника у себя' : 'Вернуть голос собеседника · '+voice.previousVolume(id)+'%';
+        mute.title = label+' · Колесо для громкости · ПКМ для настройки';
+        mute.setAttribute('aria-label',label);
+        mute.setAttribute('aria-pressed',String(!level));
+        mute.innerHTML = icon(level?'volume':'volumeOff',18);
+      }
+      delete mute.dataset.wheelLevel;
+      range.value = level;
+      range.setAttribute('aria-valuetext',level+'%');
+      value.textContent = level+'%';
+    }
+    function set(level,save) {
+      if (!dialog.open || tile.dialog!==dialog || !voice.channelId) return;
+      voice.setVolume(id,level,save);
+      sync();
+    }
+    function hide() { panel.hidden = true; }
+    function open(e) {
+      e.preventDefault();
+      e.stopPropagation();
+      wake();
+      panel.hidden = false;
+      range.focus({preventScroll:true});
+    }
+    listen(mute,'contextmenu',open);
+    listen(caption,'contextmenu',open);
+    listen(mute,'keydown',e=>{
+      if (e.key==='ContextMenu' || (e.shiftKey && e.key==='F10')) open(e);
+    });
+    listen(dialog,'pointerdown',e=>{ if (!group.contains(e.target)) hide(); });
+    listen(dialog,'focusin',e=>{ if (!group.contains(e.target)) hide(); });
+    listen(window,'blur',hide);
+    listen(group,'keydown',e=>{
+      if (panel.hidden || e.key!=='Escape') return;
+      e.preventDefault();
+      hide();
+      mute.focus({preventScroll:true});
+    });
+    listen(range,'input',()=>set(range.valueAsNumber,false));
+    listen(range,'change',()=>set(range.valueAsNumber,true));
+    listen(value,'click',()=>set(100,true));
+    listen(group,'wheel',e=>{
+      const direction = volumeStep(e,group);
+      if (!direction) return;
+      wake();
+      set(voice.volume(id)+direction,true);
+      mute.dataset.wheelLevel = value.textContent;
+      clearTimeout(mute.volumeTimer);
+      mute.volumeTimer = setTimeout(()=>delete mute.dataset.wheelLevel,900);
+    });
+    return {sync,destroy() { clearTimeout(mute.volumeTimer); group.remove(); }};
+  }
 
   function state(button,off,glyph,label) {
     const key = !button.disabled && (button === mic ? 'M' : button === audio ? 'D' : '');
@@ -48,6 +124,7 @@ export function viewerControls(dialog, tile, voice, move, pin) {
     button.innerHTML = icon(glyph,19);
   }
   function sync() {
+    speaker?.sync();
     if (mini) {
       const on = compact();
       mini.setAttribute('aria-pressed',String(on));
@@ -64,7 +141,6 @@ export function viewerControls(dialog, tile, voice, move, pin) {
 
   const steps = [1,1.25,1.5,2,2.5,3,4];
   let step = 0, x = 0, y = 0, drag, frame, fittedWidth, fittedHeight;
-  const remote = !root.classList.contains('video-self');
   const idleMs = 2600;
   let timer, hideAt, sample, statsTimer, fps;
   function measure() {
@@ -182,7 +258,7 @@ export function viewerControls(dialog, tile, voice, move, pin) {
   listen(dialog,'keydown',e=>{
     e.stopPropagation();
     wake();
-    if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || e.target.type==='range') return;
     if (e.key==='+' || e.key==='=') zoom(1);
     else if (e.key==='-') zoom(-1);
     else if (e.key==='0') zoom(-step);
@@ -207,6 +283,7 @@ export function viewerControls(dialog, tile, voice, move, pin) {
       clearTimeout(timer);
       clearTimeout(statsTimer);
       events.abort();
+      speaker?.destroy();
       for (const control of [tools,close,previous,next]) control.remove();
       delete caption.dataset.size;
       video.style.translate = video.style.scale = '';

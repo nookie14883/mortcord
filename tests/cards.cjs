@@ -139,7 +139,7 @@ async function user(browser,name) {
     const url=new URL(request.url())
     const reason=request.failure()?.errorText
     if(url.origin===host && /^\/[\w.-]*$/.test(url.pathname) && /^net::ERR_[A-Z_]+$/.test(reason) &&
-       !(['/client.json','/timeline.js','/app.js'].includes(url.pathname) && reason==='net::ERR_FAILED'))
+       !(['/client.json','/timeline.js','/app.js','/boot.js','/style.css','/banner.js'].includes(url.pathname) && reason==='net::ERR_FAILED'))
       console.warn('Локальная загрузка',url.pathname,reason)
   })
   p.on('response',res=>{if(res.status()>=400) errors.push('HTTP '+res.status())})
@@ -175,6 +175,29 @@ async function assign(page,name,role) {
 
 async function scenario(browser) {
   const [a,b]=await Promise.all(['Лина','Марк'].map(name=>user(browser,name)))
+  stage='Ссылка повтора работает с клавиатуры даже при потере загрузчика'
+  const boot=host+'/boot.js'
+  await a.route(boot,route=>route.abort('failed'),{times:1})
+  await a.reload()
+  const restart=a.getByRole('link',{name:'Открыть Mortcord заново'})
+  await restart.waitFor()
+  assert.equal(await restart.getAttribute('href'),'/')
+  await restart.press('Enter')
+  await a.locator('#home').waitFor()
+  assert.ok(await a.locator('#reloadStart').isHidden())
+  stage='Повтор загрузки оформления до запуска приложения'
+  const css=host+'/style.css'
+  let styles=0, launches=0
+  const brokenStyle=route=>++styles===1?route.abort('failed'):route.fallback()
+  const countApp=request=>{if(request.url()===host+'/app.js')launches++}
+  a.on('request',countApp)
+  await a.route(css,brokenStyle)
+  await a.reload()
+  await a.locator('#home').waitFor()
+  await a.unroute(css,brokenStyle)
+  a.off('request',countApp)
+  assert.equal(styles,2)
+  assert.equal(launches,1)
   stage='Восстановление после потери одного модуля интерфейса'
   let modules=0
   const timeline=host+'/timeline.js'
@@ -186,6 +209,13 @@ async function scenario(browser) {
   await a.unroute(timeline,dropped)
   stage='Остановка автоповтора при двух сбоях загрузки приложения'
   const app=host+'/app.js'
+  const banner=host+'/banner.js*'
+  const bannerRequests=[]
+  const firstDrop=route=>{
+    bannerRequests.push(new URL(route.request().url()).search)
+    return bannerRequests.length===1?route.abort('failed'):route.fallback()
+  }
+  await a.route(banner,firstDrop)
   let requests=0
   const offline=route=>{requests++;return route.abort('failed')}
   await a.route(app,offline)
@@ -222,6 +252,7 @@ async function scenario(browser) {
   await a.fill('#edit textarea[name=bio]',bio)
   await a.selectOption('#edit select[name=status]','dnd')
   const pick=a.locator('#edit .art-picker input')
+  assert.equal(bannerRequests.length,0,'Редактор обложки загружается при выборе файла')
   await pick.setInputFiles({name:'small.gif',mimeType:'image/gif',buffer:moon('private')})
   await art(a,'#edit .art-picker','gif')
   const cleaned=await a.locator('#edit').evaluate(el=>el.art.split(',')[1])
@@ -230,6 +261,8 @@ async function scenario(browser) {
   await pick.setInputFiles({name:'moon.gif',mimeType:'image/gif',buffer:moon()})
   await a.waitForFunction(()=>!document.querySelector('#edit').artBusy)
   await art(a,'#edit .art-picker','gif')
+  assert.deepEqual(bannerRequests,['','?retry=1'],'Повторная обработка использует загруженный модуль')
+  await a.unroute(banner,firstDrop)
   stage='Аватар сохраняется вместе с черновиком профиля'
   await a.click('#edit [data-action=userAvatar]')
   await a.press('#avatarFile','Escape')
@@ -360,6 +393,15 @@ async function scenario(browser) {
   await a.keyboard.press('Escape')
   await hidden(a.locator('#dialog'))
   assert.ok(await author.evaluate(el=>document.activeElement===el))
+  stage='Два обрыва загрузки редактора не блокируют форму профиля'
+  let failures=0
+  await b.route(banner,route=>{failures++;return route.abort('failed')})
+  await profile(b)
+  await b.locator('#edit .art-picker input').setInputFiles({name:'moon.gif',mimeType:'image/gif',buffer:moon()})
+  await b.locator('#edit #error').filter({hasText:'Не удалось загрузить редактор обложки'}).waitFor()
+  assert.equal(failures,2)
+  assert.ok(await b.locator('#edit .primary').isEnabled())
+  await b.keyboard.press('Escape')
   assert.deepEqual(errors,[])
 }
 

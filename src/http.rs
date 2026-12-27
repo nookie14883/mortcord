@@ -401,6 +401,15 @@ mod tests {
     }
 
     #[test]
+    fn cover_editor_is_embedded_and_available_for_retry() {
+        let (mime, editor) = asset("/banner.js?retry=1").unwrap();
+        assert_eq!(mime, "text/javascript");
+        assert_eq!(editor, include_str!("../web/banner.js"));
+        assert_eq!(asset("/banner.js"), Some((mime, editor)));
+        assert!(asset("/unknown.js?retry=1").is_none());
+    }
+
+    #[test]
     fn serves_only_embedded_assets() {
         assert!(asset("/?profile=2").is_some());
         assert!(asset("/search.js").is_some());

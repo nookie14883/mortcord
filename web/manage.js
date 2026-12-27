@@ -128,11 +128,13 @@ export function management({context,dialog,modal,api,refresh,notify,escape,actio
       const inVoice=node.matches('.listener')
       if(who===state.me) {
         rows=item('profile','settings','Мой профиль')+item('userAvatar','image','Изменить аватар')+item('audio','audio','Микрофон и звук')
+        rows+=item('searchUser','search','Мои сообщения',who)
         if(inVoice && voice.channelId) rows+=item('mute','muted',voice.muted?'Включить микрофон':'Отключить микрофон')
       } else {
         if(inVoice) rows=volumeMenu(voice,who)
         if(person && rights.write) rows+=item('mention','mention','Упомянуть',who)
         if(person) rows+=item('member','people','Профиль',who)
+        if(person) rows+=item('searchUser','search','Найти сообщения',who)
         if(person?.canAssign) rows+=item('quickRole','shield','Назначить роль',who)
         if(person?.canMute) {
           if(inVoice) rows+=item('muteVoice','muted',person.voiceMuted?'Вернуть голос':'Отключить микрофон',who,false,person.voiceMuted)
@@ -148,11 +150,13 @@ export function management({context,dialog,modal,api,refresh,notify,escape,actio
       const mid=Number(node.dataset.message)
       const selection=getSelection()
       if(!selection.isCollapsed && selection.containsNode(node,true)) return
-      if(!context().channel?.messages.some(m=>m.id===mid)) return
+      const message=context().channel?.messages.find(m=>m.id===mid)
+      if(!message) return
       heading='Сообщение'
       rows=(rights.write?item('reply','reply','Ответить',mid):'')+
         item('copyMessage','copy',node.querySelector('.file-card')?'Копировать имя файла':'Копировать текст',mid)+
         item('bookmark','bookmark',bookmarks.has(mid)?'Убрать из закладок':'В закладки',mid)
+      if(message.author!==state.me) rows+=item('unreadFrom','clock','Отметить непрочитанным',mid)
     } else if(node.matches('.channel')) {
       const c=server.channels.find(c=>c.id===id)
       if(!c) return

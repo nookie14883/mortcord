@@ -227,7 +227,7 @@ export function readReceipts({feed,context,renderNav,storage}) {
   function save() {
     try {localStorage.setItem(slot,JSON.stringify(book))} catch {}
   }
-  // Храним только счётчики и последний обработанный ID. Выпавшие из короткой
+  // Храним только ID, счётчики и флаг ручной отметки. Выпавшие из короткой
   // истории сообщения остаются непрочитанными, повторный опрос не удваивает их.
   function observe(state,profileId) {
     if(!slot) {
@@ -271,7 +271,14 @@ export function readReceipts({feed,context,renderNav,storage}) {
       }
       servers.set(server.id,total(Object.values(records)))
       records.last=newest
+      if(known && Object.keys(known).some(id=>!Object.hasOwn(records,id))) changed=true
       book[server.id]=records
+    }
+    // Drop counters as soon as the corresponding server or channel disappears.
+    for(const id of Object.keys(book)) {
+      if(servers.has(Number(id))) continue
+      delete book[id]
+      changed=true
     }
     if(changed) save()
   }
@@ -281,7 +288,8 @@ export function readReceipts({feed,context,renderNav,storage}) {
       feed.clientHeight>0
   }
   function reading() {
-    return channels.get(context().channel?.id)?.unread && visible() &&
+    const row=channels.get(context().channel?.id)
+    return row?.unread && !row.manual && visible() &&
       feed.scrollHeight-feed.scrollTop-feed.clientHeight<8
   }
   function check() {
@@ -314,12 +322,42 @@ export function readReceipts({feed,context,renderNav,storage}) {
   document.addEventListener('close',()=>requestAnimationFrame(check),true)
   const channel=id=>channels.get(id)||empty
   const server=id=>servers.get(id)||empty
+  // Opening the same conversation later resumes normal read-on-scroll.
+  function resume(id) {
+    const row=channels.get(id)
+    if(!row?.manual) return
+    delete row.manual
+    save()
+  }
+  function markUnread(id) {
+    const {state,channel,rights}=context()
+    const row=channels.get(channel?.id)
+    if(!row) return false
+    const start=channel.messages.findIndex(m=>m.id===id && m.author!==state.me)
+    if(start<0) return false
+    clearTimeout(timer)
+    timer=null
+    Object.assign(row,empty,{first:id,manual:true})
+    for(const message of channel.messages.slice(start)) {
+      if(message.author===state.me) continue
+      row.unread++
+      if(addressedTo(message.text,state.me,rights.member.role)) row.mentions++
+    }
+    save()
+    observe(state)
+    renderNav()
+    return true
+  }
   function markRead(id,all) {
     const {state,server}=context()
     const target=all?state.servers.find(s=>s.id===id):server
     if(!target) return
     for(const c of target.channels) {
-      if((all||c.id===id) && channels.has(c.id)) Object.assign(channels.get(c.id),empty,{first:0})
+      if((all||c.id===id) && channels.has(c.id)) {
+        const row=channels.get(c.id)
+        delete row.manual
+        Object.assign(row,empty,{first:0})
+      }
     }
     save()
     observe(state)
@@ -329,5 +367,5 @@ export function readReceipts({feed,context,renderNav,storage}) {
     if(mentions) return `<span class="mention-badge" role="img" aria-label="Упоминаний: ${mentions}">@${mentions>99?'99+':mentions}</span>`
     return unread?`<span class="unread-badge" role="img" aria-label="Непрочитанных: ${unread}"></span>`:''
   }
-  return {observe,check,visible,channel,server,badge,markRead,group:group=>total(group.map(c=>channel(c.id)))}
+  return {observe,check,visible,channel,server,badge,markRead,markUnread,resume,group:group=>total(group.map(c=>channel(c.id)))}
 }

@@ -10,6 +10,8 @@
 .day.new-line {color:var(--accent);margin:0 0 12px;gap:10px;user-select:none}
 .day.new-line::before,.day.new-line::after {background:var(--accent);opacity:.55}
 .day.new-line::after {flex:0 0 12px}
+.new-line button {padding:4px 8px;gap:4px;background:var(--active);color:var(--accent);border-radius:8px}
+.new-line button:hover {background:var(--accent);color:var(--accent-ink)}
 .message-tools {
   display:flex;gap:3px;position:absolute;top:0;right:0;opacity:0;
   pointer-events:none;transition:opacity .13s;
