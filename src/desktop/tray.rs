@@ -33,9 +33,16 @@ enum Audio {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum Video {
+    Screen,
+    Camera,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Call {
     revision: u64,
     audio: Audio,
+    video: Option<Video>,
 }
 
 const FIRST_CALL_ITEM: usize = 3;
@@ -51,6 +58,13 @@ impl Call {
         {
             return None;
         }
+        let (state, video) = if let Some(state) = state.strip_suffix(":screen") {
+            (state, Some(Video::Screen))
+        } else if let Some(state) = state.strip_suffix(":camera") {
+            (state, Some(Video::Camera))
+        } else {
+            (state, None)
+        };
         let audio = match state {
             "on:on" => Audio::Live,
             "off:on" => Audio::Muted,
@@ -61,10 +75,11 @@ impl Call {
         Some(Self {
             revision: u64::from_str_radix(revision, 16).ok()?,
             audio,
+            video,
         })
     }
 
-    fn items(self) -> [(PCWSTR, Option<&'static str>); 3] {
+    fn items(self) -> impl Iterator<Item = (PCWSTR, Option<&'static str>)> {
         let mic = match self.audio {
             Audio::Live => (w!("Выключить микрофон"), Some("mic-off")),
             Audio::Muted => (w!("Включить микрофон"), Some("mic-on")),
@@ -76,27 +91,45 @@ impl Call {
         } else {
             (w!("Отключить звук и микрофон"), Some("sound-off"))
         };
-        [mic, sound, (w!("Покинуть голосовой канал"), Some("leave"))]
+        // Из трея захват можно только остановить, в том числе во время паузы.
+        let stop = self.video.map(|video| match video {
+            Video::Screen => (w!("Остановить показ"), Some("stop-screen")),
+            Video::Camera => (w!("Выключить камеру"), Some("stop-camera")),
+        });
+        [mic, sound]
+            .into_iter()
+            .chain(stop)
+            .chain([(w!("Покинуть голосовой канал"), Some("leave"))])
     }
 
     fn command(self, selected: i32, age: Duration) -> Option<String> {
         if age >= MAX_MENU_AGE {
             return None;
         }
-        let index = (selected as usize).checked_sub(FIRST_CALL_ITEM)?;
-        let action = self.items().get(index)?.1?;
+        let index = usize::try_from(selected)
+            .ok()?
+            .checked_sub(FIRST_CALL_ITEM)?;
+        let action = self.items().nth(index)?.1?;
         Some(format!("tray:{:016x}:{action}", self.revision))
     }
 }
 
-fn tooltip() -> &'static str {
-    match CALL.get().map(|call| call.audio) {
-        None => "Mortcord",
-        Some(Audio::Live) => "Mortcord · Микрофон включён",
-        Some(Audio::Muted) => "Mortcord · Микрофон выключен",
-        Some(Audio::Blocked) => "Mortcord · Микрофон недоступен",
-        Some(Audio::Deafened) => "Mortcord · Звук и микрофон выключены",
-    }
+fn tooltip() -> String {
+    let Some(call) = CALL.get() else {
+        return "Mortcord".into();
+    };
+    let audio = match call.audio {
+        Audio::Live => "Микрофон включён",
+        Audio::Muted => "Микрофон выключен",
+        Audio::Blocked => "Микрофон недоступен",
+        Audio::Deafened => "Звук и микрофон выключены",
+    };
+    let video = match call.video {
+        Some(Video::Screen) => "Показ экрана · ",
+        Some(Video::Camera) => "Камера включена · ",
+        None => "",
+    };
+    format!("Mortcord · {video}{audio}")
 }
 
 // TrackPopupMenu запускает вложенный цикл сообщений. За это время окно
@@ -123,10 +156,11 @@ pub(super) fn update(message: &str) {
         return;
     }
     invalidate_menu();
-    if PRESENT.get() && old.map(|c| c.audio) != next.map(|c| c.audio) {
+    let status = |c: Call| (c.audio, c.video);
+    if PRESENT.get() && old.map(status) != next.map(status) {
         let mut data = icon(window());
         data.uFlags = NIF_TIP | NIF_SHOWTIP;
-        data.szTip = label(tooltip());
+        data.szTip = label(&tooltip());
         unsafe {
             Shell_NotifyIconW(NIM_MODIFY, &data);
         }
@@ -164,7 +198,7 @@ fn add(hwnd: HWND) -> bool {
         data.uCallbackMessage = EVENT;
         data.hIcon = LoadIconW(GetModuleHandleW(null()), 1 as PCWSTR);
         data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
-        data.szTip = label(tooltip());
+        data.szTip = label(&tooltip());
         if data.hIcon.is_null() || Shell_NotifyIconW(NIM_ADD, &data) == 0 {
             return false;
         }
@@ -251,7 +285,7 @@ fn popup(call: Option<Call>) -> HMENU {
         AppendMenuW(menu, MF_STRING, 1, w!("Открыть Mortcord"));
         if let Some(call) = call {
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
-            for (i, (text, action)) in call.items().into_iter().enumerate() {
+            for (i, (text, action)) in call.items().enumerate() {
                 let flags = if action.is_some() {
                     MF_STRING
                 } else {
@@ -327,7 +361,11 @@ fn tray_native_menu_limits_actions_to_the_active_call() {
         assert_eq!(GetMenuItemID(idle, 1), 2);
         DestroyMenu(idle);
         for audio in [Audio::Live, Audio::Muted, Audio::Blocked, Audio::Deafened] {
-            let menu = popup(Some(Call { revision: 1, audio }));
+            let menu = popup(Some(Call {
+                revision: 1,
+                audio,
+                video: None,
+            }));
             assert_eq!(GetMenuItemCount(menu), 7);
             for i in 0..3 {
                 assert_eq!(GetMenuItemID(menu, 2 + i), 3 + i as u32);
@@ -358,6 +396,12 @@ fn tray_rejects_malformed_and_inconsistent_states() {
         "tray:1234567890abcdeg:on:on",
         "tray:+234567890abcdef:on:on",
         "tray:1234567890abcdef:on:on:leave",
+        "tray:1234567890abcdef:on:on:",
+        "tray:1234567890abcdef:on:on:camera:screen",
+        "tray:1234567890abcdef:blocked:off:screen:camera",
+        "tray:1234567890abcdef:on:on:stop-screen",
+        "tray:1234567890abcdef:off:on:camera\0",
+        "tray:1234567890abcdef:on:off:screen",
         "tray:1234567890abcdef:on:on\0",
         "tray:1234567890abcdef:on:off",
         "tray:1234567890abcdef:off:off",
@@ -389,6 +433,43 @@ fn tray_actions_are_explicit_and_never_enable_a_blocked_mic() {
             assert!(select(id).is_none());
         }
     }
+}
+
+#[test]
+fn tray_video_is_stop_only_and_bound_to_the_current_menu() {
+    super::IN_CALL.set(true);
+    let tag = "tray:0123456789abcdef";
+    for (kind, title) in [("screen", "Показ экрана"), ("camera", "Камера включена")]
+    {
+        let old = GENERATION.get();
+        update(&format!("{tag}:blocked:off:{kind}"));
+        assert_ne!(GENERATION.get(), old);
+        assert_eq!(
+            tooltip(),
+            format!("Mortcord · {title} · Звук и микрофон выключены")
+        );
+        let call = CALL.get().unwrap();
+        let select = |id| call.command(id, Duration::ZERO);
+        assert!(select(3).is_none());
+        assert_eq!(select(4), Some(format!("{tag}:sound-on")));
+        assert_eq!(select(5), Some(format!("{tag}:stop-{kind}")));
+        assert_eq!(select(6), Some(format!("{tag}:leave")));
+        assert!(select(7).is_none());
+        assert!(call.command(5, MAX_MENU_AGE).is_none());
+        unsafe {
+            let menu = popup(Some(call));
+            assert_eq!(GetMenuItemCount(menu), 8);
+            assert_eq!(GetMenuItemID(menu, 4), 5);
+            assert_eq!(GetMenuItemID(menu, 5), 6);
+            DestroyMenu(menu);
+        }
+    }
+    let old = GENERATION.get();
+    update(&format!("{tag}:blocked:off"));
+    assert_ne!(GENERATION.get(), old);
+    assert_eq!(tooltip(), "Mortcord · Звук и микрофон выключены");
+    update("tray:idle");
+    super::IN_CALL.set(false);
 }
 
 #[test]

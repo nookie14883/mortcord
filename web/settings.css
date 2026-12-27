@@ -1,5 +1,5 @@
 #profile {display:flex;align-items:center;gap:3px}
-#fallbackUpdates {margin:16px auto}
+#loading .secondary {margin:16px auto}
 #profile .row {min-width:0;padding-inline:5px}
 #profile .bio {min-width:0}
 #profile [data-action=audio] {color:var(--accent);background:var(--active)}

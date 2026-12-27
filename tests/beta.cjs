@@ -16,13 +16,16 @@ assert.equal(path.dirname(target), root)
 assert.equal(path.dirname(exe), path.join(target, 'debug'))
 const host = 'http://127.0.0.1:4141'
 const api = 'http://127.0.0.1:47831/mortcord/v1'
-const version = '0.35.0'
+const version = '0.36.0'
 const hash = text => createHash('sha256').update(text, 'ascii').digest('hex')
 const random = size => randomBytes(size).toString('hex')
-const assets = new Set(['index.html', 'app.js', 'profile.js', 'protocol.js', 'icons.js', 'voice.js', 'sounds.js', 'sealed.js','mic.js','audio.js','settings.css','updates.js','manage.js','manage.css','invitations.js',
-  'style.css', 'setup.css', 'roles.js', 'roles.css', 'mark.svg', 'files.js', 'horizon.svg','timeline.js','relay.js','codec.js',
-  'audio.css','video.js','viewer.js','video.css','mentions.js','mentions.css','replies.js','chat.css','cards.js','cards.css','banner.js','peek.js',
-  'drafts.js','bookmarks.js','switcher.js','switcher.css','search.js','screenrelay.js','screencodec.js','playback.js'])
+// Тот же порядок, что у STYLES в src/http.rs.
+const styles = ['style', 'setup', 'settings', 'roles', 'manage', 'audio', 'video', 'mentions', 'chat', 'cards', 'switcher']
+  .map(name => fs.readFileSync(path.join(root, 'web', name + '.css'), 'utf8')).join('\n')
+const assets = new Set(['index.html', 'boot.js', 'app.js', 'profile.js', 'protocol.js', 'icons.js', 'voice.js', 'sounds.js', 'sealed.js','mic.js','audio.js','updates.js','manage.js','invitations.js',
+  'roles.js', 'mark.svg', 'files.js', 'horizon.svg','timeline.js','relay.js','codec.js',
+  'video.js','viewer.js','mentions.js','replies.js','cards.js','banner.js','peek.js',
+  'drafts.js','bookmarks.js','switcher.js','search.js','screenrelay.js','screencodec.js','playback.js'])
 const errors = []
 const requests = []
 let stage = 'Запуск тестового API'
@@ -147,6 +150,7 @@ async function client(browser, master) {
       if (url.origin === host && request.method() === 'GET') {
         if (url.pathname === '/client.json') return await route.fulfill({ json:{ api, version } })
         const file = url.pathname === '/' ? 'index.html' : url.pathname.slice(1)
+        if (file === 'style.css') return await route.fulfill({ contentType:'text/css; charset=utf-8', body:styles })
         if (assets.has(file)) return await route.fulfill({ path:path.join(root, 'web', file) })
       }
       if (url.href === api && ['OPTIONS','POST'].includes(request.method())) {

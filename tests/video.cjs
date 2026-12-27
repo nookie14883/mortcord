@@ -155,6 +155,70 @@ async function frame(page, kind) {
   assert.ok(await tile.locator('video').evaluate(v => v.muted && v.srcObject.getAudioTracks().length === 0))
 }
 
+async function checkTray(page) {
+  const result = await page.evaluate(async () => {
+    const {callTray} = await import('/audio.js')
+    const host = new EventTarget()
+    let update, key=0, stops=0
+    host.postMessage = data=>{update=data}
+    const issue = data=>host.dispatchEvent(new MessageEvent('message',{data}))
+    const video = {active:'screen',captureRevision:1,stop(){stops++;video.active=null}}
+    const voice = {session:1,channelId:2,mic:{},video}
+    const sync = callTray(voice,host,()=>String(++key).padStart(16,'0'),()=>{})
+    sync()
+    const first = update
+    video.captureRevision++
+    issue('tray:0000000000000001:stop-screen')
+    issue('tray:0000000000000002:stop-camera')
+    const stale = stops
+    issue('tray:0000000000000002:stop-screen')
+    issue('tray:0000000000000002:stop-screen')
+    const screen = stops
+    video.active='camera'
+    voice.deafened=true
+    sync()
+    const last = update
+    issue('tray:0000000000000004:stop-camera')
+    return [first,last,stale,screen,stops]
+  })
+  assert.deepEqual(result,['tray:0000000000000001:on:on:screen','tray:0000000000000004:blocked:off:camera',0,1,2])
+}
+
+async function fold(page,viewer,kind) {
+  const button = page.locator('.video-self .video-fold')
+  const count = await page.evaluate(()=>prompts.length)
+  await button.click()
+  const bar = page.locator('.video-self.folded')
+  assert.equal(await button.getAttribute('aria-expanded'),'false')
+  assert.ok(await bar.evaluate(el=>el.offsetHeight<=48 && !el.querySelector('video').srcObject &&
+    sources.at(-1).enabled && sources.at(-1).readyState==='live'))
+  await frame(viewer,kind)
+  if(kind==='camera') {
+    await noVideo(page)
+  } else {
+    await preview(page,'folded')
+    await page.setViewportSize({width:360,height:600})
+    assert.ok(await bar.evaluate(el=>el.clientWidth>=el.scrollWidth && el.querySelector('.video-stop').offsetWidth>0))
+    await preview(page,'folded-small')
+    await page.setViewportSize({width:1360,height:840})
+    await page.locator('#videos .video-view').click()
+    assert.ok(await page.locator('dialog.video-focus .view-right').isHidden())
+    await page.keyboard.press('Escape')
+    await page.locator('dialog.video-focus').waitFor({state:'detached'})
+    await bar.locator('.video-pause').click()
+    await viewer.locator('#videos .video-tile:not(.video-self)').waitFor({state:'detached'})
+    assert.equal(await button.innerText(),'Показ на паузе')
+    await bar.locator('.video-pause').click()
+    await frame(viewer,kind)
+  }
+  await button.click()
+  await page.waitForFunction(()=>{
+    const v=document.querySelector('#videos .video-self video')
+    return v?.videoWidth && !v.paused && v.srcObject.getVideoTracks()[0]===sources.at(-1)
+  })
+  assert.equal(await page.evaluate(()=>prompts.length),count)
+}
+
 async function viewer(page) {
   const focus = page.locator('dialog.video-focus[open]')
   await page.evaluate(()=>{
@@ -376,6 +440,7 @@ async function main() {
       return p
     }
     const a = await profile('Алиса')
+    await checkTray(a)
     await click(a,'create')
     await enter(a,'Студия')
     await click(a,'invite')
@@ -408,6 +473,7 @@ async function main() {
     await noVideo(a)
     await click(a,'camera')
     await frame(b,'camera')
+    await fold(a,b,'camera')
     await b.locator('#videos .video-view').click()
     await b.locator('dialog.video-focus[open] video').waitFor()
     // The viewer covers the whole chat, including in the pinned window.
@@ -425,6 +491,7 @@ async function main() {
     await unseen.waitFor({state:'hidden'})
     await screen(b,[720,30],[1440,120])
     await frame(a,'screen')
+    await fold(b,a,'screen')
     await b.locator('.video-self .video-caption').filter({hasText:'320×180'}).waitFor()
     const cap = await b.evaluate(() => {
       const sender = window.videoTestPc.getSenders().find(s=>s.track?.kind==='video')
@@ -505,13 +572,22 @@ async function main() {
     await a.keyboard.press('Escape')
     await b.locator('#call [data-action=mute]').waitFor()
     await noVideo(b)
+    await click(b,'camera')
+    await frame(a,'camera')
+    await b.bringToFront()
+    await b.locator('.video-self .video-fold').click()
+    await b.keyboard.press('Control+Shift+KeyE')
+    await Promise.all([released(b),noVideo(a),liveAudio(b)])
+    assert.equal(await b.locator('.video-self').count(),0)
+    await b.keyboard.press('Control+Shift+KeyE')
+    assert.equal(await b.evaluate(()=>sources.length),3)
     // A late getDisplayMedia result after hang-up must be stopped immediately.
     await b.evaluate(() => window.delayCapture = true)
     await screen(b,[1440,120],[1440,120])
     await b.waitForFunction(() => !!window.finishPicker)
     await click(b,'leave')
     await b.evaluate(() => window.finishPicker())
-    await b.waitForFunction(() => sources.length === 3 && sources.every(t => t.readyState === 'ended'))
+    await b.waitForFunction(() => sources.length === 4 && sources.every(t => t.readyState === 'ended'))
     await noVideo(b)
     await click(a,'leave')
     for (const p of [a,b]) assert.equal(await p.evaluate(() => videoRequests),0,'Прямая трансляция не использует реле')

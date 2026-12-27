@@ -42,39 +42,56 @@ impl Write for Deadline<'_> {
     }
 }
 
+// Порядок задаёт каскад. Собираем стили при компиляции, чтобы WebView загружал их одним запросом.
+const STYLES: &str = concat!(
+    include_str!("../web/style.css"),
+    "\n",
+    include_str!("../web/setup.css"),
+    "\n",
+    include_str!("../web/settings.css"),
+    "\n",
+    include_str!("../web/roles.css"),
+    "\n",
+    include_str!("../web/manage.css"),
+    "\n",
+    include_str!("../web/audio.css"),
+    "\n",
+    include_str!("../web/video.css"),
+    "\n",
+    include_str!("../web/mentions.css"),
+    "\n",
+    include_str!("../web/chat.css"),
+    "\n",
+    include_str!("../web/cards.css"),
+    "\n",
+    include_str!("../web/switcher.css"),
+);
+
 fn asset(path: &str) -> Option<(&'static str, &'static str)> {
     let path = path.split('?').next()?;
     Some(match path {
         "/" => ("text/html", include_str!("../web/index.html")),
-        "/style.css" => ("text/css", include_str!("../web/style.css")),
-        "/setup.css" => ("text/css", include_str!("../web/setup.css")),
+        "/style.css" => ("text/css", STYLES),
         "/profile.js" => ("text/javascript", include_str!("../web/profile.js")),
         "/protocol.js" => ("text/javascript", include_str!("../web/protocol.js")),
         "/sealed.js" => ("text/javascript", include_str!("../web/sealed.js")),
         "/files.js" => ("text/javascript", include_str!("../web/files.js")),
         "/roles.js" => ("text/javascript", include_str!("../web/roles.js")),
-        "/roles.css" => ("text/css", include_str!("../web/roles.css")),
+        "/boot.js" => ("text/javascript", include_str!("../web/boot.js")),
         "/app.js" => ("text/javascript", include_str!("../web/app.js")),
         "/manage.js" => ("text/javascript", include_str!("../web/manage.js")),
-        "/manage.css" => ("text/css", include_str!("../web/manage.css")),
-        "/audio.css" => ("text/css", include_str!("../web/audio.css")),
         "/video.js" => ("text/javascript", include_str!("../web/video.js")),
         "/viewer.js" => ("text/javascript", include_str!("../web/viewer.js")),
         "/screenrelay.js" => ("text/javascript", include_str!("../web/screenrelay.js")),
         "/screencodec.js" => ("text/javascript", include_str!("../web/screencodec.js")),
-        "/video.css" => ("text/css", include_str!("../web/video.css")),
         "/mentions.js" => ("text/javascript", include_str!("../web/mentions.js")),
-        "/mentions.css" => ("text/css", include_str!("../web/mentions.css")),
         "/replies.js" => ("text/javascript", include_str!("../web/replies.js")),
-        "/chat.css" => ("text/css", include_str!("../web/chat.css")),
-        "/cards.css" => ("text/css", include_str!("../web/cards.css")),
         "/cards.js" => ("text/javascript", include_str!("../web/cards.js")),
         "/peek.js" => ("text/javascript", include_str!("../web/peek.js")),
         "/drafts.js" => ("text/javascript", include_str!("../web/drafts.js")),
         "/switcher.js" => ("text/javascript", include_str!("../web/switcher.js")),
         "/bookmarks.js" => ("text/javascript", include_str!("../web/bookmarks.js")),
         "/search.js" => ("text/javascript", include_str!("../web/search.js")),
-        "/switcher.css" => ("text/css", include_str!("../web/switcher.css")),
         "/banner.js" => ("text/javascript", include_str!("../web/banner.js")),
         "/invitations.js" => ("text/javascript", include_str!("../web/invitations.js")),
         "/timeline.js" => ("text/javascript", include_str!("../web/timeline.js")),
@@ -87,7 +104,6 @@ fn asset(path: &str) -> Option<(&'static str, &'static str)> {
         "/mic.js" => ("text/javascript", include_str!("../web/mic.js")),
         "/audio.js" => ("text/javascript", include_str!("../web/audio.js")),
         "/updates.js" => ("text/javascript", include_str!("../web/updates.js")),
-        "/settings.css" => ("text/css", include_str!("../web/settings.css")),
         "/mark.svg" => ("image/svg+xml", include_str!("../web/mark.svg")),
         "/horizon.svg" => ("image/svg+xml", include_str!("../web/horizon.svg")),
         _ => return None,
@@ -370,6 +386,20 @@ mod tests {
         );
         assert!(parse(oversized.as_bytes()).is_none());
     }
+    #[test]
+    fn loads_one_embedded_stylesheet() {
+        let (_, html) = asset("/").unwrap();
+        assert_eq!(html.matches("rel=\"stylesheet\"").count(), 1);
+        assert!(html.contains("href=\"/style.css\""));
+        assert!(html.contains("src=\"/boot.js\""));
+        assert!(asset("/boot.js").unwrap().1.contains("import('./app.js')"));
+        let (mime, css) = asset("/style.css").unwrap();
+        assert_eq!(mime, "text/css");
+        assert!(css.starts_with(include_str!("../web/style.css")));
+        assert!(css.contains(include_str!("../web/audio.css")));
+        assert!(css.ends_with(include_str!("../web/switcher.css")));
+    }
+
     #[test]
     fn serves_only_embedded_assets() {
         assert!(asset("/?profile=2").is_some());

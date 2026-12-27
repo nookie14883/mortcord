@@ -22,6 +22,7 @@ import {access,roleControls,roleName} from './roles.js'
 const $ = s => document.querySelector(s)
 const escape = s => String(s).replaceAll('&', '&amp;').replaceAll('<', '&lt;')
   .replaceAll('>', '&gt;').replaceAll('"', '&quot;')
+$('#loadStatus').dataset.started='1'
 const themes = {polaris:'Полярис', white:'Белое'}
 const defaultTheme = document.documentElement.dataset.theme
 const params = new URLSearchParams(location.search)
@@ -390,7 +391,8 @@ function renderCall() {
     const waiting=voice.video.pending===kind
     const paused=on && !voice.video.published
     const label=waiting?'Отменить подключение':paused?'Показ на паузе · Остановить показ':on?stop:title
-    return `<button class="icon share" data-action="${kind}" data-paused="${paused}" aria-pressed="${on}" aria-busy="${waiting}" title="${label}" aria-label="${label}">${icon(paused?'pause':kind)}</button>`
+    const hint=on || waiting?' · Ctrl+Shift+E':''
+    return `<button class="icon share" data-action="${kind}" data-paused="${paused}" aria-pressed="${on}" aria-busy="${waiting}" title="${label}${hint}" aria-label="${label}">${icon(paused?'pause':kind)}</button>`
   }
   if(lastStatus!==voice.status && server && channel) {
     lastStatus=voice.status
@@ -1303,8 +1305,23 @@ sendButton.innerHTML=icon('send',21)
 $('#emoji').innerHTML=['🙂','😂','😍','🤔','👋','👀','👍','🔥','💜','🤝','🎉','🚀'].map(e=>
   `<button data-action="insert" data-emoji="${e}">${e}</button>`).join('')
 dialog.addEventListener('close',()=>{if(!dialog.open) dialog.replaceChildren()})
+// Retry only the local, read-only bootstrap. A second launch must never
+// start another update check, profile or polling loop.
+async function loadClient() {
+  for(let attempt=0;attempt<2;attempt++) {
+    try {
+      const response=await fetch('/client.json',{redirect:'error',signal:AbortSignal.timeout(5000)})
+      if(!response.ok) break
+      return await response.json()
+    } catch(error) {
+      if(attempt || error instanceof SyntaxError) break
+      await new Promise(resolve=>setTimeout(resolve,300))
+    }
+  }
+  throw new Error('Не удалось загрузить настройки Mortcord.')
+}
 async function launch() {
-  client=await (await fetch('/client.json',{redirect:'error'})).json()
+  client=await loadClient()
   updates.start(client.version,{auto:client.api!=='/api' && Boolean(window.chrome?.webview)})
   if(client.api!=='/api' && !window.chrome?.webview) throw new Error('Сетевой профиль доступен в приложении Mortcord.')
   profile=await identity(storage)
@@ -1321,7 +1338,19 @@ async function launch() {
   }
   poll()
 }
-launch().catch(error=>{
-  $('#loadStatus').textContent=error.message
-  if(client) $('#fallbackUpdates').hidden=false
-})
+async function startClient() {
+  const retry=$('#retryStart')
+  retry.hidden=true
+  retry.onclick=null
+  $('#loadStatus').textContent='Открываем Mortcord…'
+  try { await launch() }
+  catch(error) {
+    $('#loadStatus').textContent=error.message
+    if(client) $('#fallbackUpdates').hidden=false
+    else {
+      retry.hidden=false
+      retry.onclick=startClient
+    }
+  }
+}
+startClient()

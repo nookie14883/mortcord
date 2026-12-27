@@ -144,11 +144,13 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
   const viewers = () => [...peers.values()].filter(p => sharing.room.has(p.session));
   const canContinue = () => viewers().some(p => available(p) ||
     (context().videoRelay?.ready && p.v6 && p.relay && !p.failed));
-  let sharing, focused;
+  const visibleTiles = () => [...tiles.values()].filter(tile => !tile.folded);
+  let sharing, focused, captureRevision = 0;
   const api = {
     name:() => 'Участник',
     modal:null,
     get active() { return sharing?.live ? sharing.kind : null; },
+    get captureRevision() { return captureRevision; },
     get published() { return sharing?.paused ? null : api.active; },
     syncControls() { focused?.sync(); },
     get pending() { return sharing && !sharing.live ? sharing.kind : null; },
@@ -163,15 +165,15 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
     const tile = tiles.get(id);
     if (!tile) return;
     tiles.delete(id);
-    focused?.navigation(tiles.size);
+    focused?.navigation(visibleTiles().length);
     tile.dialog?.close();
     tile.video.srcObject = null;
     tile.root.remove();
-    rail.hidden = !tiles.size;
+    rail.hidden = !visibleTiles().length;
   }
 
   function expand(first) {
-    if (first.dialog) return;
+    if (first.dialog || first.folded) return;
     const dialog = document.createElement('dialog');
     dialog.className = 'video-focus';
     const marker = document.createComment('video');
@@ -214,12 +216,12 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
       dialog.append(tile.root);
       controls = focused = viewerControls(dialog,tile,context().voice,move,host && pin);
       controls.sync();
-      controls.navigation(tiles.size);
+      controls.navigation(visibleTiles().length);
       if (dialog.open) tile.view.focus({preventScroll:true});
     }
     function move(delta) {
-      if (!dialog.open || tiles.size < 2) return;
-      const all = [...tiles.values()];
+      const all = visibleTiles();
+      if (!dialog.open || all.length < 2) return;
       present(all[(all.indexOf(tile)+delta+all.length)%all.length]);
     }
     dialog.addEventListener('close', () => {
@@ -246,11 +248,41 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
     intent.paused = !intent.paused;
     intent.track.enabled = !intent.paused;
     tile.root.classList.toggle('paused',intent.paused);
+    updateFold(tile);
     button.title = intent.paused ? 'Продолжить показ' : 'Пауза';
     button.setAttribute('aria-label', button.title);
     button.innerHTML = icon(intent.paused ? 'play' : 'pause',16);
     sync();
     changed();
+  }
+
+  function updateFold(tile) {
+    const {fold, folded} = tile;
+    const status = sharing.editing === 'source' ? 'Выбор окна…' : sharing.paused ? 'Показ на паузе' :
+      sharing.kind === 'screen' ? 'Идёт показ экрана' : 'Камера включена';
+    fold.title = folded ? status+' · Показать превью' : 'Свернуть превью без остановки видео';
+    fold.setAttribute('aria-label',fold.title);
+    fold.setAttribute('aria-expanded',String(!folded));
+    fold.innerHTML = folded ? icon('expand',16)+'<span class="cut">'+status+'</span>' : icon('minus',18);
+  }
+
+  // Detach only the local renderer. Senders and the relay own the live track.
+  function foldPreview(tile) {
+    if (tile.dialog || !sharing?.live || sharing.track !== tile.track || sharing.editing) return;
+    tile.folded = !tile.folded;
+    tile.root.classList.toggle('folded',tile.folded);
+    tile.view.hidden = tile.folded;
+    if (tile.folded) {
+      tile.video.srcObject = null;
+      rail.before(tile.root);
+    } else {
+      rail.prepend(tile.root);
+      tile.video.srcObject = new MediaStream([tile.track]);
+      rail.scrollLeft = 0;
+    }
+    rail.hidden = !visibleTiles().length;
+    updateFold(tile);
+    tile.fold.focus({preventScroll:true});
   }
 
   function show(id, track, kind, local = false) {
@@ -297,17 +329,26 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
         const end = document.createElement('button');
         end.type = 'button';
         end.className = 'video-stop';
-        end.title = end.textContent = 'Остановить';
-        end.onclick = () => stop();
+        end.textContent = 'Остановить';
+        end.title = 'Остановить · Ctrl+Shift+E';
+        end.setAttribute('aria-keyshortcuts','Control+Shift+E');
+        end.onclick = () => { if (sharing?.track === tile.track) stop(); };
         root.classList.add('video-self');
+        tile.fold = document.createElement('button');
+        tile.fold.type = 'button';
+        tile.fold.className = 'video-fold';
+        tile.fold.onclick = () => foldPreview(tile);
+        updateFold(tile);
+        root.insertBefore(tile.fold,actions);
         actions.append(end);
       }
       tiles.set(id, tile);
-      focused?.navigation(tiles.size);
+      focused?.navigation(visibleTiles().length);
       rail.append(root);
       rail.hidden = false;
       video.play().catch(() => {
-        if (tiles.get(id) === tile) notify('Не удалось показать видео. Проверьте обновления WebView2.');
+        if (tiles.get(id) === tile && !tile.folded && tile.track === track)
+          notify('Не удалось показать видео. Проверьте обновления WebView2.');
       });
     }
     const text = (local ? 'Вы' : api.name(id)) + ' · ' + kinds[kind].label;
@@ -457,6 +498,7 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
   }
 
   function attach(intent,track) {
+    captureRevision++;
     intent.track = track;
     track.enabled = false;
     track.onended = () => { if (sharing === intent && intent.track === track) stop(); };
@@ -501,7 +543,7 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
     const source = intent.track, switching = !settings;
     const next = switching ? (intent.targets.length ? intent.profile : relayModes[0]) :
       constrained(settings,intent.targets.length);
-    const controls = tile.root.querySelectorAll('.video-actions button:not(.video-stop)');
+    const controls = tile.root.querySelectorAll('.video-actions button:not(.video-stop), .video-fold');
     intent.editing = switching ? 'source' : 'quality';
     for (const button of controls) button.disabled = true;
     let committed = false;
@@ -509,6 +551,7 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
       if (switching) {
         source.enabled = false;
         tile.root.classList.add('selecting');
+        updateFold(tile);
         sync();
         if (sharing !== intent) return;
         const stream = await navigator.mediaDevices.getDisplayMedia({audio:false,video:constraints(next)});
@@ -521,7 +564,8 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
         source.stop();
         attach(intent,track);
         tile.track = track;
-        tile.video.srcObject = new MediaStream([track]);
+        if (!tile.folded) tile.video.srcObject = new MediaStream([track]);
+        changed();
       } else {
         await source.applyConstraints(constraints(next));
         if (sharing !== intent) return;
@@ -550,6 +594,7 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
         tile.root.classList.remove('selecting');
         for (const button of controls) button.disabled = false;
         intent.editing = null;
+        if (switching) updateFold(tile);
         intent.track.enabled = !intent.paused;
         intent.nextCheck = performance.now()+1000;
         quality(intent);

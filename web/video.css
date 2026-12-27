@@ -23,6 +23,25 @@
 }
 .video-tile:only-child {margin-inline:auto}
 .video-tile.video-self {order:-1;outline:2px solid var(--positive);outline-offset:-2px}
+#videos .video-self .video-caption {max-width:calc(100% - 56px)}
+.video-fold {
+  position:absolute;bottom:8px;right:9px;width:28px;height:28px;
+  background:#11111ee6;color:white;border-radius:8px;
+}
+.video-focus .video-fold {display:none}
+.video-tile.video-self.folded {
+  order:0;display:flex;align-items:center;justify-content:space-between;gap:6px;
+  padding:0 var(--gutter);height:48px;aspect-ratio:auto;border-radius:0;outline:0;
+  background:var(--panel);border-bottom:1px solid var(--line);color:var(--positive);
+}
+.video-tile.folded:is(.paused,.selecting) {color:var(--accent)}
+.folded .video-actions {position:static;flex:none;box-shadow:none}
+.folded .video-fold {
+  position:static;width:auto;height:32px;padding:0 8px;margin-left:-8px;
+  font:600 13px/1.3 var(--body);background:transparent;color:inherit;
+}
+.folded .video-fold:hover {background:var(--field)}
+.folded .video-fold svg {flex:none}
 .video-tile .video-view,.video-tile video {width:100%;height:100%;display:block}
 .video-tile .video-view {position:relative;cursor:zoom-in;overflow:hidden}
 .video-tile video {object-fit:contain;pointer-events:none}
@@ -161,10 +180,11 @@ dialog.video-focus {
   .view-tools button {width:33px;height:32px;border-radius:10px}
 }
 @media (max-width:560px),(max-height:590px) {
-  #videos .video-actions {gap:2px;inset:6px auto auto 6px}
-  #videos .video-actions button {width:24px;height:25px}
-  #videos .video-actions .video-stop {font-size:0;width:26px;padding:0}
-  #videos .video-stop::after {content:"";width:10px;height:10px;border-radius:2px;background:#fff}
+  :is(#videos,.folded) .video-actions {gap:2px;inset:6px auto auto 6px}
+  :is(#videos,.folded) .video-actions button {width:24px;height:25px}
+  :is(#videos,.folded) .video-actions .video-stop {font-size:0;width:26px;padding:0}
+  :is(#videos,.folded) .video-stop::after {content:"";width:10px;height:10px;border-radius:2px;background:#fff}
+  .video-tile.video-self.folded {padding-inline:10px;height:40px}
 }
 .video-caption.limited::before {content:"↓";color:#ffd47c;margin-right:6px}
 

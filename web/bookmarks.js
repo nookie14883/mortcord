@@ -32,24 +32,27 @@ function searchableMessages(state,users,inbox) {
           reason=mine.has(unpack(message).reply)?'Ответ':addressedTo(message.text,state.me,role)
           if(!reason)continue
         }
-        const {author,text}=preview(message,users,roster,true)
-        rows.push({server,channel,message,author,text,reason})
+        const {author,text,fileName}=preview(message,users,roster,true)
+        const kind=inbox || !fileName?'':/\.(png|jpe?g|gif|webp|bmp|avif|ico)$/i.test(fileName)?'image':'file'
+        rows.push({server,channel,message,author,text,reason,kind})
       }
     }
   }
   return rows.sort((a,b)=>b.message.time-a.message.time||b.message.id-a.message.id)
 }
 
-function findMessages(index,{state,users},query,inbox) {
-  if(!query && !inbox)return []
+function findMessages(index,{state,users},query,inbox,scope) {
+  if(!query && !inbox && scope==='all')return []
   if(!index.has(state))index.set(state,searchableMessages(state,users,inbox))
   const rows=index.get(state)
-  if(!query)return rows
+  if(!query && scope==='all')return rows
   const literal=query.replace(/[.*+?^{}()|[\]\\$]/g,'\\$&').replace(/[её]/giu,'[её]')
-  const pattern=new RegExp(literal,'iu')
+  const pattern=query && new RegExp(literal,'iu')
   const words=inbox && queryWords(query)
   const results=[]
   for(const row of rows) {
+    if(scope==='files' && !row.kind || scope==='images' && row.kind!=='image')continue
+    if(!query) {results.push(row);continue}
     const match=pattern.exec(row.text)
     if(match)results.push({...row,match})
     else if(inbox && includesWords(words,row,row.author,row.text))results.push(row)
@@ -118,6 +121,11 @@ export function createBookmarks({context,dialog,modal,escape,notify,storage,go,o
     modal(heading,`<section class="message-picker" id="${inbox?'inbox':savedOnly?'bookmarks':'allSearch'}">
       <label>${icon('search',18)}<input id="${prefix}Query" autofocus type="text" autocomplete="off" spellcheck="false" maxlength="120"
         placeholder="${prefix==='all'?'Текст сообщения или имя файла':'Текст, автор или канал'}" aria-label="${inbox?'Поиск в ответах и упоминаниях':savedOnly?'Поиск по закладкам':heading}" aria-controls="${prefix}List"></label>
+      ${prefix==='all'?`<div id="allFilters" role="group" aria-label="Тип сообщения">
+        <button type="button" data-filter="all" aria-pressed="true">Все</button>
+        <button type="button" data-filter="files" aria-pressed="false" title="Все вложения, включая изображения">${icon('file',15)}Файлы</button>
+        <button type="button" data-filter="images" aria-pressed="false">${icon('image',15)}Изображения</button>
+      </div>`:''}
       <div id="${prefix}List" class="picker-list"></div>
       <div id="${prefix}Empty" class="picker-empty" role="status" hidden></div>
       ${!savedOnly?`<footer><span role="status"></span><kbd>${inbox?'Ctrl+I':'Ctrl+Shift+F'}</kbd></footer>`:
@@ -125,6 +133,8 @@ export function createBookmarks({context,dialog,modal,escape,notify,storage,go,o
     </section>`)
     const panel=dialog.querySelector('.message-picker')
     const input=panel.querySelector('input')
+    const placeholder=input.placeholder
+    const filters=panel.querySelector('#allFilters')
     const list=panel.querySelector('.picker-list')
     const empty=panel.querySelector('.picker-empty')
     const count=panel.querySelector('footer span')
@@ -132,7 +142,7 @@ export function createBookmarks({context,dialog,modal,escape,notify,storage,go,o
     const index=new WeakMap()
     input.value=initial
     if(initial)input.select()
-    let previous,active,limit=batch
+    let previous,active,limit=batch,scope='all'
     function highlight(row) {
       active?.classList.remove('current')
       active=row
@@ -143,8 +153,8 @@ export function createBookmarks({context,dialog,modal,escape,notify,storage,go,o
     panel.update=savedRows=>{
       const {users}=context()
       const query=input.value.trim().replace(/\s+/g,' ')
-      const rows=savedOnly?savedRows:findMessages(index,context(),query,inbox)
-      if(count)count.textContent=query?'Найдено в истории · '+rows.length:
+      const rows=savedOnly?savedRows:findMessages(index,context(),query,inbox,scope)
+      if(count)count.textContent=query || scope!=='all'?'Найдено в истории · '+rows.length:
         inbox?'Ответы и упоминания · '+rows.length:'В доступной истории'
       const words=savedOnly && queryWords(query)
       let html=''
@@ -157,7 +167,7 @@ export function createBookmarks({context,dialog,modal,escape,notify,storage,go,o
         html+=`<div class="bookmark-row" data-id="${message.id}" data-channel="${channel.id}" data-server="${server.id}">
           <button class="bookmark-open">
             <span class="bookmark-head">${unread?'<span class="unread-badge" role="img" aria-label="Новое"></span>':''}<strong class="cut">${escape(author)}</strong><time>${date.format(message.time*1000)}</time></span>
-            <span class="bookmark-text">${excerpt(text,match,escape)}</span>
+            <span class="bookmark-text">${row.kind?icon(row.kind,15):''}${excerpt(text,match,escape)}</span>
             <small class="cut">${reason?`<span class="inbox-kind">${reason}</span> · `:''}#${escape(channel.name)} · ${escape(server.name)}</small>
           </button>
           ${savedOnly?`<button class="icon bookmark-remove" aria-label="Убрать из закладок" title="Убрать из закладок">${icon('close',16)}</button>`:''}
@@ -172,7 +182,9 @@ export function createBookmarks({context,dialog,modal,escape,notify,storage,go,o
       list.innerHTML=html
       empty.hidden=!!html
       empty.textContent=query?'Ничего не найдено':inbox?'Здесь появятся ответы на ваши сообщения и упоминания вас или вашей роли.':
-        savedOnly?'Нажмите правой кнопкой на сообщение и выберите «В закладки».':'Введите слово или фразу для поиска на всех серверах.'
+        savedOnly?'Нажмите правой кнопкой на сообщение и выберите «В закладки».':
+        scope==='files'?'В доступной истории нет файлов.':scope==='images'?'В доступной истории нет изображений.':
+        'Введите текст или выберите тип вложения.'
       highlight(list.querySelector('[data-id="'+selected+'"]')||list.firstElementChild)
     }
     function more() {
@@ -196,7 +208,17 @@ export function createBookmarks({context,dialog,modal,escape,notify,storage,go,o
         go(sid,cid,id,row.querySelector('mark')?.textContent)
       }
     }
-    input.oninput=()=>{active=null;previous=null;limit=batch;sync()}
+    function reset() {active=null;previous=null;limit=batch;sync()}
+    input.oninput=reset
+    if(filters)filters.onclick=e=>{
+      const button=e.target.closest('button')
+      if(!button)return
+      scope=button.dataset.filter
+      for(const item of filters.children)item.setAttribute('aria-pressed',String(item===button))
+      input.placeholder=scope==='all'?placeholder:'Имя файла'
+      reset()
+      input.focus({preventScroll:true})
+    }
     input.onkeydown=e=>{
       if(e.isComposing || !active)return
       if(e.key==='ArrowDown' && active.nextElementSibling?.matches('.picker-more'))more()

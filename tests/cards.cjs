@@ -135,6 +135,13 @@ async function user(browser,name) {
   })
   const p=await context.newPage()
   p.on('pageerror',e=>errors.push(e.name))
+  p.on('requestfailed',request=>{
+    const url=new URL(request.url())
+    const reason=request.failure()?.errorText
+    if(url.origin===host && /^\/[\w.-]*$/.test(url.pathname) && /^net::ERR_[A-Z_]+$/.test(reason) &&
+       !(['/client.json','/timeline.js','/app.js'].includes(url.pathname) && reason==='net::ERR_FAILED'))
+      console.warn('Локальная загрузка',url.pathname,reason)
+  })
   p.on('response',res=>{if(res.status()>=400) errors.push('HTTP '+res.status())})
   await p.goto(host)
   await p.fill('#nickname',name)
@@ -168,6 +175,28 @@ async function assign(page,name,role) {
 
 async function scenario(browser) {
   const [a,b]=await Promise.all(['Лина','Марк'].map(name=>user(browser,name)))
+  stage='Восстановление после потери одного модуля интерфейса'
+  let modules=0
+  const timeline=host+'/timeline.js'
+  const dropped=route=>++modules===1?route.abort('failed'):route.fallback()
+  await a.route(timeline,dropped)
+  await a.reload()
+  await a.locator('#home').waitFor()
+  assert.equal(modules,2)
+  await a.unroute(timeline,dropped)
+  stage='Остановка автоповтора при двух сбоях загрузки приложения'
+  const app=host+'/app.js'
+  let requests=0
+  const offline=route=>{requests++;return route.abort('failed')}
+  await a.route(app,offline)
+  await a.reload()
+  await a.locator('#retryStart').waitFor()
+  assert.equal(requests,2)
+  await a.unroute(app,offline)
+  await a.click('#retryStart')
+  await a.locator('#home').waitFor()
+  assert.equal(await a.evaluate(()=>sessionStorage.getItem('mortcord.bootRetry')),null)
+  stage='Сервер и участники'
   await a.click('#home [data-action=create]')
   await a.fill('#edit input[name=name]','Вечерний клуб')
   await submit(a)
@@ -213,11 +242,35 @@ async function scenario(browser) {
   assert.equal(await a.inputValue('#edit select[name=status]'),'dnd')
   await art(a,'#edit .art-picker','gif')
   await snapshot(a,'editor')
+  stage='Сохранение профиля и обновление аватара у собеседника'
   await submit(a)
   await member(b,name).locator('.avatar i.dnd').waitFor()
   assert.equal(await member(b,name).locator('.avatar img').evaluate(async img=>{await img.decode();return img.naturalWidth}),96)
+  stage='Повтор загрузки конфигурации при временном сбое и восстановление профиля'
+  let attempts=0
+  const config=host+'/client.json'
+  const interrupt=route=>++attempts===1?route.abort('failed'):route.fallback()
+  await a.route(config,interrupt)
   await a.reload()
   await a.locator('#profile .bio').getByText('Не беспокоить',{exact:true}).waitFor()
+  assert.equal(attempts,2)
+  await a.unroute(config,interrupt)
+  stage='Повторный запуск вручную после двух обрывов'
+  attempts=0
+  const unavailable=route=>{attempts++;return route.abort('failed')}
+  await a.route(config,unavailable)
+  await a.reload()
+  await a.locator('#retryStart').waitFor()
+  assert.equal(attempts,2)
+  await a.unroute(config,unavailable)
+  stage='Восстановление профиля после нажатия «Повторить»'
+  let navigations=0
+  const navigated=()=>navigations++
+  a.on('framenavigated',navigated)
+  await a.click('#retryStart')
+  await a.locator('#profile .bio').getByText('Не беспокоить',{exact:true}).waitFor()
+  a.off('framenavigated',navigated)
+  assert.equal(navigations,0,'Повтор не перезагружает окно и модули приложения')
   await profile(a)
   assert.equal(await a.inputValue('#edit input[name=name]'),name)
   assert.equal(await a.inputValue('#edit textarea[name=bio]'),bio)

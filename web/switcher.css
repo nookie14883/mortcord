@@ -4,14 +4,14 @@
 #dialog:has(:is(#switcher,.message-picker)) header {margin:0 2px 10px 6px}
 #dialog:has(:is(#switcher,.message-picker)) h2 {font-size:19px}
 #dialog[open]:has(:is(#switcher,.message-picker)),:is(#switcher,.message-picker) {display:flex;flex-direction:column;min-height:0}
-:is(#switcher,.message-picker) label,:is(#switcher,.message-picker) footer,#switchFilters {flex:none}
-#switchFilters {display:flex;gap:3px;margin:2px 3px 11px}
-#switchFilters button {
+:is(#switcher,.message-picker) label,:is(#switcher,.message-picker) footer {flex:none}
+:is(#switchFilters,#allFilters) {flex:none;display:flex;gap:3px;margin:2px 3px 11px}
+:is(#switchFilters,#allFilters) button {
   border-radius:9px;min-height:31px;gap:5px;padding:4px 9px;
   font-size:13px;font-weight:600;color:var(--soft);white-space:nowrap;
 }
 #switchFilters span {font-size:12px;font-variant-numeric:tabular-nums;color:var(--muted)}
-#switchFilters button[aria-pressed=true] {background:var(--active);color:var(--accent)}
+:is(#switchFilters,#allFilters) button[aria-pressed=true] {background:var(--active);color:var(--accent)}
 #switchFilters button[aria-pressed=true] span {color:inherit}
 #switchFilters button:disabled {color:var(--muted);background:none;opacity:.65}
 :is(#switcher,.message-picker) label {position:relative;display:flex;align-items:center;margin:0 3px 8px}
@@ -52,8 +52,11 @@
   :is(#switcher,.message-picker) footer {display:none}
 }
 @media(max-width:440px) {
-  #switchFilters button {gap:3px;padding:4px 6px;font-size:12px}
+  :is(#switchFilters,#allFilters) button {gap:3px;padding:4px 6px;font-size:12px}
   #switchFilters [data-filter=drafts] svg {display:none}
+}
+@media(max-width:320px) {
+  #allFilters svg {display:none}
 }
 .message[data-bookmarked]>.copy::before {
   content:"";position:absolute;top:6px;left:calc(-1 * var(--face) - 26px);width:8px;height:12px;
@@ -83,6 +86,7 @@
 :is(#allSearch,#inbox) .bookmark-row {padding-right:0}
 :is(#allSearch,#inbox) .bookmark-open {gap:4px}
 :is(#allSearch,#inbox) .bookmark-text {font-weight:400}
+#allSearch .bookmark-text svg {margin-right:5px;vertical-align:-2px;color:var(--accent)}
 #inbox .unread-badge {align-self:center;margin:0}
 .inbox-kind {color:var(--accent);font-weight:600}
 @media(max-height:500px) {

@@ -6,17 +6,7 @@
   <title>Mortcord</title>
   <link rel="icon" href="/mark.svg">
   <link rel="stylesheet" href="/style.css">
-  <link rel="stylesheet" href="/setup.css">
-  <link rel="stylesheet" href="/settings.css">
-  <link rel="stylesheet" href="/roles.css">
-  <link rel="stylesheet" href="/manage.css">
-  <link rel="stylesheet" href="/audio.css">
-  <link rel="stylesheet" href="/video.css">
-  <link rel="stylesheet" href="/mentions.css">
-  <link rel="stylesheet" href="/chat.css">
-  <link rel="stylesheet" href="/cards.css">
-  <link rel="stylesheet" href="/switcher.css">
-  <script type="module" src="/app.js"></script>
+  <script type="module" src="/boot.js"></script>
 </head>
 <body>
   <aside id="updateBar" hidden aria-label="Обновление">
@@ -26,6 +16,7 @@
   <div id="loading" role="status"><section>
     <img src="/mark.svg" alt="" width="58" height="58">
     <p id="loadStatus">Открываем Mortcord…</p>
+    <button id="retryStart" class="secondary" hidden>Повторить</button>
     <button id="fallbackUpdates" data-action="updates" class="secondary" hidden>Обновления</button>
   </section></div>
   <section id="start" hidden>

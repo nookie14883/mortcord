@@ -54,7 +54,7 @@ export function wheelVoices(e,voice) {
 // targets a particular state, never a blind toggle in the next call.
 export function callTray(voice,host,revision,leave) {
   if(!host)return ()=>{}
-  let live,session,status='',key=''
+  let live,session,status='',key='',video,capture
   function sync() {
     const active=!!(voice.connecting||voice.channelId)
     if(active!==live) {
@@ -65,11 +65,15 @@ export function callTray(voice,host,revision,leave) {
     const blocked=voice.deafened||voice.serverMuted||voice.mic.missing||voice.mic.testing||voice.mic.switching
     const mic=blocked?'blocked':voice.muted?'off':'on'
     const state=ready?mic+(voice.deafened?':off':':on'):''
-    if(session===voice.session && status===state)return
+    const source=ready && voice.video?.active
+    const generation=source && voice.video.captureRevision
+    if(session===voice.session && status===state && video===source && capture===generation)return
     session=voice.session
     status=state
+    video=source
+    capture=generation
     key=state?revision():''
-    if(active)host.postMessage(state?'tray:'+key+':'+state:'tray:idle')
+    if(active)host.postMessage(state?'tray:'+key+':'+state+(video?':'+video:''):'tray:idle')
   }
   host.addEventListener('message',({data})=>{
     if(typeof data!=='string' || !data.startsWith('tray:'))return
@@ -78,6 +82,7 @@ export function callTray(voice,host,revision,leave) {
     if(!key || !data.startsWith(prefix))return
     const command=data.slice(prefix.length)
     if(command==='leave')return leave()
+    if(video && command==='stop-'+video)return voice.video.stop()
     if((command==='mic-off' && status==='on:on') || (command==='mic-on' && status==='off:on'))
       return voice.toggleMute()
     if(command==='sound-off' && status.endsWith(':on'))return voice.toggleDeafen()
@@ -202,6 +207,13 @@ export function audioControls(voice,dialog,modal,notify) {
       return
     }
     if(!down) return
+    if(code==='KeyE' && e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey &&
+        !e.isComposing && !e.defaultPrevented && !document.hidden && document.hasFocus() &&
+        voice.channelId && (voice.video?.active || voice.video?.pending)) {
+      e.preventDefault()
+      if(!e.repeat)voice.video.stop()
+      return
+    }
     // Shift+F10 opens the channel or user menu, even with F10 bound to PTT.
     if(code==='F10' && e.shiftKey) return cancelCapture()
     if(capturing && dialog.open && panel()) {

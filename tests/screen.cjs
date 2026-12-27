@@ -446,11 +446,20 @@ async function scenario(browser) {
     await frame(b,'screen',2)
     assert.equal(await a.evaluate(()=>screenTest.prompts.length),1)
   }
-  stage='Смена окна на резервном соединении'
-  await a.locator('#videos .video-switch').click()
+  stage='Смена окна на резервном соединении со свёрнутым превью'
+  await a.locator('#videos .video-fold').click()
+  await hidden(a)
+  await a.locator('.video-self.folded .video-switch').click()
   await a.waitForFunction(()=>screenTest.sources.length===2 && screenTest.sources[0].readyState==='ended' && screenTest.sources[1].enabled)
   await a.evaluate(()=>{screenTest.blue=false})
   await frame(b,'screen',0)
+  assert.ok(await a.locator('.video-self.folded video').evaluate(el=>!el.srcObject))
+  await a.locator('.video-self.folded .video-fold').click()
+  await a.waitForFunction(()=>{
+    const v=document.querySelector('#videos .video-self video')
+    return v?.videoWidth && !v.paused && v.srcObject.getVideoTracks()[0]===screenTest.sources[1]
+  })
+  assert.equal(await a.evaluate(()=>screenTest.prompts.length),2)
   await sound()
   stage='Смена источника на камеру, остановка захвата'
   await call(a,'camera')

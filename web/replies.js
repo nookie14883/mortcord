@@ -15,13 +15,17 @@ export function unpack(message) {
 export function preview(source,users,entries,full=false) {
   if(!source) return null
   let {text}=unpack(source)
-  if(text.startsWith('mc-file-1:')) text=attachment(text)?.name||'Вложение'
+  let fileName
+  if(text.startsWith('mc-file-1:')) {
+    fileName=attachment(text)?.name
+    text=fileName||'Вложение'
+  }
   else {
     text=text.replace(/(?:https?:\/\/\S*?#join\/|mortcord:\/\/join\/#)[\da-f]{32}(?:\.[\da-f]{64})?/gi,'Приглашение на сервер')
     if(text.includes('<@')) text=mentionText(text,entries())
   }
   const short=text.replace(/\s+/g,' ').trim()
-  return {author:users.get(source.author)?.name||'Участник',
+  return {author:users.get(source.author)?.name||'Участник',fileName,
     text:!full && short.length>120?Array.from(short).slice(0,116).join('')+'…':short}
 }
 export function replyLink(id,quote,escape) {
