@@ -492,6 +492,7 @@ if (typeof registerProcessor === 'function') {
       this.mask.fill(1);
       this.support = this.strong = this.body = this.sibilant = 0;
       this.strikeAge = Infinity;
+      this.underVoice = false;
       this.keyInput.fill(0);
       this.keyA.fill(0);
       this.keyB.fill(0);
@@ -545,9 +546,13 @@ if (typeof registerProcessor === 'function') {
         const keep = this.predict(x, this.keyA, this.keyB, keyWeights);
         const hz = i*sampleRate/size;
         const strength = hz < 210 ? .32 : hz > 3000 && this.sibilant ? .16 : .87;
-        // Only attenuate bins where the estimated voice share is below
-        // 20 percent. The base speech filter has already reduced the rest.
-        result[i] *= 1-strength*Math.max(0, 1-5*keep);
+        // A new, falling midrange peak under an established voice is often
+        // the key housing ringing. Follow the network's estimate there.
+        // For onsets and sustained harmonics require stronger evidence.
+        const ringing = (this.underVoice || this.sibilant) && age > 0 && hz < 2500 &&
+          previous[i] < .6*current[i] && future[i] < current[i];
+        const cut = ringing ? 1-keep**4 : Math.max(0, 1-5*keep);
+        result[i] *= 1-strength*cut;
       }
     }
 
@@ -710,6 +715,7 @@ if (typeof registerProcessor === 'function') {
       this.ambient = -100;
       this.keyAge = sampleRate;
       this.impact = 0;
+      this.isolated = false;
       this.shake = 0;
     }
 
@@ -819,6 +825,7 @@ if (typeof registerProcessor === 'function') {
       // Use quiet windows between them only while speech is inactive.
       if (!learn && this.ambient > -100 && db(energy * 2 / size) < this.ambient) learn = true;
       const impact = Math.min(1, this.impact / (sampleRate * .026));
+      const voicedImpact = impact && this.neural && !this.isolated;
       // Learn stationary background between phrases. Keep some ambience
       // below the floor to avoid isolated, metallic-sounding spectral holes.
       for (let i = 0; i <= size/2; i++) {
@@ -836,7 +843,11 @@ if (typeof registerProcessor === 'function') {
         // speech spectrum, relaxing the limit as the impact dies away.
         if (impact) {
           const cap = this.reference[i] * 2.5 + floor[i] + 1e-8;
-          if (p > cap) gain[i] *= 1 - impact * (1 - Math.sqrt(cap / p));
+          if (p > cap) {
+            // Spare changing harmonics that continue into the next window.
+            const transient = voicedImpact ? Math.min(1, Math.max(0, (.95-this.neural.future[i]/p)/.3)) : 1;
+            gain[i] *= 1 - impact*transient*(1-Math.sqrt(cap/p));
+          }
         }
         // Preserve the fundamental and previously present harmonics.
         // Subtract only peaks above the broadband power of a flat impulse.
@@ -1093,6 +1104,23 @@ if (typeof registerProcessor === 'function') {
       return period;
     }
 
+    // Refine a known pitch on either side of the preceding 10 ms. Use
+    // sub-sample timing so rounding errors don't grow with every cycle.
+    pitchLag(end, width, period) {
+      const step = Math.max(1, Math.round(sampleRate / 8000));
+      const radius = Math.max(2, Math.round(period*.022)), start = end-width;
+      let best = .965, lag = 0;
+      for (let d=Math.max(1,period-radius); d<=Math.min(start,period+radius); d++) {
+        const score = this.correlation(start, end, step, d);
+        if (score > best) { best = score; lag = d; }
+      }
+      if (!lag || lag+1 > start) return period;
+      const left = this.correlation(start, end, step, lag-1);
+      const right = this.correlation(start, end, step, lag+1);
+      if (left === null || right === null || best <= left || best <= right) return period;
+      return lag + .5*(left-right)/(left-2*best+right);
+    }
+
     // Look ahead inside the existing pre-roll. Only soften a sharp treble
     // attack if it has also decayed within 12–15 ms. Leave sustained sounds alone.
     suppressClick(input, n, high, bright, power) {
@@ -1187,8 +1215,39 @@ if (typeof registerProcessor === 'function') {
       }
     }
 
-    // A centred moving average preserves low vocal harmonics under the
-    // click. Crossfade into it for 1 ms and gradually restore the treble.
+    // During a changing syllable, smooth only the short excess of treble
+    // over both sides of the click. No second delay line or new audio block.
+    smoothAttack(start, length, high, overlap, fade) {
+      const {delay, smoothed} = this, size = delay.length;
+      const radius = Math.max(1,Math.round(sampleRate*(overlap ? .00018 : .0006)));
+      const reach = Math.max(1,Math.round(sampleRate*.00035));
+      let sum = 0, energy = 0, floor = 0;
+      for (let j=start-radius; j<start+radius; j++) sum += delay[j%size];
+      if (overlap) {
+        for (let j=start-reach; j<start+reach; j++) {
+          energy += (delay[j%size]-delay[(j+size-1)%size])**2;
+        }
+        let prior = 0;
+        for (let j=start-4*fade; j<start; j++) {
+          prior += (delay[(j+size)%size]-delay[(j+size-1)%size])**2;
+        }
+        floor = 1.7*(2*reach+1)*Math.max(prior/(4*fade),high/(sampleRate/48000)**2,1e-12);
+      }
+      for (let i=0; i<length; i++) {
+        const j = start+i;
+        sum += delay[(j+radius)%size];
+        const mean = sum/(2*radius+1);
+        sum -= delay[(j-radius)%size];
+        if (overlap) {
+          const a = j-reach, b = j+reach;
+          energy += (delay[b%size]-delay[(b-1)%size])**2;
+          const dry = delay[j%size];
+          smoothed[i] = dry+(mean-dry)*Math.max(0,1-floor/Math.max(1e-12,energy));
+          energy -= (delay[a%size]-delay[(a+size-1)%size])**2;
+        } else smoothed[i] = mean;
+      }
+    }
+
     soften(decaying, high) {
       const {delay, position, duration, smoothed} = this, size = delay.length;
       const fade = Math.round(sampleRate * .001), radius = Math.round(sampleRate * .0006);
@@ -1215,13 +1274,6 @@ if (typeof registerProcessor === 'function') {
       const attack = this.burst / Math.max(1, (sampleRate/48000)**2);
       if (period && this.filter.hits >= 3 && this.burst > 1e-5 && high < this.burst*.1) {
         this.fitRing(start, period, duration + fade, attack);
-      }
-      let sum = 0;
-      for (let j = start - radius; j < start + radius; j++) sum += delay[j % size];
-      for (let i = 0; i < length; i++) {
-        sum += delay[(start + i + radius) % size];
-        smoothed[i] = sum / (2 * radius + 1);
-        sum -= delay[(start + i - radius) % size];
       }
       // Allow for a running fan in the gap after a word. Never use a loud
       // room estimate to mask a consonant or the following voiced segment.
@@ -1268,6 +1320,7 @@ if (typeof registerProcessor === 'function') {
                  previous < Math.min(this.strike * .06, 1e-4) && db(previous) < this.floor + 5) {
         // The gate stays open between words. Limit new spectral peaks
         // without resetting its onset detector or cutting into the next word.
+        this.filter.isolated = false;
         this.filter.impact = Math.max(this.filter.impact, sampleRate * .046);
       }
       if (isolated) {
@@ -1280,19 +1333,39 @@ if (typeof registerProcessor === 'function') {
       }
       // Limit time-domain smoothing on top of changing speech. Let the
       // spectral model separate the remaining click from the consonant.
-      const overlap = this.impulses && !period && !isolated && (this.hold || this.hiss) &&
-        previous > .05*this.strike;
+      const overlap = this.impulses && !period && !isolated &&
+        (leading || ((this.hold || this.hiss) && previous > .05*this.strike));
+      this.smoothAttack(start, length, high, overlap, fade);
       const stable = period && this.impulses;
+      if (this.filter.neural) {
+        this.filter.neural.underVoice = !!(period || (this.hold && previous > .45*this.strike));
+      }
       const restore = fade * (stable ? 3 : 6);
+      let drift = 0, lag = period;
+      if (stable) {
+        const width = 5*fade;
+        const late = this.pitchLag(start, width, period);
+        const early = this.pitchLag(start-width, width, period);
+        if (Math.abs(late-early) <= .025*width) {
+          drift = (late-early)/width;
+          lag = (early+late)/2;
+        }
+      }
       for (let i = 0; i < length; i++) {
         const k = (start + i) % size;
         const weight = Math.min(1, i / fade, isolated ? 1 : (length - i) / restore);
         if (period) {
           const mix = stable ? Math.min(1, (length-i)/restore) : .9 * Math.min(1, (length-i)/(5*fade));
-          smoothed[i] += (delay[(start + i % period - period) % size] - smoothed[i]) * mix;
+          // Sum the changing period back to the last undamaged cycle.
+          const cycles = Math.floor(i/period)+1;
+          let shift = cycles*(lag+drift*(i+5*fade-.5*(cycles-1)*period));
+          if (shift < i+1) shift += period*Math.ceil((i+1-shift)/period);
+          const whole = Math.floor(shift), index = start+i-whole;
+          const prior = delay[index%size] + (delay[(index-1)%size]-delay[index%size])*(shift-whole);
+          smoothed[i] += (prior - smoothed[i]) * mix;
         }
         if (isolated) smoothed[i] *= this.tailGain;
-        delay[k] += (smoothed[i] - delay[k]) * weight * (overlap ? .3 : 1);
+        delay[k] += (smoothed[i] - delay[k]) * weight * (overlap ? .96 : 1);
       }
       if (isolated) for (let i=1; i<=radius; i++) delay[(position + size - i) % size] *= this.tailGain;
     }

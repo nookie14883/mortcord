@@ -1,0 +1,99 @@
+// Работа микрофона поверх меняющейся речи, без устройств и записей.
+const assert=require('node:assert/strict')
+let Mic
+globalThis.AudioWorkletProcessor=class {constructor(){this.port={postMessage(){}}}}
+globalThis.registerProcessor=(name,ctor)=>{if(name==='mortcord-mic') Mic=ctor}
+const wave=x=>Math.sin(2*Math.PI*x)
+
+function render(input) {
+  globalThis.currentTime=0
+  const processorOptions={reset:true,enabled:true,gain:1,gainDb:0,threshold:-45,
+    tone:'natural',automatic:true,calibrate:false,noise:true,neural:true}
+  const mic=new Mic({processorOptions}), out=new Float32Array(input.length)
+  for(let i=0;i<input.length;i+=128) {
+    mic.process([[input.subarray(i,i+128)]],[[out.subarray(i,i+128)]])
+    globalThis.currentTime+=128/sampleRate
+  }
+  assert.ok(out.every(Number.isFinite))
+  return out.subarray(Math.round(.04*sampleRate))
+}
+
+function scene(hz) {
+  let seed=501,phase=0,previous=0
+  const noise=()=>((seed=Math.imul(seed,1664525)+1013904223>>>0)/2147483648)-1
+  const taps=new Float32Array(128*Math.ceil(2.6*hz/128))
+  const hiss=t=>Math.max(0,Math.min(1,(.075-Math.abs(t%1.1-.58))/.025))
+  const voice=taps.map((_,i)=>{
+    const t=i/hz, vowel=.5+.5*wave(1.7*t), s=hiss(t), n=noise()
+    phase+=(151+27*wave(.78*t)+8*wave(3*t))/hz
+    const tone=.069*wave(phase)+(.013+.032*vowel)*wave(3*phase)+
+      (.037-.03*vowel)*wave(5*phase)+.019*wave(9*phase)+.011*vowel*wave(14*phase)
+    const value=(1-s)*tone*(.84+.26*wave(3.2*t))+s*.028*(n-previous)
+    previous=n
+    return value
+  })
+  // Те же моменты и частоты ударов при обеих частотах дискретизации.
+  seed=9082
+  const starts=Array.from({length:18},(_,k)=>Math.round((.23+.124*k+.012*noise())*hz))
+  for(const [k,start] of starts.entries()) {
+    seed=13579+777*k
+    const mouse=k%3===0 || k===11, pitch=mouse ? 3900+870*noise() : 510+220*noise()
+    const release=Math.round((.049+.014*noise())*hz)
+    for(const delta of [0,release]) for(let i=0;i<.062*hz;i++) {
+      const t=i/hz
+      taps[start+delta+i]+=(delta ? .48 : 1)*(.16*noise()*Math.exp(-t*(mouse?880:425))+
+        .076*wave(t*pitch)*Math.exp(-t*(mouse?370:71))+
+        .056*wave(t*(mouse?6100:1540))*Math.exp(-t*(mouse?530:137)))
+    }
+  }
+  return {voice,taps,starts,hiss}
+}
+
+function measure({voice,taps,starts,hiss},limited) {
+  const hz=sampleRate, f=7600/hz
+  if(limited) {
+    const fir=Array.from({length:65},(_,i)=>i===32 ? 2*f :
+      wave((i-32)*f)/(Math.PI*(i-32))*(.5-.5*Math.cos(Math.PI*i/32)))
+    const lowpass=x=>x.map((_,i)=>fir.reduce((sum,c,j)=>sum+c*(x[i+j-32]||0),0))
+    voice=lowpass(voice)
+    taps=lowpass(taps)
+  }
+  const clean=render(voice), mix=render(voice.map((v,i)=>v+taps[i]))
+  let err=0,raw=0,projected=0,ref=0,signal=0,cross=0,fric=0,kept=0
+  // Проекция ошибки на каждый удар отдельно, чтобы разные знаки не гасили друг друга.
+  for(const [k,start] of starts.entries()) {
+    let dot=0,power=0
+    for(let i=start;i<(starts[k+1]??Math.round(2.5*hz));i++) {
+      const a=clean[i], b=mix[i], error=b-a
+      err+=error*error
+      power+=taps[i]**2
+      dot+=error*taps[i]
+      signal+=voice[i]**2
+      ref+=a*a
+      cross+=a*b
+      if(hiss(i/hz)===1) {fric+=a*a;kept+=a*b}
+    }
+    raw+=power
+    projected+=dot*dot/power
+  }
+  const db=v=>+Math.max(-120,10*Math.log10(v/raw)).toFixed(2)
+  return {hz,band:limited?'7.6k':'full',errorDb:db(err),tapDb:db(projected),
+    clean:+Math.sqrt(ref/signal).toFixed(3),retained:+(cross/ref).toFixed(3),hiss:+(kept/fric).toFixed(3)}
+}
+
+function run(file) {
+  require(file)
+  const rows=[]
+  for(globalThis.sampleRate of [44100,48000]) {
+    const sample=scene(sampleRate)
+    for(const limited of [false,true]) rows.push(measure(sample,limited))
+  }
+  console.log(file)
+  console.table(rows)
+  return rows
+}
+if(process.argv.includes('--compare')) run('../target/typing-baseline-045.mjs')
+for(const row of run('../web/mic.js')) {
+  assert.ok(row.tapDb < -12 && row.errorDb < -6,'Стук или искажения поверх речи')
+  assert.ok(row.clean>.98 && row.retained>.96 && row.hiss>.82,'Потеря речи при печати')
+}

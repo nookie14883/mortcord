@@ -204,8 +204,12 @@ for(const rate of [16000,44100,48000,96000,192000]) {
     }
     render(first,pulse)
     assert.ok(active,'Маска пропустила одиночный щелчок в тишине')
+      model.underVoice=true
+      first.filter.isolated=true
     first.port.onmessage({data:{...options,enabled:false}})
     assert.equal(model.strikeAge,Infinity)
+      assert.equal(model.underVoice,false)
+      assert.equal(first.filter.isolated,false)
     assert.ok(model.keyInput.every(v=>v===0) && model.keyB.every(v=>v===0))
   }
   const enhanced=new Mic({processorOptions:{...options}})
