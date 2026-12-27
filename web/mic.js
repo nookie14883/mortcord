@@ -71,6 +71,100 @@ if (typeof registerProcessor === 'function') {
     }
   }
 
+  // Read at a different speed to change pitch. Keep the delay bounded by
+  // skipping or repeating matching periods, with a smooth overlap at each cut.
+  class PitchShift {
+    constructor() {
+      this.ring = new Float32Array(2 ** Math.ceil(Math.log2(.032 * sampleRate)));
+      this.mask = this.ring.length - 1;
+      this.near = Math.round(.0085 * sampleRate);
+      this.far = Math.round(.026 * sampleRate);
+      this.fade = Math.round(.005 * sampleRate);
+      this.stride = Math.max(1, Math.round(sampleRate / 11000));
+    }
+
+    reset(higher) {
+      this.ring.fill(0);
+      this.cursor = this.blend = this.hold = this.tail = 0;
+      this.delay = Math.round(.017 * sampleRate);
+      this.drift = 1 - 2 ** (higher ? .25 : -.25);
+    }
+
+    read(pos) {
+      const {ring, mask} = this, i = Math.floor(pos), t = pos - i;
+      const a = ring[(i-1)&mask], b = ring[i&mask], c = ring[(i+1)&mask], d = ring[(i+2)&mask];
+      return b + .5*t*(c-a + t*(2*a - 5*b + 4*c - d + t*(3*(b-c) + d-a)));
+    }
+
+    similarity(start, end, offset) {
+      const {ring, mask, stride} = this;
+      let dot = 0, power = 1e-10;
+      for (let i=start; i<end; i+=stride) {
+        const x = ring[i&mask], y = ring[(i+offset)&mask];
+        dot += x*y;
+        power += x*x + y*y;
+      }
+      return 2*dot/power;
+    }
+
+    align(pos) {
+      // Score the upcoming overlap and its immediate history. Prefer one
+      // period over multiple periods when they sound equally similar.
+      const start = Math.floor(pos - .0015 * sampleRate);
+      const end = Math.floor(pos + this.fade * (1 - this.drift));
+      const direction = Math.sign(this.drift), span = this.far - this.near;
+      let best = -Infinity, lag = 0;
+      for (let i=Math.round(.0024*sampleRate); i<=span; i+=this.stride) {
+        const score = this.similarity(start,end,direction*i) - .025*i/span;
+        if (score > best) { best = score; lag = direction*i; }
+      }
+      if (best < .48) {
+        // No reliable pitch in a breath or transient. Pass it once at
+        // normal speed instead of doubling a consonant or cutting it short.
+        this.hold = this.fade;
+        return;
+      }
+      const coarse = lag;
+      for (let i=coarse-this.stride; i<=coarse+this.stride; i++) {
+        const score = this.similarity(start,end,i);
+        if (score > best) { best = score; lag = i; }
+      }
+      // Refine to a fraction of a sample so jumps do not accumulate detuning.
+      const left = this.similarity(start,end,lag-1), right = this.similarity(start,end,lag+1);
+      const curve = 2*best-left-right;
+      this.jump = lag + (curve > 0 ? Math.max(-.5, Math.min(.5, .5*(right-left)/curve)) : 0);
+      this.blend = this.fade;
+    }
+
+    sample(x) {
+      // After a full ring of silence the next phrase can start centred.
+      // No correlation searches or interpolation while the input is idle.
+      if (x === 0 && !this.tail) return 0;
+      this.ring[this.cursor] = x;
+      if (x !== 0) this.tail = this.ring.length;
+      else if (!--this.tail) {
+        this.blend = this.hold = 0;
+        this.delay = Math.round(.017 * sampleRate);
+        return 0;
+      }
+      const pos = this.cursor - this.delay;
+      this.cursor = (this.cursor+1)&this.mask;
+      if (!this.blend && !this.hold && (this.delay <= this.near || this.delay >= this.far)) this.align(pos);
+      let y = this.read(pos);
+      if (this.hold) {
+        this.hold--;
+        return y;
+      }
+      this.delay += this.drift;
+      if (this.blend) {
+        const t = 1 - this.blend / this.fade;
+        y += (this.read(pos+this.jump) - y) * t*t*(3-2*t);
+        if (!--this.blend) this.delay -= this.jump;
+      }
+      return y;
+    }
+  }
+
   // Two broad peaking biquads, with unity gain at DC and Nyquist.
   class ToneFilter {
     constructor() {
@@ -90,7 +184,10 @@ if (typeof registerProcessor === 'function') {
 
     reset(tone) {
       this.low.z1 = this.low.z2 = this.high.z1 = this.high.z2 = 0;
-      this.active = tone === 'warm' || tone === 'clear';
+      this.shift = tone === 'lower' || tone === 'higher';
+      if (this.shift) this.pitch ??= new PitchShift();
+      this.pitch?.reset(tone === 'higher');
+      this.active = this.shift || tone === 'warm' || tone === 'clear';
       if (tone === 'warm') {
         this.peak(this.low, 200, .9, 1.8);
         this.peak(this.high, 3800, .8, -1.1);
@@ -114,6 +211,7 @@ if (typeof registerProcessor === 'function') {
 
     sample(x) {
       if (!this.active) return x;
+      if (this.shift) return this.pitch.sample(x);
       return this.apply(this.high, this.apply(this.low, x));
     }
   }
@@ -121,31 +219,31 @@ if (typeof registerProcessor === 'function') {
   // Optional per-bin speech mask. Weights from tools/train-voice.py, with
   // one bias at the end of each row. No sound leaves the worklet for inference.
   const weights = [
-    [0.61689,0.33764,-0.11948,-0.407,0.43809,-0.17466,-0.01472,-0.1964,-0.77827,-1.44493,0.23706,0.65545,0.51549,-0.03052,0.02356],
-    [-0.25899,-0.2332,-0.46445,0.62811,-0.06203,0.2794,-0.04875,0.24226,0.15499,0.75701,-0.7727,-0.28889,-0.99069,-0.3139,0.17438],
-    [0.33918,1.4832,-0.03849,-0.32113,0.19828,0.03137,-0.16485,-0.18708,-0.14166,-0.00897,0.29523,0.60056,0.08008,0.19947,-0.49903],
-    [0.05552,-0.15891,0.17574,-0.90807,-0.07776,0.13503,0.44777,0.6479,0.03244,-0.22054,0.40773,-0.06098,-1.04483,-0.52178,0.67939],
-    [1.7348,0.10375,0.01096,-0.08019,-0.01254,-0.12355,-0.33161,0.02735,-0.14397,0.15702,-0.11418,-0.015,0.03543,0.00804,-1.18326],
-    [1.47802,0.54531,-0.85148,-0.41453,0.61667,0.38933,-0.39623,-0.41144,-0.02825,-0.24092,-0.90251,-0.31099,0.65883,0.29533,0.51582],
-    [-0.09232,0.30392,-0.40195,1.30885,0.38147,0.0884,-0.59103,0.71673,0.1271,-0.04083,-0.12093,0.21226,-0.49486,0.21878,0.36795],
-    [0.56553,0.54701,-0.12428,-0.6335,0.80392,0.10861,-0.50003,-0.40004,0.19436,0.00044,-0.67526,0.05537,-0.2847,0.41192,-0.77375],
-    [0.48075,-0.80706,-0.17209,0.76593,-0.12357,-0.35649,-0.00076,-0.38759,0.23388,-0.14754,-0.10085,-0.28703,-1.66684,-1.86845,0.38484],
-    [0.85987,-0.75232,0.42572,0.28602,0.30002,-0.14775,-0.18746,0.45229,0.17272,0.11478,-0.39423,0.42529,-0.06068,1.30061,0.40245],
-    [-0.21688,0.41316,0.02379,-0.07282,-0.08237,-1.11994,0.10974,0.72453,0.46124,0.43183,-0.02956,0.04426,-1.31023,-0.41161,-1.55128],
-    [0.01714,-0.07929,0.01175,0.13124,-0.21368,-1.2355,-0.72737,-0.64872,-0.23117,0.09409,-0.33489,0.13446,-0.81212,1.03541,0.57718],
-    [-0.56443,-0.41645,0.11,-0.09725,0.40264,-0.94298,-0.55097,-0.36731,0.05119,-1.3991,0.18134,0.74609,-0.06488,0.29137,0.86088],
-    [0.18733,-0.20065,-0.20263,0.33494,0.41674,0.14717,-0.47266,-0.55953,-0.20337,-0.27265,0.20194,0.50993,-0.95531,-0.11922,0.62352],
-    [-0.05557,0.01073,0.04281,-0.13044,0.0828,0.0014,0.22979,0.13605,0.22276,-0.10171,-0.19245,0.63984,1.36587,-1.5233,0.03897],
-    [0.4771,0.61264,-0.58871,-0.1038,0.48016,-0.02665,0.04495,-0.36236,0.10057,0.23429,0.01404,-0.27216,-0.86617,-1.95134,0.31998],
-    [-0.28304,-0.4298,0.71651,-0.87366,1.44222,0.41429,-0.29046,-1.29922,0.67973,0.77744,0.87799,-0.39809,-0.15534,-0.66735,-0.60102,-0.19204,0.42171],
-    [-1.20456,-0.70857,-0.22775,-0.42243,1.29782,0.35965,0.10417,-1.05092,0.50671,0.77728,0.79132,-0.59461,1.02824,-0.43762,-1.24205,0.67967,-0.49772],
-    [0.06578,-0.16859,-0.06776,-0.22663,-0.07074,-0.19647,0.11022,-0.11702,-0.05299,-0.28704,-0.10797,-0.08072,-0.17233,-0.03217,0.055,-0.26565,-0.07579],
-    [-1.21203,-1.82105,0.28735,-0.74053,1.07994,0.59352,0.05622,-0.83185,0.45362,0.13986,1.15444,-0.48443,1.39854,-0.31365,-1.90735,-0.34488,-0.02054],
-    [-0.44095,0.109,-1.04589,0.16634,0.17545,0.21968,-0.06667,0.2722,0.66639,0.62974,-2.47388,0.39775,0.11121,0.65183,0.04272,-0.02201,0.54244],
-    [0.60685,0.38031,0.2478,0.65821,-1.3469,0.46675,0.63607,1.17799,-0.3261,0.04494,-0.43583,0.68165,-0.01691,0.32135,0.30281,0.23455,0.01082],
-    [0.48931,0.39804,0.54576,0.45708,-1.243,0.37209,0.62937,0.70737,-0.01967,0.1479,-0.50238,0.56019,-0.16819,0.27211,0.41181,0.36874,-0.08591],
-    [-0.16717,-0.23853,-0.08952,-0.19442,-0.06522,-0.21186,-0.08521,-0.03442,0.01379,-0.26999,-0.18278,0.0415,-0.23081,-0.10619,0.00352,-0.15609,-0.03231],
-    [-1.20969,-1.52839,0.23564,-1.38088,-1.02232,0.57768,0.81577,0.13123,0.02225],
+    [-0.15539,0.27516,-0.22311,-0.18688,0.4215,-0.31498,-0.24818,-0.92428,-0.60044,0.24616,0.07789,0.68347,0.6052,-0.12872,0.22422,-0.21659,-1.35426,0.28885,-0.61216],
+    [-0.0993,-0.03582,0.05934,-0.64146,0.22482,0.27788,-0.29308,-0.0723,-0.23926,-0.18721,-0.0279,0.16016,-0.89116,-0.99364,0.28859,-0.4911,-0.68731,1.10655,0.878],
+    [1.72829,0.37923,0.40307,0.32597,-0.37086,-0.48884,-0.32272,-0.88571,0.55201,0.19516,-0.10699,-0.09665,-0.08021,0.11899,0.09975,-0.51781,-0.67516,0.16226,0.40873],
+    [-0.01477,0.57317,-1.11115,0.31625,0.29366,0.2839,0.37298,-0.46809,-0.56017,0.17063,-0.47964,0.36097,-0.52697,-1.06365,-0.03223,0.28748,-0.25303,0.45476,-0.8125],
+    [0.26843,0.06277,0.30791,-0.07073,-0.05423,0.12742,0.10101,0.24668,-0.09271,0.49716,-0.10628,0.52578,0.21829,1.22224,0.03446,-0.40759,-2.01471,0.3193,-0.41687],
+    [1.77592,0.3277,-0.12364,-0.65763,1.55502,-0.45547,-0.28255,1.53533,-0.37096,0.08489,0.34634,-0.12499,0.16879,0.24698,-0.21275,-0.39262,-0.08998,0.27507,0.04999],
+    [-0.33213,0.28116,-0.09921,0.47817,-0.52041,-0.29856,0.22439,0.19273,0.47119,0.25712,0.04367,-0.30625,-0.19171,-0.61399,-0.03474,-0.23729,0.13854,-0.46576,-1.39124],
+    [0.04023,-1.61514,0.10277,0.68732,0.1567,-0.05376,-0.29388,-0.20762,0.62561,-0.09518,0.01623,-0.22596,-0.64553,-0.29745,0.01083,-0.44612,-0.49455,-0.46402,0.55041],
+    [0.21836,-0.5127,-0.00517,-0.27409,0.11508,0.38787,-0.20872,-0.6489,0.00664,-0.02463,-0.39001,-0.21877,0.73442,-0.2639,0.56624,0.36226,1.40484,1.1351,0.4988],
+    [-1.89822,-0.10416,-0.05094,-0.08495,0.13816,0.00472,0.05444,0.00307,0.08285,-0.13658,0.28432,-0.00686,0.01537,-0.03404,0.11498,-0.16119,0.08318,-0.05886,0.85408],
+    [0.28532,0.28613,-0.01054,-0.24648,0.20397,-0.24134,-0.10652,0.12394,-1.28852,-1.14963,0.2652,0.6411,-0.63672,-0.00016,-0.22433,0.14449,-0.45722,0.03555,0.86427],
+    [-0.68256,0.06342,-0.17866,0.18848,0.4345,-0.22745,-0.33181,-0.225,0.32818,-0.04986,0.26791,-0.75997,-0.45001,-0.22757,-0.31039,-0.34789,0.21763,-0.92366,0.85431],
+    [0.40562,-0.05723,0.38213,-0.05122,0.03126,0.13181,0.15225,-0.46972,-0.35463,-0.0641,0.67012,0.95266,0.73518,-0.68443,-0.16924,-0.60526,-1.4311,-0.5643,0.11536],
+    [-0.08411,0.65688,-0.58031,0.86618,0.28495,0.17805,-0.52388,-0.07323,-0.17875,0.18069,-0.65516,0.21709,0.1522,0.30446,-0.32365,0.14609,0.2666,0.44758,-0.13905],
+    [-1.17636,-0.40405,-0.05699,0.22319,-0.13943,0.0112,-0.07564,0.16488,0.53329,0.59275,-0.37308,-0.16865,-0.26859,0.26585,0.16322,-0.60276,-0.60188,0.55875,0.50974],
+    [-0.17094,-0.08181,-0.06018,-0.21772,-0.00553,0.11228,0.08675,-0.12338,-0.18389,-0.16841,0.30512,-0.89598,-0.40454,1.42342,0.14921,1.3961,2.19355,-1.35177,0.34158],
+    [-0.11705,-0.00607,0.27952,-1.46443,0.06984,0.01779,-1.14898,-0.83301,-0.83665,-0.17335,-2.18316,0.62843,-0.32591,0.23028,-0.11575,-0.23372,0.7895],
+    [-1.14395,0.31101,-0.4141,0.16576,-0.21495,0.42367,-0.06844,-0.00885,0.19424,-0.609,0.08439,0.0223,0.61843,0.9069,1.03906,0.17407,0.58314],
+    [-0.68653,0.15007,0.79465,-0.17799,0.38639,0.60764,0.1018,0.69497,0.38071,0.79761,0.50065,-0.11969,-0.22031,-0.38017,-0.41944,0.02711,0.083],
+    [-0.45867,-0.26732,0.36498,0.78584,0.84239,0.58133,0.09472,0.22642,-0.22125,0.7688,0.51221,0.10848,-0.56397,-0.40638,-0.6732,-0.55085,-0.1784],
+    [-0.10029,-0.81505,0.36649,1.17283,0.21895,0.47555,0.52163,0.20748,0.78955,1.29914,0.4713,-0.21975,-0.85859,-0.2859,-0.97195,-0.7877,-0.14918],
+    [0.62642,0.32207,-0.06516,0.1769,-0.5064,-0.76697,-0.25735,-0.53338,-0.1458,-0.94113,0.03067,0.21928,0.42512,0.70995,0.74348,0.27362,0.37984],
+    [0.71801,0.54707,-0.14627,-1.37938,-0.36289,0.65049,-2.58907,-1.81446,-0.20109,-0.86251,0.85771,0.66438,0.1741,-0.13729,0.1178,0.3325,-0.38778],
+    [-0.15484,-0.08787,-0.16698,-0.02787,-0.02669,-0.2426,-0.16032,0.08158,-0.35383,-0.20407,-0.01215,-0.19964,-0.09557,-0.08534,-0.06014,-0.10663,-0.34065],
+    [1.50578,0.9005,-0.68766,-0.75361,-1.84115,0.71669,2.11988,-0.18022,-0.14604],
   ];
 
   const ratio = (x, y) => Math.min(2, Math.max(-2, .5 * Math.log10((x+1e-10)/(y+1e-10))));
@@ -157,12 +255,14 @@ if (typeof registerProcessor === 'function') {
       this.pitch = new Float32Array(bins);
       this.current = new Float32Array(bins);
       this.previous = new Float32Array(bins);
+      this.future = new Float32Array(bins);
+      this.ahead = new Float32Array(3);
       this.mask = new Float32Array(bins);
       this.result = new Float32Array(bins);
       this.energy = new Float32Array(3);
       this.past = new Float32Array(3);
       this.ambient = new Float32Array(3);
-      this.x = new Float32Array(14);
+      this.x = new Float32Array(18);
       this.a = new Float32Array(16);
       this.b = new Float32Array(8);
       for (let k=0; k<bins; k++) {
@@ -175,9 +275,12 @@ if (typeof registerProcessor === 'function') {
 
     reset() {
       this.previous.fill(0);
+      this.current.fill(0);
+      this.future.fill(0);
+      this.ahead.fill(0);
       this.past.fill(0);
       this.mask.fill(1);
-      this.support = this.strong = 0;
+      this.support = this.strong = this.body = this.sibilant = 0;
     }
 
     layer(input, output, first) {
@@ -198,6 +301,12 @@ if (typeof registerProcessor === 'function') {
       return 1 / (1 + Math.exp(-y));
     }
 
+    hasSpeech(power) {
+      // Reject a narrow, quiet resonance under a much louder key strike.
+      return (this.sibilant >= 2 && this.energy[2] > 2*this.energy[1]) ||
+        (this.body >= 2 && this.energy[1] > .012 * power * this.size ** 2);
+    }
+
     apply(real, imag, floor, gain, key, impact, isolated) {
       const {size, band, current, previous, mask, result, energy, ambient, past, x} = this;
       energy.fill(0);
@@ -210,21 +319,22 @@ if (typeof registerProcessor === 'function') {
       // Avoid colouring clean input and wait for an actual room estimate.
       const total = energy[0] + energy[1] + energy[2];
       if (ambient[0] + ambient[1] + ambient[2] < size * size * 5e-8) {
-        this.support = this.strong = 0;
+        this.support = this.strong = this.body = this.sibilant = 0;
         return gain;
       }
       // Relative level, spectral shape, three bands against the room and
-      // against the previous frame. Per-bin features occupy the first slots.
+      // against both neighbouring frames. See examples() in train-voice.py.
       x[5] = ratio(total, .0001 * size * size);
       x[6] = ratio(energy[2], total);
       x[7] = ratio(energy[0], total);
       for (let j=0; j<3; j++) {
         x[8+j] = ratio(energy[j], ambient[j]);
         x[11+j] = ratio(energy[j], past[j]);
+        x[15+j] = ratio(energy[j], this.ahead[j]);
         past[j] = energy[j];
       }
       const end = Math.min(current.length - 3, Math.ceil(11250 * size / sampleRate));
-      let harmonics = 0;
+      let harmonics = 0, middle = 0;
       for (let i=0; i<end; i++) {
         const near = (current[Math.max(0,i-3)] + current[Math.max(0,i-2)] + current[i+2] + current[i+3]) / 4;
         x[0] = this.pitch[i];
@@ -232,11 +342,25 @@ if (typeof registerProcessor === 'function') {
         x[2] = ratio(current[i], previous[i]);
         x[3] = ratio(current[i], near);
         x[4] = ratio(current[i], total / size);
+        x[14] = ratio(current[i], this.future[i]);
         const target = .18 + .82 * this.predict();
         mask[i] += (target - mask[i]) * (target > mask[i] ? .95 : .7);
-        if (mask[i] > .74 && current[i] > Math.max(3*floor[i], size*size*5e-9)) harmonics++;
+        if (mask[i] > .74 && current[i] > Math.max(3*floor[i], size*size*5e-9)) {
+          harmonics++;
+          if (band[i] === 1) middle++;
+        }
       }
       this.support = harmonics >= 10 ? this.support + 1 : 0;
+      // Check the next window as well. A resonating key tends to die away
+      // quickly or concentrate most of its energy in just a few bins.
+      const full = middle >= 8 && harmonics >= 15 && energy[1] > 5*ambient[1] &&
+        energy[2] > .004*energy[1] && energy[2] < energy[1] && this.ahead[1] > .45*energy[1];
+      this.body = full ? this.body + 1 : 0;
+      // Quiet "s" and "sh" can be well below the broadband fan + key
+      // threshold. Require sustained treble on both sides of this frame.
+      const hiss = harmonics >= 18 && energy[2] > .5*energy[1] &&
+        energy[2] > Math.max(3.2*ambient[2], size*size*1e-6) && this.ahead[2] > .4*energy[2];
+      this.sibilant = hiss ? this.sibilant + 1 : 0;
       this.strong = harmonics >= 28 && energy[1] > energy[0] && energy[2] > total * .007 &&
         total > 7*(ambient[0]+ambient[1]+ambient[2]);
       this.current = previous;
@@ -351,7 +475,25 @@ if (typeof registerProcessor === 'function') {
       }
     }
 
-    process(learn) {
+    preview(delay, next) {
+      // The current window starts at the oldest sample of the 40 ms
+      // delay. Its next half-overlapping neighbour fits in the same ring.
+      const {size, real, imag, neural} = this;
+      let at = (next + size/2) % delay.length;
+      for (let i=0; i<size; i++) {
+        real[i] = delay[at] * this.window[i];
+        if (++at === delay.length) at = 0;
+      }
+      imag.fill(0);
+      this.fft(-1);
+      neural.ahead.fill(0);
+      for (let i=0; i<neural.future.length; i++) {
+        neural.future[i] = real[i]*real[i] + imag[i]*imag[i];
+        neural.ahead[neural.band[i]] += neural.future[i];
+      }
+    }
+
+    process(learn, delay, next) {
       const {size, position, input, output, real, imag, floor, power} = this;
       let gain = this.gain;
       if (this.hits && currentTime - this.lastKey > 12) {
@@ -362,6 +504,7 @@ if (typeof registerProcessor === 'function') {
       const key = t < -.010 || t > .04 ? 0 : this.keyStrength *
         (t < .006 ? (t+.010)/.016 : Math.exp(-150*(t-.006)));
       this.keyAge += size / 2;
+      if (this.neural) this.preview(delay, next);
       let energy = 0;
       for (let i = 0; i < size; i++) {
         const value = input[(i + position) & (size - 1)] * this.window[i];
@@ -435,13 +578,13 @@ if (typeof registerProcessor === 'function') {
       }
     }
 
-    sample(x, learn) {
+    sample(x, learn, delay, next) {
       const i = this.position;
       const value = this.output[i];
       this.output[i] = 0;
       this.input[i] = x;
       this.position = (i + 1) & (this.size - 1);
-      if (this.position % (this.size / 2) === 0) this.process(learn);
+      if (this.position % (this.size / 2) === 0) this.process(learn, delay, next);
       return value;
     }
   }
@@ -466,7 +609,7 @@ if (typeof registerProcessor === 'function') {
           if (data.reset) this.filter.neural.reset();
         } else this.filter.neural = null;
         if (data.reset || data.tone !== this.params?.tone) this.tone.reset(data.tone);
-        this.colour = data.tone === 'warm' || data.tone === 'clear';
+        this.colour = this.tone.active;
         if (data.reset) {
           this.delay.fill(0);
           this.smoothed.fill(0);
@@ -810,6 +953,10 @@ if (typeof registerProcessor === 'function') {
         // A confirmed phrase gives the model a short window to bridge a
         // missed syllable. Outside it require both spectral and input evidence.
         if (this.voicedFrames >= 2 && p.calibrate) this.grace = currentTime + .45;
+      } else if (p.calibrate && this.filter.hits >= 3 && this.motion > 0 && this.filter.neural?.hasSpeech(this.power)) {
+        // A later click in the input ring can obscure the pitch detector
+        // even while the delayed spectrum still carries a quiet word.
+        this.hold = Math.max(this.hold, sampleRate * .105);
       } else if (p.calibrate && this.filter.neural?.support >= 2 && !this.ringing &&
                  this.filter.hits >= 3 && this.filter.keyAge > sampleRate*.01 && this.motion > 0) {
         const onset = this.filter.neural.strong && !this.filter.impact && raw > Math.max(this.floor + 3, signal - 6);
@@ -838,7 +985,7 @@ if (typeof registerProcessor === 'function') {
           this.delay[this.position] = input[i] * envelope;
           this.position = (this.position + 1) % this.delay.length;
         }
-        if (p.noise) value = this.filter.sample(value, !this.freeze);
+        if (p.noise) value = this.filter.sample(value, !this.freeze, this.delay, this.position);
         if (this.colour) value = this.tone.sample(value);
         this.volume += (target - this.volume) * rate;
         const magnitude = Math.abs(frame[i] = value * this.volume);
@@ -933,7 +1080,7 @@ const stopTracks = stream => stream?.getTracks().forEach(track => {
 function normalize(current, patch) {
   const next = {...current};
   if (['voice','ptt'].includes(patch?.mode)) next.mode = patch.mode;
-  if (['natural','warm','clear'].includes(patch?.tone)) next.tone = patch.tone;
+  if (['natural','warm','clear','lower','higher'].includes(patch?.tone)) next.tone = patch.tone;
   for (const [k,min,max] of [['threshold',-70,-15], ['gain',0,200]]) {
     if (Number.isFinite(patch?.[k])) next[k] = Math.min(max, Math.max(min, Math.round(patch[k])));
   }
@@ -961,7 +1108,13 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
     if (canRoute && validOutput(savedOutput)) outputId = savedOutput;
   } catch {}
   let active, held = false, allowed = false, level = -100, transmitting = false, speaking = false;
-  let testWarning = '', report;
+  let testWarning = '', report, replayBuffer;
+
+  function dismissReport() {
+    replayBuffer = null;
+    report = null;
+    testWarning = '';
+  }
 
   function speech(value) {
     if (speaking === value) return;
@@ -984,6 +1137,7 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
   async function setOutput(id) {
     if (!canRoute || id === outputId) return;
     if (!validOutput(id) || routing || active?.phase || (busy() && !active)) throw new Error(outputError);
+    dismissReport();
     const c = active;
     routing = true;
     try {
@@ -1043,6 +1197,11 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
   }
 
   function stop(tail) {
+    dismissReport();
+    closeCapture(tail);
+  }
+
+  function closeCapture(tail) {
     const c = active;
     active = null;
     held = allowed = transmitting = false;
@@ -1075,8 +1234,7 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
     // Keep the output track alive for the call, but never silently switch to
     // a different physical device or reopen a PTT/muted microphone.
     c.missing = true;
-    report = null;
-    testWarning = '';
+    dismissReport();
     held = allowed = false;
     clearPreview(c);
     c.source?.disconnect();
@@ -1150,8 +1308,7 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
 
   async function configure(patch) {
     cancelTest();
-    report = null;
-    testWarning = '';
+    dismissReport();
     const previous = settings;
     settings = normalize(settings,patch);
     persist();
@@ -1163,7 +1320,7 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
     sync(reset || (!settings.calibrate && (!settings.gain || !previous.gain)));
   }
 
-  async function start(testing = false) {
+  async function start(testing = false, keep = false) {
     stop();
     if (!navigator.mediaDevices?.getUserMedia || !window.AudioWorkletNode) {
       throw new Error('Для микрофона нужны Web Audio и доступ через localhost или HTTPS.');
@@ -1194,7 +1351,7 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
       if (active !== c) return;
       await route(context);
       if (active !== c) return;
-      if (testing) record(c);
+      if (testing) record(c,keep);
       return c.output.stream;
     } catch (error) {
       if (active !== c) return;
@@ -1221,7 +1378,7 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
   function cancelTest() {
     const c = active;
     if (!c?.phase) return;
-    if (c.standalone) return stop();
+    if (c.standalone) return closeCapture();
     clearPreview(c);
     // Drop queued input and let the local playback tail die before returning
     // to the call. Only the existing permission and mute/PTT state can reopen it.
@@ -1232,9 +1389,10 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
     sync();
   }
 
-  function record(c) {
+  function record(c,keep) {
     clearPreview(c);
     held = false;
+    c.keep = keep;
     c.phase = 'recording';
     c.started = c.context.currentTime;
     c.watchdog = setTimeout(() => {
@@ -1268,36 +1426,70 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
         clip[i] *= 0.55 * Math.min(1, i / fade, (clip.length-1-i) / fade);
       }
       buffer.copyToChannel(clip,0);
-      const player = ctx.createBufferSource();
-      player.buffer = buffer;
-      player.connect(ctx.destination);
-      player.onended = () => {
-        if (c.player !== player || active !== c) return;
+      playBuffer(c,buffer,()=>{
+        // Only the dialog opts into replay, and only the processed, faded
+        // buffer survives a completed local playback. No tracks or context.
+        if (c.keep) replayBuffer = buffer;
         report = result;
         testWarning = warning;
-        cancelTest();
-      };
-      c.started = ctx.currentTime;
-      player.start();
-      c.player = player;
+      });
     } catch {
       testWarning = 'Не удалось воспроизвести пробную фразу.';
       cancelTest();
     }
   }
 
-  async function test(enable) {
+  function playBuffer(c,buffer,finished) {
+    const player = c.context.createBufferSource();
+    player.buffer = buffer;
+    player.connect(c.context.destination);
+    player.onended = () => {
+      if (c.player !== player || active !== c) return;
+      finished?.();
+      cancelTest();
+    };
+    c.started = c.context.currentTime;
+    player.start();
+    c.player = player;
+  }
+
+  async function replay() {
+    if (!replayBuffer || document.hidden || routing || active?.phase || active?.switching ||
+        active?.missing || (busy() && !active?.raw)) return;
+    // Outside a call use an output-only context. In a call silence both
+    // tracks synchronously and reuse the test's guarded return to speech.
+    const c = active ??= {context:new AudioContext({latencyHint:'interactive'}), standalone:true};
+    clearPreview(c);
+    held = false;
+    c.phase = 'playing';
+    c.started = undefined;
+    sync();
+    try {
+      if (c.standalone) {
+        await c.context.resume();
+        if (active !== c) return;
+        await route(c.context);
+        if (active !== c) return;
+      }
+      playBuffer(c,replayBuffer);
+    } catch (error) {
+      if (active !== c) return;
+      cancelTest();
+      throw new Error(error.message === outputError ? outputError : 'Не удалось воспроизвести пробную фразу.');
+    }
+  }
+
+  async function test(enable, keep = false) {
     if (!enable) return cancelTest();
     if (active?.missing) throw new Error('Сначала подключите микрофон.');
     if (active?.phase) return;
-    report = null;
-    testWarning = '';
+    dismissReport();
     if (!settings.calibrate && !settings.gain) throw new Error('Для проверки увеличьте усиление выше 0 %.');
     if (active?.switching || (busy() && !active?.raw)) {
       throw new Error('Дождитесь подключения микрофона.');
     }
-    if (active?.raw) record(active);
-    else await start(true);
+    if (active?.raw) record(active,keep);
+    else await start(true,keep);
   }
 
   async function devices() {
@@ -1306,18 +1498,20 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
       (d.kind === 'audioinput' || (canRoute && d.kind === 'audiooutput')));
   }
 
-  window.addEventListener('blur', () => { press(false); cancelTest(); });
+  function leavePreview() {
+    press(false);
+    cancelTest();
+    dismissReport();
+  }
+  window.addEventListener('blur',leavePreview);
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) {
-      press(false);
-      cancelTest();
-    }
+    if (document.hidden) leavePreview();
   });
   window.addEventListener('pagehide',stop);
 
   return {start, stop, allow, get context() { return active?.context; },
     get epoch() { return active?.epoch; }, mic:{
-    configure, press, test, devices, reconnect, canRoute, route, setOutput,
+    configure, press, test, replay, dismissReport, devices, reconnect, canRoute, route, setOutput,
     get outputId() { return outputId; },
     get routing() { return routing; },
     get missing() { return !!active?.missing; },
@@ -1331,7 +1525,7 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
     get testPhase() { return active?.phase || ''; },
     get testWarning() { return testWarning; },
     get testReport() { return report; },
-    dismissReport() { report = null; testWarning = ''; },
+    get canReplay() { return !!replayBuffer; },
     get testProgress() {
       if (!active?.phase || active.started === undefined) return 0;
       return Math.min(1, (active.context.currentTime - active.started) / TEST_SECONDS);

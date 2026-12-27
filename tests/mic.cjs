@@ -36,7 +36,9 @@ async function checkMeter(browser) {
     const mic={
       settings:{mode:'voice',key:'F8',gain:100,threshold:-45,noise:true,neural:false,tone:'natural'},
       speaking:false,devices:async()=>[],press(){},
-      async configure(patch) {this.testReport=null;Object.assign(this.settings,patch)},
+      async configure(patch) {this.dismissReport();Object.assign(this.settings,patch)},
+      dismissReport(){this.testReport=null;this.canReplay=false},
+      async replay(){this.testPhase='playing'},
       get level(){counts.level++;return db},
       get transmitting(){counts.status++;return true},
       testPhase:'',get testing(){return !!this.testPhase},testProgress:0,
@@ -68,6 +70,11 @@ async function checkMeter(browser) {
   assert.deepEqual(await page.locator('[data-mode]').evaluateAll(list=>list.map(b=>b.dataset.mode)),['voice','ptt'])
   const click=id=>page.evaluate(id=>document.querySelector(id).click(),id)
   assert.equal(await page.inputValue('#micTone'),'natural')
+  assert.ok(await page.isHidden('#micReplay'))
+  for (const tone of ['lower','higher']) {
+    await page.selectOption('#micTone',tone)
+    assert.equal(await page.evaluate(()=>voice.mic.settings.tone),tone)
+  }
   assert.equal(await page.textContent('#neuralHint'),'На этом ПК')
   await click('#micNeural')
   assert.ok(await page.isChecked('#micNeural'))
@@ -84,6 +91,16 @@ async function checkMeter(browser) {
   assert.equal(await page.inputValue('#micTone'),'natural')
   await click('[data-mode=ptt]')
   assert.ok(await fits(),'Настройки рации не помещаются на экране 1280 × 720')
+  await page.evaluate(()=>{voice.mic.canReplay=true;voice.mic.testReport={text:'Громкость в норме.'};ui.sync()})
+  assert.ok(await page.isVisible('#micReplay'))
+  assert.ok(await fits(),'Кнопка повтора не помещается на экране 1280 × 720')
+  await click('#micReplay')
+  assert.equal(await page.textContent('#micTest'),'Остановить')
+  assert.ok(await page.isHidden('#micReplay'))
+  await click('#micTest')
+  assert.ok(await page.isVisible('#micReplay'))
+  await page.evaluate(()=>navigator.mediaDevices.dispatchEvent(new Event('devicechange')))
+  assert.ok(await page.isHidden('#micReplay'))
   await click('[data-mode=voice]')
   await click('#micCalibrate')
   for (const id of ['#micGain','#micThreshold','#micAgc']) assert.equal(await page.isVisible(id),false)
@@ -191,6 +208,7 @@ async function checkMeter(browser) {
   assert.deepEqual(await measure(),idle)
   console.log('OK: на 200 Гц за секунду при постоянном уровне',stable.level,'чтений, 0 записей. В простое и фоне нет опроса')
   await page.evaluate(()=>{
+    voice.mic.canReplay=true
     document.querySelector('dialog').close()
     voice.muted=false
     Object.assign(voice.mic.settings,{mode:'ptt',key:'F10'})
@@ -198,6 +216,7 @@ async function checkMeter(browser) {
     voice.mic.press=on=>{if(on) transmissions++}
     ui.sync()
   })
+  assert.ok(await page.evaluate(()=>!voice.mic.canReplay),'Проба осталась после закрытия настроек')
   await page.keyboard.press('Shift+F10')
   assert.equal(await page.evaluate(()=>transmissions),0,'Меню не должно включать рацию')
   await page.keyboard.press('F10')
@@ -461,6 +480,21 @@ async function checkFilter(browser,rate,neural=false) {
     })
     const words=await render(counting,true,true)
     const combined=await render(keyboard.map((x,i)=>x+syllable[i]),true,false,false)
+    // Тихое «с» до первой гласной во время печати. Меряем долю сигнала
+    // по чистому образцу, чтобы громкая клавиша не могла пройти за речь.
+    seed=772
+    const softNoise=bandNoise(5500,.94)
+    const first=keyboard.map((_,i)=>{
+      const t=i/rate
+      return .028*softNoise()*Math.max(0,Math.min(1,(t-.86)/.014,(.973-t)/.014))
+    })
+    const firstWord=await render(keyboard.map((x,i)=>x+first[i]+
+      (i/rate>.98 && i/rate<1.27 ? .028*sine(172*i/rate) : 0)),true,true)
+    let firstPower=0, firstSignal=0
+    for(let i=Math.round(rate*.876);i<rate*.954;i++) {
+      firstPower+=first[i]**2
+      firstSignal+=first[i]*firstWord[i+Math.round(.04*rate)]
+    }
     let hissPower=0, mixPower=0, common=0
     for(let i=Math.round(rate*1.1);i<rate*2.56;i++){
       const sample=combined[i+Math.round(.04*rate)]
@@ -517,6 +551,7 @@ async function checkFilter(browser,rate,neural=false) {
       newHiss:rms(newHiss,.83,2.95),
       tapping:rms(tapping,1.14,2.60),retained:common/hissPower,
       withKeys:common/Math.sqrt(hissPower*mixPower||1),
+      quietS:firstSignal/firstPower,beforeS:rms(firstWord,0,.84),
       nextWord:rms(words,1.62,1.64),afterWords:rms(words,2.4,2.85),
     }
   },{rate,neural})
@@ -528,6 +563,7 @@ async function checkFilter(browser,rate,neural=false) {
   assert.ok(result.newHiss<.00005,'Резкое появление шипящего фона удерживает передачу')
   assert.ok(result.tapping<.0008,'Повторные удары клавиш и шум комнаты слышны в рации')
   assert.ok(result.retained>.74 && result.withKeys>.77,'Фильтр искажает шипящие поверх стука клавиатуры')
+  if(neural) assert.ok(result.quietS>.6 && result.beforeS<.00005,'Слышны клавиши или потеряно начало тихой фразы')
   assert.ok(result.nextWord>.007 && result.afterWords<.00005,'Потеряно начало следующего слова или передача не завершилась')
   assert.ok(result.onset>.02 && result.speech>.05,'Потеряно начало фразы или голос')
   assert.ok(result.reduced<result.mixed*.15,'Щелчки поверх речи почти не ослаблены')
@@ -633,11 +669,15 @@ async function main() {
       const {createMic} = await import(local)
       const context = new AudioContext()
       window.playbacks = []
+      window.captures = 0
+      let previous
       const start = AudioBufferSourceNode.prototype.start
       AudioBufferSourceNode.prototype.start = function (...args) {
         window.playbackContext = this.context
         const samples = this.buffer.getChannelData(0)
         const playback = {duration:this.buffer.duration, peak:samples.reduce((m,n) => Math.max(m,Math.abs(n)),0)}
+        playback.repeat=previous===this.buffer
+        previous=this.buffer
         this.addEventListener('ended', () => { playback.done=true })
         playbacks.push(playback)
         return start.apply(this,args)
@@ -647,6 +687,7 @@ async function main() {
       tone.connect(gain)
       tone.start()
       navigator.mediaDevices.getUserMedia = async ({audio}) => {
+        window.captures++
         if (audio.deviceId?.exact === 'missing') throw new DOMException('missing','NotFoundError')
         window.hardwareAgc = audio.autoGainControl
         const out = context.createMediaStreamDestination()
@@ -666,7 +707,7 @@ async function main() {
       localStorage.setItem('test.mic',JSON.stringify({mode:'open',neural:'yes',tone:'unknown'}))
       const ctl = create()
       Object.assign(window,{ctl, mic:ctl.mic, context, create, gain})
-      await ctl.mic.test(true)
+      await ctl.mic.test(true,true)
     })
     const wait = predicate => page.waitForFunction(predicate,null,{timeout:6500}).catch(error=>{
       throw new Error(predicate.toString()+' — '+error.message)
@@ -676,8 +717,12 @@ async function main() {
     await wait(() => mic.testing && mic.level > -30 && !mic.transmitting && !mic.speaking)
     await wait(() => mic.testPhase==='playing' && raw.readyState==='ended')
     assert.ok(await page.evaluate(() => playbacks[0].duration===3 && playbacks[0].peak>0.05 && playbacks[0].peak<0.06))
+    await wait(()=>!mic.testing && mic.canReplay && playbackContext.state==='closed')
+    await page.evaluate(()=>mic.replay())
+    assert.ok(await page.evaluate(()=>playbacks[1].repeat && captures===1 && raw.readyState==='ended'))
     await page.evaluate(() => window.dispatchEvent(new Event('blur')))
     await wait(() => !mic.testing && playbackContext.state==='closed')
+    assert.ok(await page.evaluate(()=>!mic.canReplay))
     assert.equal(await page.evaluate(() => raw.readyState),'ended')
     await page.evaluate(async () => {
       const output = await ctl.start()
@@ -692,6 +737,13 @@ async function main() {
       ctl.allow(true)
     })
     await wait(() => mic.transmitting && mic.speaking && amplitude() > 0.08)
+    for (const tone of ['lower','higher','natural']) {
+      assert.ok(await page.evaluate(async tone=>{
+        const before=captures
+        await mic.configure({tone})
+        return captures===before && micConfig.tone===tone && create().mic.settings.tone===tone
+      },tone))
+    }
     const changed=await page.evaluate(async()=>{
       const original=raw
       await mic.configure({neural:true,tone:'warm'})
@@ -725,7 +777,7 @@ async function main() {
       gain.gain.value=.1
       return mic.settings.threshold===-15 && mic.testReport.threshold>=-32 && mic.testReport.threshold<=-26
     }))
-    assert.equal(await page.evaluate(() => playbacks.length),1)
+    assert.equal(await page.evaluate(() => playbacks.length),2)
     await page.evaluate(() => mic.configure({mode:'ptt',gain:200,key:'KeyZ'}))
     await wait(() => !raw.enabled && !sent.enabled)
     await page.evaluate(() => mic.press(true))
@@ -760,11 +812,27 @@ async function main() {
     await wait(() => !raw.enabled && !sent.enabled)
     await page.evaluate(() => mic.configure({gain:50,deviceId:'second'}))
     await wait(() => mic.transmitting && mic.speaking && amplitude() > 0.04 && amplitude() < 0.065)
-    await page.evaluate(() => mic.test(true))
+    await page.evaluate(() => mic.test(true,true))
     await wait(() => !sent.enabled && !mic.transmitting && !mic.speaking && amplitude() < 0.001)
     await wait(() => mic.testPhase==='playing' && !raw.enabled && !sent.enabled)
-    assert.ok(await page.evaluate(() => playbacks[1].peak>0.025 && playbacks[1].peak<0.03))
-    await wait(() => playbacks[1].done && !mic.testing && sent.enabled && mic.transmitting)
+    assert.ok(await page.evaluate(() => playbacks[2].peak>0.025 && playbacks[2].peak<0.03))
+    await wait(() => playbacks[2].done && !mic.testing && sent.enabled && mic.transmitting)
+    assert.ok(await page.evaluate(async()=>{
+      const before=captures
+      await mic.replay()
+      return captures===before && playbacks[3].repeat && !raw.enabled && !sent.enabled
+    }))
+    await wait(()=>mic.testing && amplitude()<.001)
+    await wait(()=>playbacks[3].done && !mic.testing && sent.enabled && mic.transmitting)
+    await page.evaluate(async()=>{
+      await mic.replay()
+      ctl.allow(false)
+      await mic.test(false)
+    })
+    await page.waitForTimeout(500)
+    assert.ok(await page.evaluate(()=>!raw.enabled && !sent.enabled && mic.canReplay))
+    await page.evaluate(()=>mic.configure({tone:'natural'}))
+    assert.ok(await page.evaluate(()=>!mic.canReplay))
     await page.evaluate(async () => { ctl.allow(false); await mic.test(true) })
     await wait(() => mic.testPhase==='recording' && mic.level > -40 && !sent.enabled)
     await page.evaluate(() => mic.test(false))
@@ -796,19 +864,28 @@ async function main() {
       ctl.allow(false)
       await mic.configure({mode:'ptt',gain:1,noise:false,agc:false,neural:true,tone:'clear'})
       gain.gain.value=1.6
-      await mic.test(true)
+      await mic.test(true,true)
     })
     assert.ok(await page.evaluate(()=>mic.settings.neural && !micConfig.neural && micConfig.tone==='clear'))
     await wait(()=>mic.testPhase==='playing' && !raw.enabled && !sent.enabled)
     await wait(()=>!mic.testing)
     assert.ok(await page.evaluate(()=>!mic.testReport && mic.testWarning.includes('Windows') &&
       mic.settings.gain===1 && !sent.enabled && !raw.enabled))
+    await page.evaluate(async()=>{
+      ctl.allow(true)
+      await mic.replay()
+      mic.press(true)
+      await mic.test(false)
+    })
+    await page.waitForTimeout(500)
+    assert.ok(await page.evaluate(()=>mic.canReplay && !raw.enabled && !sent.enabled))
     // Exercise Chromium's real sink selection with a nonexistent device. No
     // fallback to another output and no open microphone after a failed start.
     await page.evaluate(async () => {
       ctl.stop()
       await mic.setOutput('mortcord-test-unavailable-headset')
     })
+    assert.ok(await page.evaluate(()=>!mic.canReplay))
     if(await page.evaluate(()=>mic.canRoute)) {
       assert.equal(await page.evaluate(()=>create().mic.outputId),'mortcord-test-unavailable-headset')
       await assert.rejects(page.evaluate(()=>ctl.start()),/Устройство вывода недоступно/)

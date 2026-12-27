@@ -152,6 +152,7 @@ export function audioControls(voice,dialog,modal,notify) {
     if(document.hidden) return schedule(0)
     const el=dialog.open && panel()
     if(!el && mic.testing) mic.test(false)
+    if(!el && mic.canReplay) mic.dismissReport()
     const live=voice.channelId && !voice.muted && !voice.deafened && !voice.serverMuted &&
       (mic.settings.calibrate || mic.settings.gain) && (mic.settings.mode!=='ptt' || localDown || nativeDown)
     if(voice.channelId) status()
@@ -252,9 +253,14 @@ export function audioControls(voice,dialog,modal,notify) {
     select.value=id || ''
     select.title=select.selectedOptions[0]?.text || ''
   }
-  async function devices() {
+  async function devices(event) {
     const input=byId('micDevice'), output=byId('micOutput')
     if(!input) return
+    if(event?.type==='devicechange' && (mic.canReplay || mic.testPhase==='playing')) {
+      if(mic.testing) mic.test(false)
+      mic.dismissReport()
+      draw()
+    }
     const request=++deviceRevision
     try {
       const list=await mic.devices()
@@ -331,9 +337,12 @@ export function audioControls(voice,dialog,modal,notify) {
     const phase=mic.testPhase
     el.dataset.phase=phase
     el.dataset.missing=String(!!mic.missing)
+    el.dataset.replay=String(!!mic.canReplay)
     test.disabled=testBlocked()
     test.setAttribute('aria-pressed',String(mic.testing))
     test.textContent=mic.missing?(mic.switching?'Подключение…':'Подключить'):mic.testing?'Остановить':'Проверить'
+    byId('micReplay').hidden=!mic.canReplay || mic.testing || mic.missing
+    byId('micReplay').disabled=test.disabled
     byId('micDevice').disabled=mic.testing
     byId('micDevice').setAttribute('aria-busy',String(!!mic.switching && !mic.testing))
     byId('micOutput').disabled=mic.testing || voice.connecting || !!mic.routing
@@ -351,13 +360,13 @@ export function audioControls(voice,dialog,modal,notify) {
     if(report?.gain) fix.textContent=(report.gain>mic.settings.gain?'Усилить до ':'Убавить до ')+report.gain+' %'
     else if(report?.threshold) fix.textContent='Снизить порог до '+report.threshold+' дБ'
     const pending=mic.routing?'Переключение звука…':mic.switching && !mic.testing?'Подключение микрофона…':''
-    hint.classList.toggle('invalid',!pending && (!!mic.testWarning || (!mic.missing && zeroGain())))
+    hint.classList.toggle('invalid',!pending && !mic.testing && (!!mic.testWarning || (!mic.missing && zeroGain())))
     hint.textContent=pending || (mic.missing?'Выберите устройство или подключите прежнее. После подключения микрофон останется выключенным.':
       zeroGain()?'Увеличьте усиление выше 0 % или включите автокалибровку.':
+      phase==='playing'?'Звук только у вас. Запись не сохраняется на диск.':
       mic.testWarning || report?.text || (voice.channelId && voice.deafened?'Для проверки включите звук в звонке.':
       phase==='recording'?'Скажите пару слов. Запись услышите только вы.':
-      phase==='playing'?'Звук только у вас. Запись не сохраняется.':
-      voice.channelId?'На время проверки передача в канал остановится.':'Проба на 3 секунды. Запись не сохраняется.'))
+      voice.channelId?'На время проверки передача в канал остановится.':'Проба на 3 секунды. Запись не сохраняется на диск.'))
   }
   async function apply(patch) {
     error('')
@@ -373,7 +382,7 @@ export function audioControls(voice,dialog,modal,notify) {
   }
   function meter(el) {
     if(el.dataset.phase!==mic.testPhase || byId('micTest').disabled!==testBlocked() ||
-      el.dataset.missing!==String(!!mic.missing)) preview(el)
+      el.dataset.missing!==String(!!mic.missing) || el.dataset.replay!==String(!!mic.canReplay)) preview(el)
     const hint=byId('autoHint'), ptt=mic.settings.mode==='ptt'
     const auto=mic.settings.calibrate && mic.calibration
     const summary=auto?
@@ -434,7 +443,8 @@ export function audioControls(voice,dialog,modal,notify) {
       </div>
       <div class="mic-result">
         <small id="micHint" aria-live="polite"></small>
-        <button id="micFix" type="button" title="Применить предложенное усиление" hidden></button>
+        <button id="micFix" type="button" title="Применить настройку" hidden></button>
+        <button id="micReplay" type="button" aria-label="Прослушать пробу ещё раз" title="Прослушать пробу без новой записи" hidden>${icon('volume',14)}Ещё раз</button>
       </div>
       <div id="micError" role="alert"></div>
       <fieldset id="micOptions" aria-label="Настройки передачи">
@@ -462,11 +472,17 @@ export function audioControls(voice,dialog,modal,notify) {
         ${toggle('Noise','Подавление шума<small>Гул, фон и клавиатура</small>')}
         ${toggle('Neural','Нейрофильтр<small id="neuralHint">На этом ПК</small>')}
         ${toggle('Echo','Подавление эха')}
-        <label class="mic-tone">Тембр
+        <label class="mic-tone">Звучание
           <select id="micTone">
-            <option value="natural">Естественный</option>
-            <option value="warm">Тёплый</option>
-            <option value="clear">Чёткий</option>
+            <optgroup label="Тембр">
+              <option value="natural">Естественный</option>
+              <option value="warm">Тёплый</option>
+              <option value="clear">Чёткий</option>
+            </optgroup>
+            <optgroup label="Высота голоса">
+              <option value="lower">Ниже</option>
+              <option value="higher">Выше</option>
+            </optgroup>
           </select>
         </label>
       </div>
@@ -503,14 +519,16 @@ export function audioControls(voice,dialog,modal,notify) {
         await apply({mode:'voice',gain:100,threshold:-45,key:'F8',noise:true,neural:false,tone:'natural',
           echo:true,agc:false,calibrate:false,deviceId:'',global:false})
       }
-      if(button.id==='micTest') {
+      if(button.id==='micTest' || button.id==='micReplay') {
         stopCue()
         error('')
         try {
-          const change=mic.missing?mic.reconnect():mic.test(!mic.testing)
+          const replay=button.id==='micReplay'
+          const change=replay?mic.replay():mic.missing?mic.reconnect():mic.test(!mic.testing,true)
           draw()
+          if(replay) byId('micTest').focus({preventScroll:true})
           await change
-          if(!el.isConnected || !dialog.open) return
+          if(replay || !el.isConnected || !dialog.open) return
           await devices()
         } catch(e) {if(el.isConnected && dialog.open) error(e.message)}
         finally {if(el.isConnected && dialog.open) draw()}

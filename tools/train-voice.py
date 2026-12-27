@@ -40,7 +40,7 @@ def mixture():
             strength *= 1 + U(2, 8) * np.exp(-((harmonics*pitch-centre)/width)**2)
         offsets = U(-np.pi, np.pi, len(harmonics))
         vowel = sum(a * np.sin(k*phase+b) for a, k, b in zip(strength, harmonics, offsets))
-        level = 10 ** U(-2.2, -1.02)
+        level = 10 ** U(-2.35, -1.02)
         contour = np.clip(np.minimum((T-start)/.025, (end-T)/.036), 0, 1)
         voice += scale(vowel, level) * contour
         centre = U(1750, 8200)
@@ -51,12 +51,18 @@ def mixture():
     fan += U(0, .22) * np.sin(2*np.pi*U(42, 320)*T)
     fan = scale(fan, 10 ** U(-3.3, -1.65))
     noise = fan.copy()
-    for _ in range(RNG.integers(0, 8)):
-        t = T - U(.015, .62)
-        hit = RNG.normal(size=len(T)) * np.exp(-np.abs(t)*U(260, 850))
-        for f in [U(240, 1100), U(1300, 3700)]:
-            hit += U(.15, .95)*np.sin(2*np.pi*f*t)*np.exp(-np.abs(t)*U(60, 260))
-        noise += 10**U(-2.4, -.72) * hit * (t > 0)
+    # A key down and its release ring differently. The time-domain stage
+    # can already have attenuated the attack when this frame reaches the FFT.
+    body = U(240, 950)
+    for _ in range(RNG.integers(0, 7)):
+        start = U(.015, .62)
+        level = 10**U(-2.35, -.65)
+        for dt, gain in [(0, 1), (U(.03, .11), U(.05, .6))]:
+            t = T - start - dt
+            hit = RNG.normal(size=len(T)) * U(.05, 1.5) * np.exp(-np.abs(t)*U(220, 810))
+            for f in [body * U(.8, 1.2), U(1300, 3700)]:
+                hit += U(.08, .95)*np.sin(2*np.pi*f*t)*np.exp(-np.abs(t)*U(56, 240))
+            noise += gain * level * hit * (t > 0)
     return voice, noise, fan
 
 
@@ -78,6 +84,7 @@ def examples():
     if U() < .15:
         floor *= 0
     before = np.vstack([np.zeros_like(p[0]), p[:-1]])
+    after = np.vstack([p[1:], p[-1]])
     band = np.where(F < 350, 0, np.where(F < 3300, 1, 2))
     def bands(a):
         return np.stack([a[..., band == i].sum(axis=-1) for i in range(3)], axis=-1)
@@ -95,6 +102,8 @@ def examples():
         ratio(energy[:, 0:1], whole),
         *np.split(ratio(energy, ambient), 3, axis=1),
         *np.split(ratio(energy, past), 3, axis=1),
+        ratio(cur, after[frames, bins]),
+        *np.split(ratio(energy, bands(after)), 3, axis=1),
     ]
     x = np.stack(np.broadcast_arrays(*values), axis=-1)
     clean, disturbance = v[frames, bins], n[frames, bins]
@@ -106,9 +115,9 @@ def examples():
 def main():
     torch.manual_seed(139)
     torch.set_num_threads(2)
-    data = torch.from_numpy(np.concatenate([examples() for _ in range(360)]))
-    train, valid = data[:-55000], data[-55000:]
-    model = nn.Sequential(nn.Linear(14, 16), nn.ReLU(), nn.Linear(16, 8), nn.ReLU(),
+    train = torch.from_numpy(np.concatenate([examples() for _ in range(500)]))
+    valid = torch.from_numpy(np.concatenate([examples() for _ in range(40)]))
+    model = nn.Sequential(nn.Linear(18, 16), nn.ReLU(), nn.Linear(16, 8), nn.ReLU(),
                           nn.Linear(8, 1), nn.Sigmoid())
     opt = torch.optim.Adam(model.parameters(), lr=.008)
     def loss(batch):
