@@ -237,6 +237,12 @@ function checkFragments(result) {
 function syntheticVideo(direct) {
   relayTest.cleanStart=true
   const test=window.screenTest={prompts:[],sources:[],sent:0,received:0,polls:0,seq:0,lost:0,invalid:0}
+  test.cues=0
+  const start=AudioBufferSourceNode.prototype.start
+  AudioBufferSourceNode.prototype.start=function(...args) {
+    if(this.buffer?.numberOfChannels===2 && Math.round(this.buffer.duration*1000)===280) test.cues++
+    return start.apply(this,args)
+  }
   test.profiles=[]
   const configure=VideoEncoder.prototype.configure
   VideoEncoder.prototype.configure=function(config) {
@@ -317,7 +323,7 @@ function syntheticVideo(direct) {
   }
 }
 
-async function user(browser,name,hz,direct=false) {
+async function user(browser,name,hz,direct=false,cues=0) {
   const ctx=await browser.newContext({viewport:{width:1360,height:840},reducedMotion:'reduce',serviceWorkers:'block'})
   ctx.setDefaultTimeout(14000)
   await ctx.route('**/*',route=>{
@@ -342,7 +348,7 @@ async function user(browser,name,hz,direct=false) {
   await enter(p.locator('#welcome input[name=name]'),name)
   await p.locator('#home').waitFor()
   await p.click('#start-tools [data-action=audio]')
-  await p.fill('#micCues','0')
+  await p.fill('#micCues',String(cues))
   await p.keyboard.press('Escape')
   return p
 }
@@ -360,16 +366,29 @@ async function frame(p,kind,color) {
 const stopped=p=>p.waitForFunction(()=>screenTest.sources.length && screenTest.sources.every(t=>t.readyState==='ended'))
 const hidden=p=>p.locator('#videos').waitFor({state:'hidden'})
 const sent=p=>p.evaluate(()=>screenTest.sent)
-async function start(p) {
+const selected = p=>p.locator('#screenOptions input[type=radio]:checked').evaluateAll(list=>list.map(i=>+i.value))
+async function setQuality(p,height,fps) {
+  await p.check('#screenOptions input[name=height][value="'+height+'"]')
+  await p.check('#screenOptions input[name=fps][value="'+fps+'"]')
+  await p.click('#screenStart')
+}
+async function start(p,expected=[720,30],settings=expected) {
   const n=await p.evaluate(()=>screenTest.prompts.length)
   await call(p,'screen')
-  assert.equal(await p.locator('#screenOptions').count(),0)
+  await p.locator('#screenOptions').waitFor()
+  assert.equal(await p.evaluate(()=>screenTest.prompts.length),n)
+  for(const [name,values] of [['height',[480,540,720]],['fps',[12,20,30]]]) {
+    const options=p.locator('#screenOptions input[name='+name+']')
+    assert.deepEqual(await options.evaluateAll(list=>list.map(i=>+i.value)),values)
+    assert.ok(await options.first().isVisible())
+  }
+  assert.deepEqual(await selected(p),expected)
+  await setQuality(p,...settings)
   await p.waitForFunction(n=>screenTest.prompts.length>n,n)
   const prompt=await p.evaluate(()=>screenTest.prompts.at(-1))
   assert.equal(prompt.kind,'screen')
   assert.ok(prompt.click && prompt.audio===false)
-  assert.equal(prompt.height,720)
-  assert.equal(prompt.fps,30)
+  assert.deepEqual([prompt.height,prompt.fps],settings)
 }
 
 async function invite(a,b) {
@@ -383,7 +402,7 @@ async function invite(a,b) {
 }
 
 async function scenario(browser) {
-  const pages=await Promise.all([user(browser,'Алиса',520),user(browser,'Борис',940)])
+  const pages=await Promise.all([user(browser,'Алиса',520),user(browser,'Борис',940,false,50)])
   const [a,b]=pages
   stage='Потеря части кадра и ожидание ключевого'
   checkFragments(await a.evaluate(fragments,'/screenrelay.js'))
@@ -404,7 +423,11 @@ async function scenario(browser) {
   for(const [i,p] of pages.entries())await p.evaluate(id=>{screenTest.peer=id},calls[1-i].session)
   await sound()
 
-  stage='Показ экрана без промежуточного выбора качества'
+  stage='Отмена настройки до захвата и показ через резерв'
+  await call(a,'screen')
+  await a.check('#screenOptions input[name=fps][value="12"]')
+  await a.keyboard.press('Escape')
+  assert.equal(await a.evaluate(()=>screenTest.prompts.length),0)
   await a.evaluate(()=>{screenTest.hold=true})
   await start(a)
   await a.waitForFunction(()=>!!screenTest.announce)
@@ -412,6 +435,7 @@ async function scenario(browser) {
   assert.equal(await sent(a),0,'Первый ключевой кадр должен дождаться подтверждения показа')
   await a.evaluate(()=>screenTest.announce())
   await frame(b,'screen',0)
+  assert.equal(await b.evaluate(()=>screenTest.cues),1,'Не прозвучал сигнал на резервном соединении')
   await sound()
   assert.ok(await sent(a)>0)
   assert.equal(await sent(b),0)
@@ -438,19 +462,25 @@ async function scenario(browser) {
   await sound()
 
   stage='Выбор качества резервной трансляции без нового захвата'
-  for(const fps of [20,12,30]) {
+  let previous=[720,30]
+  for(const [height,fps] of [[720,20],[540,12],[720,30],[480,20]]) {
     await a.click('#videos .video-settings')
-    await a.click('#screenOptions [data-fps="'+fps+'"]')
+    assert.deepEqual(await selected(a),previous)
+    await setQuality(a,height,fps)
     await a.waitForFunction(f=>screenTest.profiles.at(-1)?.[0]===f,fps)
     if(fps===12)assert.ok(await a.evaluate(()=>screenTest.profiles.at(-1)[1]<=580000))
     await frame(b,'screen',2)
+    await a.locator('#videos .video-caption').filter({hasText:height+'p · '+fps+' FPS'}).waitFor()
+    previous=[height,fps]
     assert.equal(await a.evaluate(()=>screenTest.prompts.length),1)
   }
   stage='Смена окна на резервном соединении со свёрнутым превью'
+  assert.equal(await b.evaluate(()=>screenTest.cues),1,'Настройка качества повторила сигнал')
   await a.locator('#videos .video-fold').click()
   await hidden(a)
   await a.locator('.video-self.folded .video-switch').click()
   await a.waitForFunction(()=>screenTest.sources.length===2 && screenTest.sources[0].readyState==='ended' && screenTest.sources[1].enabled)
+  assert.deepEqual(await a.evaluate(()=>[screenTest.prompts[1].height,screenTest.prompts[1].fps]),previous)
   await a.evaluate(()=>{screenTest.blue=false})
   await frame(b,'screen',0)
   assert.ok(await a.locator('.video-self.folded video').evaluate(el=>!el.srcObject))
@@ -471,8 +501,9 @@ async function scenario(browser) {
   await sound()
 
   stage='Обратная трансляция и серверный запрет передачи'
-  await start(b)
+  await start(b,[720,30],[540,20])
   await frame(a,'screen',0)
+  assert.equal(await a.evaluate(()=>screenTest.cues),0,'Сигналы отключены')
   assert.equal(await sent(a),before)
   const listener=a.locator('#channels .listener').filter({hasText:'Борис'})
   const mute=async pressed=>{
@@ -488,7 +519,7 @@ async function scenario(browser) {
   assert.equal(await b.evaluate(()=>screenTest.prompts.length),1)
 
   stage='Выход завершает трансляцию и обмен кадрами'
-  await start(b)
+  await start(b,[540,20])
   await frame(a,'screen',0)
   leaving=true
   await call(b,'leave')
@@ -545,6 +576,10 @@ async function mixed(browser) {
   assert.ok(await c.evaluate(()=>screenTest.received>0 && !screenTest.invalid))
   assert.ok(await a.evaluate(()=>screenTest.profiles.length && screenTest.profiles.every(([fps])=>fps<=30)))
   assert.equal(await a.evaluate(()=>screenTest.prompts.length),1,'Первый зритель видит экран без повторного выбора окна')
+  await a.click('#videos .video-settings')
+  assert.deepEqual(await selected(a),[720,30])
+  await setQuality(a,480,12)
+  await a.waitForFunction(()=>screenTest.profiles.at(-1)?.[0]===12)
   stage='Новый зритель во время паузы завершает старый захват'
   await a.click('#videos .video-pause')
   await hidden(c)
@@ -562,6 +597,9 @@ async function mixed(browser) {
   }
   stage='Одновременный приём по WebRTC и через реле'
   await call(a,'screen')
+  assert.deepEqual(await selected(a),[1440,120],'Резервная настройка не должна затирать прямую')
+  await a.check('#screenOptions input[name=height][value="480"]')
+  assert.match(await a.innerText('#screenOptions p'),/480p · 30 FPS/)
   await a.click('#screenStart')
   await Promise.all([frame(b,'screen',0),frame(c,'screen',0)])
   assert.ok(await b.evaluate(()=>{

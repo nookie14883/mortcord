@@ -17,6 +17,13 @@ async function preview(page,name) {
 // encoding/decoding, not mocked RTCPeerConnection events.
 function syntheticDevices() {
   const media = navigator.mediaDevices
+  // Match the actual stereo cue at the output, including its volume and mute gates.
+  window.screenCues = 0
+  const start = AudioBufferSourceNode.prototype.start
+  AudioBufferSourceNode.prototype.start = function (...args) {
+    if (this.buffer?.numberOfChannels === 2 && Math.round(this.buffer.duration*1000) === 280) window.screenCues++
+    return start.apply(this,args)
+  }
   window.sources = []
   window.signalCount = 0
   window.videoRequests = 0
@@ -579,7 +586,10 @@ async function main() {
     await unseen.waitFor({state:'hidden'})
     await screen(b,[720,30],[1440,120])
     await frame(a,'screen')
+    assert.equal(await a.evaluate(()=>screenCues),1,'Нет сигнала начала чужой трансляции')
+    assert.equal(await b.evaluate(()=>screenCues),0,'Сигнал от камеры или своей трансляции')
     await fold(b,a,'screen')
+    assert.equal(await a.evaluate(()=>screenCues),1,'Повторный сигнал после быстрой паузы')
     await b.locator('.video-self .video-caption').filter({hasText:'320×180'}).waitFor()
     const cap = await b.evaluate(() => {
       const sender = window.videoTestPc.getSenders().find(s=>s.track?.kind==='video')
@@ -634,6 +644,7 @@ async function main() {
     assert.equal(await a.evaluate(() => sources[0].readyState),'live')
     await screen(a,[480,60],[1080,30])
     await frame(b,'screen')
+    assert.equal(await b.evaluate(()=>screenCues),1,'Нет сигнала при переходе с камеры на экран')
     assert.equal(await a.evaluate(() => sources[0].readyState),'ended')
     await changeDisplay(a,b)
     await released(a)

@@ -119,7 +119,9 @@ const origin = 'http://127.0.0.1:45939/';
       navigator.mediaDevices.getDisplayMedia = ()=>{window.fallback = true; throw Error('browser picker');};
       document.body.innerHTML = '<div id="videos" hidden></div><dialog id="dialog"></dialog>';
       window.notifications = [];
-      window.video = createVideo(new Map(),()=>({selfId:'me',enabled:true}),()=>{},text=>notifications.push(text));
+      window.audience = new Map();
+      const videoRelay={ready:true,sync(){},end(){},reconfigure(intent){window.relayFps=intent.profile.fps;}};
+      window.video = createVideo(audience,()=>({selfId:'me',enabled:true,videoRelay}),()=>{},text=>notifications.push(text));
       video.modal = (title,html)=>{
         const dialog = document.querySelector('dialog');
         dialog.innerHTML = '<h2>'+title+'</h2>'+html;
@@ -132,8 +134,26 @@ const origin = 'http://127.0.0.1:45939/';
     await page.evaluate(()=>{buffer(4,1);signal('screen:frame:4:1:1:16:16');});
     await page.waitForFunction(()=>window.video.active==='screen');
     assert.match(await page.locator('.video-caption').innerText(),/Ждём зрителя/);
+    async function quality(height,fps,expected) {
+      await page.locator('.video-settings').evaluate(b=>b.click());
+      const panel=page.locator('#screenOptions');
+      assert.deepEqual(await panel.locator('input:checked').evaluateAll(list=>list.map(i=>+i.value)),expected);
+      await panel.locator('input[name=height][value="'+height+'"]').check();
+      await panel.locator('input[name=fps][value="'+fps+'"]').check();
+      await page.click('#screenStart');
+    }
+    await quality(480,120,[720,30]);
+    assert.equal(await page.evaluate(()=>messages.at(-1)),'screen:size:4:854:480:120');
+    // The first viewer uses the relay. Lower only the frame rate.
+    await page.evaluate(()=>{
+      audience.set('other',{id:'other',session:'first',v6:true,relay:true,route:{videoKey:true}});
+      video.sync();
+    });
+    await page.waitForFunction(()=>messages.at(-1)==='screen:size:4:854:480:30');
+    await quality(540,20,[480,30]);
+    assert.deepEqual(await page.evaluate(()=>[messages.at(-1),relayFps]),['screen:size:4:960:540:20',20]);
     await page.locator('.video-switch').evaluate(b=>b.click());
-    await page.waitForFunction(()=>messages.at(-1)==='screen:pick:5:1280:720:30');
+    await page.waitForFunction(()=>messages.at(-1)==='screen:pick:5:960:540:20');
     await page.evaluate(()=>signal('screen:end:5:cancel'));
     await page.waitForFunction(()=>messages.at(-1)==='screen:pause:4:0');
     await page.locator('.video-pause').evaluate(b=>b.click());

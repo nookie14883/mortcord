@@ -28,12 +28,19 @@ const resolutions = [
   {width:2560, height:1440, label:'2K', bitrate:6000000},
 ];
 const rates = [30,60,120];
-const relayModes = [
-  {label:'Плавность',width:1280,height:720,fps:SCREEN_FPS,bitrate:1100000},
-  {label:'Совместимость',width:1280,height:720,fps:20,bitrate:1100000},
-  {label:'Экономия трафика',width:960,height:540,fps:12,bitrate:580000},
+const relaySizes = [
+  {width:854,height:480,label:'480p',bitrate:720000},
+  {width:960,height:540,label:'540p',bitrate:860000},
+  {width:1280,height:720,label:'720p',bitrate:1100000},
 ];
-const relayLabel = mode => mode.height+'p · '+mode.fps+' FPS';
+const relayRates = [12,20,SCREEN_FPS];
+const qualityLabel = mode => mode.label+' · '+mode.fps+' FPS';
+function relayProfile({height,fps}) {
+  const size = relaySizes.find(item=>item.height===height) || relaySizes[2];
+  if (!relayRates.includes(fps)) fps = SCREEN_FPS;
+  const bitrate = Math.round(size.bitrate * Math.sqrt(fps / SCREEN_FPS));
+  return {...size,fps,bitrate};
+}
 function profile(height, fps) {
   const size = resolutions.find(item => item.height === height) || resolutions[1];
   if (!rates.includes(fps)) fps = 30;
@@ -66,27 +73,31 @@ async function resizeScreen(track,settings) {
 function remember(key, {height,fps}) {
   try { localStorage.setItem(key,JSON.stringify({height,fps})); } catch {}
 }
-function choose(modal, key, count, start, mixed, live, audio=false) {
+const preferenceKey = (prefix,relay) => prefix+(relay ? 'screenRelay' : 'screen');
+function choose(modal, prefix, count, start, mixed, live, audio=false) {
+  const relayOnly = !count && mixed;
+  const key = preferenceKey(prefix,relayOnly);
   let saved;
   try { saved = JSON.parse(localStorage.getItem(key)); } catch {}
-  const current = live || profile(saved?.height, saved?.fps);
+  const wanted = live || saved || {};
+  const current = relayOnly ? relayProfile(wanted) : constrained(profile(wanted.height,wanted.fps),count);
   const limit = meshLimit(count);
+  const sizes = relayOnly ? relaySizes : resolutions;
+  const speeds = relayOnly ? relayRates : rates;
   const choice = (name, value, label, detail = '') => `<label>
-    <input type="radio" name="${name}" value="${value}" ${value === current[name] ? 'checked' : ''}>
+    <input type="radio" name="${name}" value="${value}" ${value === current[name] ? 'checked' : ''}
+      ${value > limit[name] ? 'disabled' : ''}>
     <span>${label}${detail ? '<small>'+detail+'</small>' : ''}</span></label>`;
   const solo = !count && !mixed;
   const canShareAudio = !live && audio;
-  const relayOnly = !count && mixed && !live;
   modal(live ? 'Качество трансляции' : 'Показ экрана', `<section id="screenOptions" class="${live ? 'quality-live' : ''}" ${solo ? 'data-solo' : ''}>
-    <fieldset ${relayOnly?'hidden':''}><legend>Разрешение</legend><div class="screen-sizes">
-      ${resolutions.map(s => choice('height',s.height,s.label,s.width+'×'+s.height)).join('')}
+    <fieldset><legend>Разрешение</legend><div class="screen-sizes ${relayOnly?'':'four'}">
+      ${sizes.map(s => choice('height',s.height,s.label,s.width+'×'+s.height)).join('')}
     </div></fieldset>
-    <fieldset ${relayOnly?'hidden':''}><legend>Кадров в секунду</legend><div class="screen-rates">
-      ${rates.map(f => choice('fps',f,f+' FPS')).join('')}
+    <fieldset><legend>Частота кадров</legend><div class="screen-rates">
+      ${speeds.map(f => choice('fps',f,f+' FPS')).join('')}
     </div></fieldset>
-    <p>${solo ? 'Первый вошедший увидит экран автоматически.' :
-      mixed ? 'Через сервер доступно до 720p и '+SCREEN_FPS+' FPS.' :
-      count > 1 ? 'Для этой группы до '+limit.label+' и '+limit.fps+' FPS.' : 'Качество зависит от скорости сети.'}</p>
+    <p aria-live="polite"></p>
     ${canShareAudio ? `<label class="screen-audio">
       <input type="checkbox" id="shareAudio" autocomplete="off">
       <span>${icon('volume',19)}<b>Звук всех приложений</b><small>Кроме Mortcord, даже при показе одного окна</small></span>
@@ -95,11 +106,25 @@ function choose(modal, key, count, start, mixed, live, audio=false) {
     ${live || canShareAudio ? '' : '<small>Без системного звука</small>'}
   </section>`);
   const panel = document.getElementById('screenOptions');
+  const value = name => Number(panel.querySelector('input[name="'+name+'"]:checked')?.value);
+  const selected = () => relayOnly ? relayProfile({height:value('height'),fps:value('fps')}) :
+    profile(value('height'),value('fps'));
+  const hint = panel.querySelector('p');
+  function describe() {
+    const mode = selected();
+    hint.textContent = solo ? 'Первый вошедший увидит экран автоматически.' :
+      relayOnly ? 'Через сервер · до '+qualityLabel(mode) :
+      mixed ? 'Для зрителей через сервер · до '+qualityLabel(relayProfile(mode)) :
+      count > 1 ? 'Для этой группы до '+qualityLabel(limit) :
+      mode.fps > 30 ? 'Для игр и быстрого движения. Частота зависит от источника и сети.' :
+      'Для текста и работы с окнами.';
+  }
+  panel.onchange = describe;
+  describe();
   panel.querySelector('#screenStart').onclick = () => {
-    const value = name => Number(panel.querySelector('input[name="'+name+'"]:checked')?.value);
-    const settings = relayOnly ? {...relayModes[0]} : profile(value('height'), value('fps'));
+    const settings = selected();
     if (canShareAudio) settings.sound=panel.querySelector('#shareAudio').checked;
-    if (!live && !relayOnly) remember(key,settings);
+    if (!live) remember(key,settings);
     panel.closest('dialog').close();
     start(settings);
   };
@@ -107,9 +132,11 @@ function choose(modal, key, count, start, mixed, live, audio=false) {
 
 // Preserve aspect ratio and let a congested receiver step down independently.
 function limits(intent, stage) {
-  const {profile, targets, track} = intent, count = targets.length;
-  const source = track.getSettings?.() || {};
+  const {profile, senders, track} = intent, count = Math.max(1,senders.size);
   const camera = intent.kind === 'camera';
+  // The Windows producer already applies both ceilings. Immediately after
+  // a resize getSettings() may still describe the *previous* frame.
+  const source = desktopCapture && !camera ? {} : track.getSettings?.() || {};
   const total = camera ? 2400000 : 10000000;
   const cap = Math.min(profile.bitrate, total / count);
   const rate = Math.min(source.frameRate || Infinity, profile.fps);
@@ -462,6 +489,16 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
     // The relay discards video before voice_status. Keep the first keyframe
     // until the service has acknowledged this source, including after Resume.
     const {videoRelay, announced} = context();
+    // The last direct viewer may leave or move to the relay mid-stream.
+    // Stop reading 2K/120 frames that no remaining encoder can use.
+    if (sharing?.live && sharing.kind === 'screen' && !sharing.editing && !sharing.waiting &&
+        !sharing.senders.size && (sharing.profile.height > 720 || sharing.profile.fps > SCREEN_FPS) &&
+        viewers().some(relayed)) {
+      sharing.profile = relayProfile(sharing.profile);
+      sharing.track.contentHint = 'detail';
+      resizeScreen(sharing.track,sharing.profile).catch(()=>{});
+      quality(sharing);
+    }
     const sending = announced && announced === api.published && sharing.editing !== 'source';
     const source=sharing;
     context().voice?.streamAudio?.send(sending ? source : null,sending ? viewers() : [],()=>{
@@ -514,13 +551,13 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
     const limited = requested.height > intent.profile.height || requested.fps > intent.profile.fps ||
       reports.some(state => state.stage);
     const backup = viewers().some(relayed);
-    const relay = intent.targets.length ? relayModes[0] : intent.profile;
-    const suffix = !reports.length && backup ? 'До '+relayLabel(relay) :
+    const relay = relayProfile(intent.profile);
+    const suffix = !reports.length && backup ? 'До '+qualityLabel(relay) :
       outputs.length === 1 && reports.length === 1 ? outputs[0] : source;
     const text = intent.waiting ? 'Экран · Ждём зрителя' : 'Вы · Экран' + (suffix ? ' · '+suffix : '');
     if (tile.caption.textContent !== text) tile.caption.textContent = text;
     tile.caption.title = ['Выбрано '+requested.width+'×'+requested.height+' · '+requested.fps+' к/с',
-      source && 'Захват '+source, backup && 'Через сервер · до '+relayLabel(relay),
+      source && 'Захват '+source, backup && 'Через сервер · до '+qualityLabel(relay),
       ...reports.map(state => state.output && api.name(state.peer.id)+' · '+state.output),
       limited && 'Качество снижено для сохранения связи'].filter(Boolean).join('\n');
     tile.caption.classList.toggle('limited', limited);
@@ -574,12 +611,10 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
     try {
       if (direct(peer)) {
         intent.track.enabled = false;
-        intent.targets = [peer];
         await send(intent,peer);
       } else {
         // A solo capture may be 2K/120. The relay never needs more than 720p/30.
-        intent.targets = [];
-        intent.profile = relayModes[0];
+        intent.profile = relayProfile(intent.requested);
         intent.track.contentHint = 'detail';
         if (intent.requested.height > intent.profile.height || intent.requested.fps > intent.profile.fps)
           await resizeScreen(intent.track,intent.profile).catch(() => {});
@@ -614,32 +649,10 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
   function selectQuality(tile) {
     const intent = sharing;
     if (!api.modal || !intent?.live || intent.track !== tile.track || intent.editing) return;
-    if (!intent.targets.length && !intent.waiting) {
-      api.modal('Качество трансляции',`<section id="screenOptions" class="quality-live">
-        <p>Показ через сервер. Если у зрителя замирает картинка, попробуйте 20 FPS.</p>
-        ${relayModes.map(mode=>`<button type="button" class="relay-mode" data-fps="${mode.fps}" aria-pressed="${mode===intent.profile}">
-          <strong>${mode.label}</strong><span>${relayLabel(mode)}</span>${icon('check',16)}
-        </button>`).join('')}</section>`);
-      const buttons = document.querySelectorAll('#screenOptions .relay-mode');
-      buttons.forEach((button,i) => {
-        button.onclick = () => {
-          button.closest('dialog').close();
-          const mode = relayModes[i];
-          if (intent !== sharing || mode === intent.profile) return;
-          // Leave capture untouched so the viewer can return to 720p even
-          // on hosts that cannot raise a running desktop track's constraints.
-          intent.requested = intent.profile = mode;
-          resizeCapture(intent.track,mode);
-          context().videoRelay?.end();
-          quality(intent);
-          sync();
-        };
-      });
-      return;
-    }
-    choose(api.modal,storagePrefix+'screen',intent.targets.length,settings => {
+    const count = intent.senders.size;
+    choose(api.modal,storagePrefix,count,settings => {
       if (intent === sharing) editScreen(tile,settings);
-    },viewers().some(relayed),intent.requested);
+    }, !intent.waiting && (!count || viewers().some(relayed)), intent.profile);
   }
 
   // Keep the negotiated slots, audience and pause state. A picker result
@@ -648,8 +661,10 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
     const intent = sharing;
     if (!intent?.live || intent.track !== tile.track || intent.editing || intent.kind !== 'screen') return;
     const source = intent.track, switching = !settings;
-    const next = switching ? (intent.targets.length || intent.waiting ? intent.profile : relayModes[0]) :
-      constrained(settings,intent.targets.length);
+    const relayOnly = !intent.waiting && !intent.senders.size;
+    const next = switching ? intent.profile : relayOnly ? relayProfile(settings) :
+      constrained(settings,intent.senders.size);
+    if (!switching && next.height === intent.profile.height && next.fps === intent.profile.fps) return;
     const controls = tile.root.querySelectorAll('.video-actions button:not(.video-stop), .video-fold');
     intent.editing = switching ? 'source' : 'quality';
     for (const button of controls) button.disabled = true;
@@ -682,7 +697,7 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
         intent.requested = settings;
         intent.profile = next;
         source.contentHint = next.fps <= 30 ? 'detail' : 'motion';
-        if (viewers().some(relayed)) context().videoRelay?.end();
+        if (viewers().some(relayed)) context().videoRelay?.reconfigure(intent);
       }
       await Promise.all([...intent.senders].map(async ([sender,state]) => {
         if (state.applying) await state.applying.catch(()=>{});
@@ -692,7 +707,7 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
         state.output = state.packets = state.applied = null;
         await applyLimits(intent,sender,state,state.stage);
       }));
-      if (settings && sharing === intent) remember(storagePrefix+'screen',settings);
+      if (settings && sharing === intent) remember(preferenceKey(storagePrefix,relayOnly),next);
     } catch (error) {
       if (sharing !== intent) return;
       if (committed) return cancel('Не удалось передать изменения. Запустите показ заново.');
@@ -733,16 +748,15 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
       return notify('Нет доступа к источнику видео. Обновите WebView2.');
     const canShareAudio=desktopCapture && window.__mortcordLoopback===true && context().voice?.streamCapable &&
       (waiting || room.some(p=>p.v7));
-    if (screen && !waiting && !targets.length && !canShareAudio) selected = relayModes[0];
     if (screen && !selected) {
       if (!api.modal) return notify('Не удалось открыть настройки показа.');
-      return choose(api.modal, storagePrefix+'screen', targets.length, settings => toggle('screen',settings,waiting), !!backups.length,null,canShareAudio);
+      return choose(api.modal, storagePrefix, targets.length, settings => toggle('screen',settings,waiting), !!backups.length,null,canShareAudio);
     }
     stop();
-    const applied = !targets.length ? (screen ? selected : {...kinds.camera,fps:20}) :
-      screen ? constrained(selected,targets.length) : kinds[kind];
+    const applied = screen ? (!targets.length && !waiting ? relayProfile(selected) : constrained(selected,targets.length)) :
+      targets.length ? kinds.camera : {...kinds.camera,fps:20};
     const sound=!!(screen && canShareAudio && selected.sound);
-    const intent = sharing = {id:selfId, kind, waiting, sound, requested:selected, profile:applied, targets, room:new Set(room.map(p => p.session)),
+    const intent = sharing = {id:selfId, kind, waiting, sound, requested:selected, profile:applied, room:new Set(room.map(p => p.session)),
       senders:new Map(), nextCheck:performance.now()+3200};
     changed();
     try {

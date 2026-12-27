@@ -100,6 +100,18 @@ impl Target {
     }
 }
 
+// Four independent 16-bit lanes hold sums of the BGRA bytes of a 2×2 block.
+fn box_pixel(top: &[u8], bottom: &[u8]) -> [u8; 4] {
+    const MASK: u64 = 0x00ff_00ff_00ff_00ff;
+    let a = u64::from_le_bytes(top[..8].try_into().unwrap());
+    let b = u64::from_le_bytes(bottom[..8].try_into().unwrap());
+    let br = (a & MASK) + (b & MASK);
+    let ga = ((a >> 8) & MASK) + ((b >> 8) & MASK);
+    let br = ((br + (br >> 32) + 0x0002_0002) >> 2) & MASK;
+    let ga = ((ga + (ga >> 32) + 0x0002_0002) >> 2) & MASK;
+    ((br | (ga << 8)) as u32).to_le_bytes()
+}
+
 // Respect the row pitch of the mapped D3D texture. Never include padding
 // or pixels outside ContentSize, including while a window is shrinking.
 fn scale(
@@ -107,7 +119,7 @@ fn scale(
     (w, h): (u32, u32),
     src: &[u8],
     pitch: usize,
-    (mw, mh, _): Profile,
+    (mw, mh, fps): Profile,
 ) -> Option<(u32, u32)> {
     if !(2..=16384).contains(&w) || !(2..=16384).contains(&h) {
         return None;
@@ -125,6 +137,22 @@ fn scale(
     out.resize(pixels * 4, 0);
     if (w, h) == (width, height) && pitch == row {
         out.copy_from_slice(&src[..pixels * 4]);
+    } else if fps <= 30 && mh <= 720 && 3 * width <= 2 * w && 3 * height <= 2 * h {
+        // Average the nearest pair of rows and columns around each output
+        // centre. At a ratio of at least 1.5 both fit inside ContentSize.
+        let step = (u64::from(w) << 20) / u64::from(width);
+        for (y, dest) in out.chunks_exact_mut(width as usize * 4).enumerate() {
+            let start =
+                ((2 * y + 1) * h as usize - height as usize) / (2 * height as usize) * pitch;
+            let top = &src[start..start + row];
+            let bottom = &src[start + pitch..start + pitch + row];
+            let mut x = (step - (1 << 20)) / 2;
+            for pixel in dest.as_chunks_mut::<4>().0 {
+                let i = (x >> 20) as usize * 4;
+                *pixel = box_pixel(&top[i..], &bottom[i..]);
+                x += step;
+            }
+        }
     } else {
         let step = (u64::from(w) << 20) / u64::from(width);
         for (y, dest) in out.chunks_exact_mut(width as usize * 4).enumerate() {
@@ -303,11 +331,11 @@ fn profile(w: &str, h: &str, fps: &str) -> Option<Profile> {
     let p = (w.parse().ok()?, h.parse().ok()?, fps.parse().ok()?);
     matches!(
         p,
-        (854, 480, 30 | 60 | 120)
-            | (1280, 720, 20 | 30 | 60 | 120)
+        (854, 480, 12 | 20 | 30 | 60 | 120)
+            | (960, 540, 12 | 20 | 30)
+            | (1280, 720, 12 | 20 | 30 | 60 | 120)
             | (1920, 1080, 30 | 60 | 120)
             | (2560, 1440, 30 | 60 | 120)
-            | (960, 540, 12)
     )
     .then_some(p)
 }
@@ -513,7 +541,7 @@ mod tests {
         let source = (0..96).collect::<Vec<u8>>();
         let mut out = Vec::new();
         assert_eq!(
-            scale(&mut out, (4, 4), &source, 24, (2, 2, 30)),
+            scale(&mut out, (4, 4), &source, 24, (2, 2, 60)),
             Some((2, 2))
         );
         assert_eq!(
@@ -532,10 +560,65 @@ mod tests {
         assert!(scale(&mut out, (4, 4), &source, usize::MAX, (4, 4, 30)).is_none());
     }
     #[test]
+    fn downsample_keeps_thin_lines_at_both_pixel_phases() {
+        let mut out = Vec::new();
+        for side in [3, 4, 6] {
+            let pitch = side * 4 + 8;
+            let mut source = vec![255; pitch * (side - 1) + side * 4];
+            for phase in [0, 1] {
+                for y in 0..side {
+                    for x in 0..side {
+                        let at = y * pitch + x * 4;
+                        let line = if (x + phase) & 1 == 0 { 255 } else { 0 };
+                        source[at..at + 4].copy_from_slice(&[line, 17, 255 - line, 255]);
+                    }
+                }
+                let size = (side as u32, side as u32);
+                assert_eq!(
+                    scale(&mut out, size, &source, pitch, (2, 2, 30)),
+                    Some((2, 2))
+                );
+                assert_eq!(out, [128, 17, 128, 255].repeat(4));
+            }
+        }
+    }
+
+    #[test]
+    fn downsample_averages_channels_without_carry_or_padding() {
+        let mut out = Vec::new();
+        let src = (0..88).collect::<Vec<u8>>();
+        assert_eq!(scale(&mut out, (4, 4), &src, 24, (2, 2, 12)), Some((2, 2)));
+        assert_eq!(
+            out,
+            [
+                14, 15, 16, 17, 22, 23, 24, 25, 62, 63, 64, 65, 70, 71, 72, 73
+            ]
+        );
+        assert_eq!(box_pixel(&[255; 8], &[255; 8]), [255; 4]);
+    }
+
+    #[test]
+    fn capture_profiles_match_direct_and_relay_choices() {
+        let relay = [(854, 480), (960, 540), (1280, 720)];
+        let direct = [(854, 480), (1280, 720), (1920, 1080), (2560, 1440)];
+        for (w, h) in relay.into_iter().chain(direct) {
+            for fps in [0, 12, 20, 24, 30, 60, 120, 121] {
+                let allowed = relay.contains(&(w, h)) && [12, 20, 30].contains(&fps)
+                    || direct.contains(&(w, h)) && [30, 60, 120].contains(&fps);
+                assert_eq!(
+                    profile(&w.to_string(), &h.to_string(), &fps.to_string()),
+                    allowed.then_some((w, h, fps))
+                );
+            }
+        }
+        assert!(profile("3840", "2160", "30").is_none());
+        assert!(profile("854", "720", "20").is_none());
+        assert!(profile("1280", "720", "30.5").is_none());
+    }
+
+    #[test]
     fn native_capture_is_bounded_and_stops() {
         let p = profile("2560", "1440", "120").unwrap();
-        assert!(profile("3840", "2160", "30").is_none());
-        assert!(profile("1920", "1080", "0").is_none());
         let target = Target::new(1, p);
         assert_eq!(target.request(), Some(p));
         target.frame.lock().unwrap().paused = true;
@@ -575,6 +658,11 @@ mod tests {
         command("screen:size:4:1920:1080:60");
         command("screen:pause:4:0");
         assert_eq!(target.request(), Some((1920, 1080, 60)));
+        command("screen:size:4:854:480:12");
+        command("screen:size:4:960:540:120");
+        assert_eq!(target.request(), Some((854, 480, 12)));
+        command("screen:size:4:1280:720:20");
+        assert_eq!(target.request(), Some((1280, 720, 20)));
         clear();
         assert!(!target.active());
     }

@@ -112,6 +112,13 @@ async function scenario(browser,direct) {
   stage=mode+' запуск'
   await call(a,'screen')
   assert.equal(await a.isChecked('#shareAudio'),false)
+  const fps=direct?60:20
+  await a.check('#screenOptions input[name=height][value="480"]')
+  await a.check('#screenOptions input[name=fps][value="'+fps+'"]')
+  await a.setViewportSize({width:400,height:570})
+  assert.ok(await a.locator('#dialog').evaluate(el=>el.clientHeight>=el.scrollHeight && el.clientWidth>=el.scrollWidth),
+    'Выбор качества и звука должен помещаться в узком окне')
+  await a.setViewportSize({width:1360,height:840})
   await a.check('#shareAudio')
   await a.click('#screenStart')
   await a.waitForFunction(()=>window.sendingSound)
@@ -119,6 +126,14 @@ async function scenario(browser,direct) {
   await slider.waitFor({state:'attached'})
   stage=mode+' звук 100%'
   const normal=await levels(b,true,true)
+  await a.click('#videos .video-settings')
+  assert.ok(await a.isChecked('#screenOptions input[name=height][value="480"]'))
+  assert.ok(await a.isChecked('#screenOptions input[name=fps][value="'+fps+'"]'))
+  assert.equal(await a.locator('#shareAudio').count(),0)
+  await a.check('#screenOptions input[name=height][value="720"]')
+  await a.check('#screenOptions input[name=fps][value="30"]')
+  await a.click('#screenStart')
+  await levels(b,true,true)
   stage=mode+' просмотр из канала'
   await b.locator('#channels [data-action=watch]').first().click()
   await b.locator('dialog.video-focus.in-channel[open]').waitFor()

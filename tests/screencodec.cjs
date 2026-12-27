@@ -17,19 +17,20 @@ async function main() {
     await page.route('**/*',route=>{
       const url = route.request().url()
       if (url === host) return route.fulfill({contentType:'text/html',body:'<!doctype html><title>VP8</title>'})
-      if (url === host+'screencodec.js') return route.fulfill({contentType:'text/javascript',
-        path:path.resolve(__dirname,'../web/screencodec.js')})
+      for (const file of ['screencodec.js','screenrelay.js']) if (url === host+file)
+        return route.fulfill({contentType:'text/javascript',path:path.resolve(__dirname,'../web',file)})
       errors.push('Внешний запрос')
       return route.abort()
     })
     await page.goto(host)
     const result = await page.evaluate(async () => {
       const {screenCodecAvailable,encodeScreen,decodeScreen,SCREEN_FPS} = await import('/screencodec.js')
+      const {publisher,createScreenRelay} = await import('/screenrelay.js')
       const check = (v,reason) => { if (!v) throw Error(reason) }
       check(screenCodecAvailable(),'Нет WebCodecs или потокового видео')
       const delay = ms => new Promise(resolve=>setTimeout(resolve,ms))
       const results = []
-      for (const [kind,hz=0] of [['motion',30],['motion',60],['camera',60],['pause'],['screen'],['spike'],['budget'],['noise']]) {
+      for (const [kind,hz=0] of [['motion',30],['motion',60],['camera',60],['pause'],['resize'],['screen'],['spike'],['budget'],['noise']]) {
         const source = new MediaStreamTrackGenerator({kind:'video'})
         const writer = source.writable.getWriter()
         const canvas = new OffscreenCanvas(1600,900), paint = canvas.getContext('2d')
@@ -192,6 +193,58 @@ async function main() {
             sender.close()
             await slowOutput(false)
             await slowOutput(true)
+          } else if (kind==='resize') {
+            // Change the frame rate alone, too. Never write another source
+            // frame: editing quality on an idle desktop must update viewers.
+            for (const [height,fps,bitrate] of [[480,12,580000],[480,20,700000],[720,30,1100000]]) {
+              const count=frames.length
+              sender.reconfigure({width:height===480?854:1280,height,fps,bitrate})
+              await until(()=>frames.length>count,'Смена качества на статичном экране')
+              const config=configs.at(-1), last=frames.at(-1)
+              check(last.height===height && last.red>160 && packets.at(-1).key,'Опорный кадр нового размера')
+              check(config.framerate===fps && config.bitrate<=bitrate,'Частота и бюджет после смены качества')
+            }
+            sender.close()
+            const intent={kind:'screen',profile:settings,live:true,sound:true,track:source,room:new Set([2])}
+            let emit,applied
+            const tx=publisher(intent,fail,(_,options,output)=>{
+              emit=output
+              return {reconfigure:p=>{applied=p},close(){}}
+            })
+            emit(new Uint8Array(512),true)
+            tx.take(160,performance.now())
+            emit(new Uint8Array(32),false)
+            intent.profile={width:960,height:540,fps:12,bitrate:580000}
+            tx.reconfigure()
+            emit(new Uint8Array(32),false)
+            check(applied===intent.profile && !tx.take(1024,performance.now()),'Остаток прежнего кадра или дельты')
+            emit(new Uint8Array(64),true)
+            check(tx.take(1024,performance.now())?.length===82,'Новый ключевой кадр не отправлен')
+            tx.close()
+
+            // Hold one exchange carrying stream audio. Neither a stale
+            // dialog nor the current one may abort the in-flight response.
+            let release,flight,audio=0,calls=0
+            const blocked=new Promise(resolve=>{release=resolve})
+            const videoKey=await crypto.subtle.generateKey({name:'AES-GCM',length:256},false,['encrypt'])
+            const peer={id:2,session:2,route:{videoKey},v6:true,v7:true}
+            const relay=createScreenRelay({session:1,channel:1,notify:fail,
+              streamAudio:{take:()=>{audio++;return new Uint8Array(8)}},
+              exchange:async (channel,session,seq,to,data,signal)=>{
+                calls++
+                if (!flight) {flight=signal;await blocked}
+                return {frames:[]}
+              }})
+            try {
+              relay.sync(new Map([[2,peer]]),intent,null,null,fail)
+              await until(()=>flight,'Первый запрос со звуком')
+              relay.reconfigure({...intent})
+              intent.profile=settings
+              relay.reconfigure(intent)
+              check(!flight.aborted && audio===1,'Обрыв звука при смене качества')
+              release()
+              await until(()=>calls>=2 && audio>=2,'Продолжение звука после смены качества')
+            } finally {release();relay.close()}
           } else if (kind==='budget') {
             await send(1)
             await until(()=>frames.length>=2,'Восстановление одиночной дельты')

@@ -3,7 +3,7 @@ const {mkdirSync, readFileSync, realpathSync, writeFileSync} = require('node:fs'
 const {join, relative} = require('node:path')
 
 const root = realpathSync(join(__dirname, '..'))
-const kinds = ['join','leave','mute','unmute','deafen','undeafen','peerIn','peerOut']
+const kinds = ['join','leave','mute','unmute','deafen','undeafen','peerIn','peerOut','screenStart']
 const previewRate = 48000
 
 function check([left,right], label) {
@@ -75,6 +75,6 @@ async function main() {
     }
   }
   if (process.argv.includes('--preview')) preview(cues)
-  console.log('OK: 8 стереосигналов, 44,1 / 48 / 96 кГц, пики, плавные края и моно')
+  console.log('OK: '+kinds.length+' стереосигналов, 44,1 / 48 / 96 кГц, пики, плавные края и моно')
 }
 main().catch(e=>{ console.error(e.message); process.exitCode = 1 })

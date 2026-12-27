@@ -13,6 +13,7 @@ const cues = {
   undeafen: [235, .15,  [[0,196,.65,26,wood],[47,392,1,46,glass]]],
   peerIn:   [215, .105, [[0,554,1,47,glass],[29,831,.36,37,glass]]],
   peerOut:  [195, .10,  [[0,440,.92,42,wood],[26,330,.7,35,wood]]],
+  screenStart: [280, .11, [[0,392,.74,46,wood],[39,659,1,55,glass],[81,784,.33,47,glass]]],
 };
 
 export function renderCue(rate, kind) {

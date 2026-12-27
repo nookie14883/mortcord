@@ -841,6 +841,7 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
     // rejected play() from the previous route must not touch the new one.
     const peer = {id, key, session:remote, serverMuted, relay:true, v4:previous.v4, confirmed,
       v5:previous.v5, v6:previous.v6, v7:previous.v7, streamAudio:previous.streamAudio, videoKind:previous.videoKind,
+      screenStopped:previous.screenStopped,
       retries:previous.retries || 0,
       remoteMuted:previous.remoteMuted, established:!previous.failed && previous.established};
     peers.set(id, peer);
@@ -1028,7 +1029,15 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
         closePeer(id, true);
         continue;
       }
-      peer.videoKind = member.video;
+      // Only a new announcement in an existing session should chime.
+      // Pause also reports "off", so coalesce quick resumes and repeated toggles.
+      if (member.video !== peer.videoKind) {
+        if (peer.videoKind === 'screen') peer.screenStopped = performance.now();
+        if (member.video === 'screen' && member.muted === false && peer.v5 && peer.established &&
+            !peer.failed && !peer.retryAt && (!peer.relay || peer.v6) &&
+            performance.now() - (peer.screenStopped ?? -Infinity) >= 5000) peerCue('screenStart');
+        peer.videoKind = member.video;
+      }
       peer.streamAudio = member.streamAudio===true;
       streamAudio.sync(peer);
       peer.remoteMuted = member.status === 'mic' || member.status === 'deaf';

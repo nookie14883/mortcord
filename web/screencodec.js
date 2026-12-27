@@ -35,25 +35,40 @@ const profiles = [
 export function encodeScreen(track, settings, output, fail) {
   const screen = settings.kind === 'screen';
   const bound = (value, max) => Number.isFinite(value) && value > 0 ? Math.min(value,max) : max;
-  const maxW = bound(settings.width,screen ? 1280 : 960);
-  const maxH = bound(settings.height,screen ? 720 : 540);
-  const maxFps = Math.max(1,bound(settings.fps,screen ? SCREEN_FPS : 20));
-  const maxRate = screen ? bound(settings.bitrate,1100000) : 1100000;
+  let maxW, maxH, maxFps, maxRate;
+  function limits(profile) {
+    maxW = bound(profile.width,screen ? 1280 : 960);
+    maxH = bound(profile.height,screen ? 720 : 540);
+    maxFps = Math.max(1,bound(profile.fps,screen ? SCREEN_FPS : 20));
+    maxRate = screen ? bound(profile.bitrate,1100000) : 1100000;
+  }
+  limits(settings);
   let encoder, reader, retained, timer, deferred, format, closed = false;
   let level = 0, next = 0, request = true, lastKey = -Infinity, timestamp = 0;
   let changed = -Infinity, lastOverflow = -Infinity, stableSince = 0, lastSuccess = 0, overload = 0;
   const active = () => !closed && track.readyState === 'live' && track.enabled && !track.muted;
 
-  function discard() {
+  function resetEncoder() {
     clearTimeout(timer);
     clearTimeout(deferred);
     deferred = null;
-    retained?.close();
-    retained = null;
     if (!closed && format && encoder.state === 'configured') encoder.reset();
     format = null;
-    next = 0;
+    next = overload = 0;
     request = true;
+  }
+  function discard() {
+    resetEncoder();
+    retained?.close();
+    retained = null;
+  }
+  // Keep the capture reader and congestion history. A static desktop may
+  // not deliver another frame, so encode the latest picture as a new key.
+  function reconfigure(profile) {
+    if (closed || !screen) return;
+    limits(profile);
+    resetEncoder();
+    if (retained) refresh();
   }
   function close() {
     if (closed) return;
@@ -218,7 +233,7 @@ export function encodeScreen(track, settings, output, fail) {
     finally { reader?.releaseLock(); }
   }
   pump();
-  return {close,keyframe,adapt};
+  return {close,keyframe,adapt,reconfigure};
 }
 
 export function decodeScreen(fail) {

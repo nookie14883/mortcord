@@ -54,11 +54,14 @@ export function publisher(intent, fail, encode = encodeScreen, clock = globalThi
   const queue = [];
   let serial = 0, closed = false, encoder, waitingKey = true;
   let carry = 0, stalled = false, pressure = 0;
-  const restart = () => {
+  const clearQueue = () => {
     queue.length = 0;
     carry = pressure = 0;
     stalled = false;
     waitingKey = true;
+  };
+  const restart = () => {
+    clearQueue();
     encoder?.adapt(true);
     encoder?.keyframe();
   };
@@ -80,6 +83,11 @@ export function publisher(intent, fail, encode = encodeScreen, clock = globalThi
   encoder = encode(intent.track, {...intent.profile, kind:intent.kind}, output, fail);
   return {
     intent, restart,
+    reconfigure() {
+      if (closed || intent.kind !== 'screen') return;
+      clearQueue();
+      encoder.reconfigure(intent.profile);
+    },
     adapt(slow, lowCredit) {
       // One large keyframe can spend most of the allowance on its own.
       // React immediately to high RTT but give a short burst time to drain.
@@ -259,6 +267,11 @@ export function createScreenRelay({session, channel, exchange, notify,streamAudi
     targets = [];
     flight?.abort();
   }
+  // The pending exchange can carry audio and incoming frames for others.
+  // Finish it, then use the next poll for the updated keyframe.
+  function reconfigure(intent) {
+    if (sender && sender.intent === intent) sender.reconfigure();
+  }
   function close() {
     closed = true;
     clearTimeout(timer);
@@ -382,5 +395,5 @@ export function createScreenRelay({session, channel, exchange, notify,streamAudi
       }
     }
   }
-  return {sync, end, drop, close, pulse, get ready() {return !closed;}};
+  return {sync, reconfigure, end, drop, close, pulse, get ready() {return !closed;}};
 }
