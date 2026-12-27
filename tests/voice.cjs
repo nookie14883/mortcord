@@ -674,6 +674,29 @@ async function checkBuffer(page) {
     [140,0],[140,0],[100,0],[100,0],[100,0],[55,0],[55,0],[55,0],[null,0],
     [null,0],[null,0],[55,0]
   ])
+
+  const gaps=await page.evaluate(async () => {
+    const {audioWindow}=await import('/voice.js')
+    const peer={receiver:{jitterBufferTarget:null}}
+    const row={ssrc:2,jitter:.001,packetsReceived:0,packetsLost:0,totalSamplesReceived:0,
+      concealedSamples:0,silentConcealedSamples:0,concealmentEvents:0,timestamp:0}
+    function sample(ms=0,events=1,silent=0,lost=0) {
+      row.timestamp+=2000
+      row.packetsReceived+=100-lost
+      row.packetsLost+=lost
+      row.totalSamplesReceived+=96000
+      row.concealedSamples+=48*ms
+      row.silentConcealedSamples+=48*silent
+      if(ms) row.concealmentEvents+=events
+      audioWindow(peer,row)
+      return peer.receiver.jitterBufferTarget
+    }
+    // Same 27 ms over two seconds, but only a single continuous gap of
+    // late speech justifies extra delay. Jitter has settled by the poll.
+    return [sample(),sample(27,3),sample(27,1,27),sample(27,1,0,1),sample(27),sample(27),
+      sample(),sample(),sample()]
+  })
+  assert.deepEqual(gaps,[null,null,null,null,100,140,140,140,100])
 }
 
 async function checkUplink(page) {
@@ -833,6 +856,82 @@ async function waitForAudio(page) {
   throw new Error('Нет двустороннего звука '+JSON.stringify(info))
 }
 
+async function checkFlow(page) {
+  const samples=await page.evaluate(async()=>{
+    const {microphoneFlow}=await import('/voice.js')
+    const peer={voiceMid:'0',soundMid:'2',rxSsrc:12,txSsrc:13,lastRx:800,lastTx:980,lastEmitted:900}
+    const input={kind:'audio',type:'inbound-rtp',mid:'0',ssrc:18,packetsReceived:7,
+      jitterBufferEmittedCount:4,timestamp:20000,lastPacketReceivedTimestamp:19980}
+    const output={kind:'audio',type:'outbound-rtp',mid:'0',ssrc:19,packetsSent:10}
+    const retired={...input,ssrc:12,packetsReceived:800,lastPacketReceivedTimestamp:17000}
+    const screen={...input,mid:'2',lastPacketReceivedTimestamp:20000,ssrc:50}
+    const test=patch=>microphoneFlow(peer,[{...input,...patch},retired,screen,output,
+      {...output,ssrc:20,mid:'2',packetsSent:0}],true).flowing
+    return [test({}),test({ssrc:12}),test({packetsReceived:0}),test({jitterBufferEmittedCount:0}),
+      test({lastPacketReceivedTimestamp:18000}),microphoneFlow(peer,[input],false).flowing,
+      microphoneFlow(peer,[input],true).flowing]
+  })
+  assert.deepEqual(samples,[true,true,false,false,false,true,false])
+}
+
+// Hold one chat snapshot. Microphone feedback and the watchdog must keep
+// running locally, even while the regular HTTPS poll cannot make progress.
+async function checkDelayedState(page) {
+  await page.evaluate(()=>{
+    const fetch=window.fetch
+    window.fetch=async (...args)=>{
+      if (args[1]?.body?.startsWith('state\0')) {
+        window.fetch=fetch
+        const result=await fetch(...args)
+        await new Promise(resolve=>{window.resumeState=resolve})
+        return result
+      }
+      return fetch(...args)
+    }
+  })
+  await page.waitForFunction(()=>window.resumeState!==undefined)
+  await page.evaluate(()=>{
+    window.sampleCount=0
+    const read=call.getStats.bind(call)
+    call.getStats=async ()=>{
+      const report=new Map(await read())
+      sampleCount++
+      const mic=[...report.values()].find(r=>r.type==='outbound-rtp' && r.kind==='audio' && r.packetsSent>0)
+      if(mic) {
+        report.set(mic.id,{...mic,remoteId:'feedback'})
+        report.set('feedback',{type:'remote-inbound-rtp',kind:'audio',ssrc:mic.ssrc,localId:mic.id,
+          timestamp:mic.timestamp-100,fractionLost:.0625,jitter:.02})
+      }
+      return report
+    }
+  })
+  try {
+    await page.waitForFunction(()=>sampleCount>=2,null,{timeout:5500})
+    await page.locator('#callHealth [data-state=weak] small').filter({hasText:'От вас 6,3 %'}).waitFor({timeout:1500})
+    assert.equal(await page.evaluate(()=>call.connectionState),'connected')
+  } finally {
+    await page.evaluate(()=>{delete call.getStats;resumeState()})
+  }
+  // One late audio burst after a healthy connection. Even increasing
+  // counters cannot prove a fresh packet arrived. Recovery stays direct.
+  await page.evaluate(()=>{
+    window.beforeStall=call
+    const read=call.getStats.bind(call)
+    call.getStats=async ()=>{
+      const report=new Map(await read())
+      for (const [id,row] of report) {
+        if(row.type==='inbound-rtp' && row.kind==='audio')
+          report.set(id,{...row,lastPacketReceivedTimestamp:row.timestamp-1700})
+      }
+      return report
+    }
+  })
+  await link(page,'recovering')
+  await page.evaluate(()=>{delete call.getStats})
+  await link(page,'ready')
+  assert.ok(await page.evaluate(()=>call===beforeStall && call.connectionState==='connected'))
+}
+
 // Отдельная пара. Только первый клиент видит нулевые входящие счётчики.
 // Нативный WebRTC, подтверждение play(), кодеки и резервный тракт не заменяем.
 function monitorRtp(stalled) {
@@ -958,6 +1057,7 @@ async function main() {
     const owner = await open(first,'Алиса')
     await checkIceOptions(owner)
     await checkBuffer(owner)
+    await checkFlow(owner)
     await checkUplink(owner)
     await click(owner, 'create')
     await enter(owner, 'Студия')
@@ -1042,6 +1142,7 @@ async function main() {
       return controlsBefore===document.querySelector('#call .controls') &&
         !!document.querySelector('#call .quality.weak') && document.querySelector('#dialog').contains(document.activeElement)
     }))
+    await checkDelayedState(owner)
     const interrupted = await owner.evaluate(()=>{
       window.beforeDrop=window.call
       call.interrupted=true

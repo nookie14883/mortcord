@@ -58,8 +58,8 @@ function withPrevious(previous, current) {
   return packet;
 }
 
-// The server drains each inbox in ascending request order. Only an older
-// outstanding response for this route can still fill a hole in the audio.
+// The server drains each inbox in ascending request order. A stalled
+// request before the last played batch cannot fill a later audio gap.
 function drain(route, pending) {
   clearTimeout(route.timer);
   while (route.queue.size) {
@@ -68,11 +68,12 @@ function drain(route, pending) {
     const wait = item.until - performance.now();
     const first = item.previous ? seq - 1 : seq;
     if (wait > 0 && first > route.last + 1 && (!route.last || first <= route.last + 3) && route.queue.size < 3 &&
-        [...pending].some(id => id > route.ignoreThrough && id < item.request)) {
+        [...pending].some(id => id > route.ignoreThrough && id > route.lastRequest && id < item.request)) {
       route.timer = setTimeout(() => drain(route,pending), Math.ceil(wait));
       break;
     }
     route.queue.delete(seq);
+    route.lastRequest = item.request;
     // An earlier response may just have filled the gap before the pair.
     // Decide here so its second block cannot overtake the first one.
     if (item.previous && seq === route.last + 2) {
@@ -97,7 +98,7 @@ export function createRelay({session, channel, privateKey, context, stream, exch
   const pending = new Set();
   let encoder, controller, sequence = 0, failures = 0, resume = 0, waiting, wake;
   let nextTick = 0, closed = false, healthy = false;
-  let settled = 0, lastReply = 0, started = 0, rejected, responseMs;
+  let settled = 0, outageThrough = 0, lastReply = 0, started = 0, rejected, responseMs;
   let repair, nextRepair = 0;
 
   function stop() {
@@ -124,11 +125,13 @@ export function createRelay({session, channel, privateKey, context, stream, exch
     const changed = healthy;
     healthy = false;
     responseMs = undefined;
-    settled = sequence;
+    // Keep requests sent after the first failure. Retire only failed requests
+    // and the batch already in flight at the start of the outage.
+    settled = failures ? Math.max(settled, outageThrough) : sequence;
     clearWaiting();
     repair = null;
     for (const route of routes.values()) {
-      route.ignoreThrough = sequence;
+      route.ignoreThrough = Math.max(route.ignoreThrough, settled);
       route.confirmed = route.played = route.sent = false;
       clearQueue(route);
       route.decoder.reset();
@@ -315,6 +318,7 @@ export function createRelay({session, channel, privateKey, context, stream, exch
         return;
       }
       if (++failures >= 5) return interrupt(true);
+      if (failures === 1) outageThrough = sequence;
       if (failures === 1 && sequence === seq && !silence && sending() && now >= nextRepair
         && performance.now() - now < 180 && targets.some(route => route.v4)) {
         repair = {seq, revision, time:now, data, targets};
@@ -341,7 +345,7 @@ export function createRelay({session, channel, privateKey, context, stream, exch
       if (route.confirmed) onStatus(true);
     });
     const route = {to, key, decoder, silent, ignoreThrough:sequence, last:0, fail, v4, queue:new Map(),
-      confirmed:false, played:false, sent:false, sending:0};
+      lastRequest:0, confirmed:false, played:false, sent:false, sending:0};
     routes.set(to, route);
     function remove() {
       if (routes.get(to) !== route) return;

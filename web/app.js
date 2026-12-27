@@ -348,7 +348,8 @@ async function leaveCall() {
 }
 
 const linkLabels={checking:'Проверяем звук…',waiting:'Ждём звук…',recovering:'Восстанавливаем…',failed:'Нет связи'}
-const weakLink=p=>p.lossPercent>3 || p.jitterMs>60 || p.roundTripMs>250 || p.serverMs>250
+const weakSend=p=>p.sendLoss>3 || p.sendJitter>60
+const weakLink=p=>p.lossPercent>3 || p.jitterMs>60 || p.roundTripMs>250 || p.serverMs>250 || weakSend(p)
 function connectionText(p) {
   const route=p.relay?'Через сервер':'Напрямую'
   if(p.state!=='ready') return {label:linkLabels[p.state],detail:route}
@@ -356,9 +357,11 @@ function connectionText(p) {
   if(p.roundTripMs!=null) metrics.push('Пинг '+p.roundTripMs+' мс')
   if(p.serverMs!=null) metrics.push('Ответ сервера '+p.serverMs+' мс')
   if(p.jitterMs!=null) metrics.push('Джиттер '+p.jitterMs+' мс')
-  if(p.lossPercent!=null) metrics.push('Потери '+String(p.lossPercent).replace('.',',')+' %')
+  if(p.lossPercent!=null) metrics.push('Потери '+(p.sendLoss>3?'к вам ':'')+String(p.lossPercent).replace('.',',')+' %')
+  if(p.sendLoss>3) metrics.push('От вас '+(Math.round(p.sendLoss*10)/10).toString().replace('.',',')+' %')
+  else if(p.sendJitter>60) metrics.push('Джиттер от вас '+p.sendJitter+' мс')
   const label=p.mutedHere?'Звук выключен у вас':p.mutedThere?'Микрофон выключен':
-    weakLink(p)?'Нестабильно':route
+    weakSend(p)?'Сбои при отправке':weakLink(p)?'Нестабильно':route
   return {label,detail:metrics.join(' · ') || (label===route?'На связи':route)}
 }
 // Only change the indicator and the visible readings. Network samples must

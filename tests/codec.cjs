@@ -127,6 +127,8 @@ async function exercise() {
         if (unstable==='spikes') delay = i%18===0 ? 162 : 0
         else if (unstable==='bursts') delay = i%25===0 ? 212 : 0
         else if (unstable==='heavy') delay = i%21===19 ? 246 : i%7===2 ? 187 : Math.round(15*(1+Math.sin(.27*i)))
+        else if (unstable==='rise') delay = i>=26 && i<70 ? 285 : 0
+        else if (unstable==='batch') delay = i%15===11 && i<80 ? 275 : 0
         else delay = delivery[(i-16)%delivery.length]
       }
       due = Math.max(due, 20+100*i+delay)
@@ -174,7 +176,7 @@ async function exercise() {
       const offsets = starts.map(s=>Math.round((s.t-.02-(s.seq-1)*.1)*1000))
       const expected = [...schedule.values()].flat()
       check(starts.length===expected.length && starts.every((s,i)=>s.seq===expected[i]+1),
-        'Воспроизводить только доставленные пакеты, каждый ровно один раз')
+        'Воспроизводить только доставленные пакеты, каждый ровно один раз '+JSON.stringify({rate,unstable,dropped}))
       check(starts.every(s=>s.stop===s.end),'Граница блока при пересчёте частоты')
       const gaps = starts.slice(1).map((s,i)=>{
         if (unstable==='spikes' && s.seq-starts[i].seq>2) return 0 // пауза говорящего
@@ -259,6 +261,12 @@ async function exercise() {
       'Повторные задержки более 200 мс '+JSON.stringify(bursts))
     const heavy = await render(rate,packets,'heavy')
     check(heavy.gapMs<=210 && heavy.peakMs<=260 && heavy.step<.06, 'Серия задержек '+JSON.stringify(heavy))
+    const rise = await render(rate,packets,'rise')
+    check(rise.gaps===1 && rise.gapMs<=260 && rise.step<.06 && rise.lastMs<=100,
+      'Постоянное увеличение задержки '+JSON.stringify(rise))
+    const batch = await render(rate,packets,'batch')
+    check(batch.gaps<=4 && batch.gapMs<=400 && batch.step<.06 && batch.lastMs<=100,
+      'Приход нескольких пакетов сразу '+JSON.stringify(batch))
     const pairs = await render(rate,packets,false,false,false,[20,21,57,58,87,88])
     check(pairs.gaps===3 && pairs.gapMs<=540 && pairs.step<.06, 'Парные потери '+JSON.stringify(pairs))
     await render(rate,packets,false,true)

@@ -123,11 +123,12 @@ export function playoutLoss(peer, discarded, total, networkLoss) {
 
 // Raise the floor quickly, but only go past 100 ms if the previous reserve
 // still left a gap. High round trip time alone is not a reason to wait.
-export function tuneBuffer(peer,receiver,jitter,loss,concealed=0) {
+export function tuneBuffer(peer,receiver,jitter,loss,concealed=0,gapMs=0) {
   const current = receiver.jitterBufferTarget || 0;
   const risk = Math.max(loss,concealed);
-  const desired = current >= 100 && jitter >= 35 && concealed >= 3 ? 140 :
-    jitter>=35 || risk>=6 ? 100 : jitter>=15 || risk>=2 ? 55 : 0;
+  const burst = gapMs >= 20;
+  const desired = current >= 100 && (burst || (jitter >= 35 && concealed >= 3)) ? 140 :
+    burst || jitter>=35 || risk>=6 ? 100 : jitter>=15 || risk>=2 ? 55 : 0;
   if (desired < current && ++peer.stable < 3) return;
   peer.stable = 0;
   if (desired === current) return;
@@ -140,7 +141,8 @@ export function tuneBuffer(peer,receiver,jitter,loss,concealed=0) {
 // concealment to network loss: the two can describe the very same gap.
 export function audioWindow(peer,row) {
   const {ssrc,packetsReceived:rx,packetsLost:lost,jitter,packetsDiscarded,
-    totalSamplesReceived:samples,concealedSamples,silentConcealedSamples=0} = row;
+    totalSamplesReceived:samples,concealedSamples,silentConcealedSamples=0,
+    concealmentEvents:events,timestamp} = row;
   if (![rx,lost,jitter].every(Number.isFinite)) return;
   const voiced = concealedSamples - silentConcealedSamples;
   const prev = peer.interval;
@@ -152,7 +154,7 @@ export function audioWindow(peer,row) {
   const missing = fresh ? 0 : Math.max(0,lost-prev.lost);
   const total = fresh ? rx : rx-prev.rx+missing;
   if (total <= 0) return;
-  peer.interval = {ssrc,rx,lost,samples,voiced};
+  peer.interval = {ssrc,rx,lost,samples,voiced,events,timestamp};
   const lossPercent = Math.round(missing * 1000 / total) / 10;
   const jitterMs = Math.max(0, Math.round(jitter * 1000));
   if ('jitterBufferTarget' in peer.receiver) {
@@ -160,7 +162,13 @@ export function audioWindow(peer,row) {
     const played = fresh ? 0 : samples-prev.samples;
     const hidden = fresh ? 0 : voiced-prev.voiced;
     const concealed = total>=20 && hidden>0 && hidden<=played ? 100 * hidden / played : 0;
-    try { tuneBuffer(peer,peer.receiver,jitterMs,missed,concealed); }
+    // A continuous gap of one Opus frame can be just 1% of a poll.
+    // Estimate duration per event without assuming a sample rate. Extra
+    // buffering can help late speech, not packets that never arrived.
+    const count = events - prev?.events, elapsed = timestamp - prev?.timestamp;
+    const gapMs = !missing && count > 0 && elapsed > 0 && elapsed <= 6000
+      ? elapsed * concealed / (100 * count) : 0;
+    try { tuneBuffer(peer,peer.receiver,jitterMs,missed,concealed,gapMs); }
     catch { /* Preserve call statistics on receivers without a writable target. */ }
   }
   return {lossPercent,jitterMs};
@@ -212,6 +220,30 @@ export async function adaptUplink(peer, row, stats) {
     peer.voiceLimit = next;
   } catch { /* Optional Opus cap. Keep the existing track and priority. */ }
   finally { peer.changingRate = false; }
+}
+
+// One audio MID belongs to the microphone, another may carry the screen.
+// Old RTP rows can coexist with a new SSRC. Prefer the latest packet,
+// independently of iteration order, and compare counters only within a source.
+export function microphoneFlow(peer, stats, transmitting) {
+  let input, output;
+  for (const row of stats.values()) {
+    if (row.kind !== 'audio' || (peer.soundMid != null && row.mid === peer.soundMid) ||
+        (row.mid != null && peer.voiceMid != null && row.mid !== peer.voiceMid)) continue;
+    if (row.type === 'inbound-rtp' && (!input ||
+        (row.lastPacketReceivedTimestamp ?? 0) >= (input.lastPacketReceivedTimestamp ?? 0))) input = row;
+    if (row.type === 'outbound-rtp' && row.active !== false) output = row;
+  }
+  const age = input?.timestamp - input?.lastPacketReceivedTimestamp;
+  const stale = input?.lastPacketReceivedTimestamp > 0 && age >= 1400 && age < 60000;
+  const rx = input?.packetsReceived, emitted = input?.jitterBufferEmittedCount;
+  const tx = output?.packetsSent;
+  const newRx = input?.ssrc !== peer.rxSsrc || rx < peer.lastRx;
+  const newTx = output?.ssrc !== peer.txSsrc || tx < peer.lastTx;
+  const receiving = !stale && rx > (newRx ? 0 : peer.lastRx) &&
+    (emitted === undefined || emitted > (newRx ? 0 : peer.lastEmitted));
+  const sending = !transmitting || tx > (newTx ? 0 : peer.lastTx);
+  return {input,output,flowing:receiving && sending,stale};
 }
 
 // Optional config object or async provider, evaluated once per explicit join.
@@ -320,7 +352,10 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
         const state = connectionState(peer);
         const metrics = state !== 'ready' ? null : peer.relay
           ? {serverMs:relay?.responseMs} : peer.quality;
+        const upstream = state === 'ready' && !peer.relay && !voice.muted && !voice.deafened &&
+          !voice.serverMuted && peer.uplink && performance.now()-peer.uplink.at < 10000 ? peer.uplink : null;
         return {id:peer.id, state, relay:!!peer.relay, ...metrics,
+          sendLoss:upstream?.lossPercent, sendJitter:upstream?.jitterMs,
           mutedHere:voice.deafened || silentForMe(peer.id),
           mutedThere:peer.remoteMuted || peer.serverMuted};
       });
@@ -478,30 +513,23 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
   async function measure(peer) {
     const {pc, receiver, check} = peer;
     if (!receiver || peer.failed || peer.measuring || !peer.playing || !peer.connected ||
-        pc.connectionState !== 'connected' || performance.now() < peer.nextMeasure) return;
+        pc.connectionState !== 'connected') return;
+    clearTimeout(peer.probe);
     peer.measuring = true;
+    let interval = 1500;
     try {
       const stats = await pc.getStats();
       if (peers.get(peer.id) !== peer || peer.failed || receiver !== peer.receiver ||
           check !== peer.check || pc.connectionState !== 'connected') return;
-      let input, output, sent = 0;
-      for (const row of stats.values()) {
-        if (row.kind !== 'audio' || (peer.soundMid!=null && row.mid===peer.soundMid)) continue;
-        if (row.type === 'inbound-rtp') input = row;
-        if (row.type === 'outbound-rtp') {
-          output = row;
-          sent += row.packetsSent || 0;
-        }
-      }
+      const {input, output, flowing, stale} = microphoneFlow(peer,stats,stream.getAudioTracks()[0].enabled);
       const now = performance.now();
-      const receiving = input?.packetsReceived > (peer.lastRx ?? 0) &&
-        (input.jitterBufferEmittedCount === undefined || input.jitterBufferEmittedCount > (peer.lastEmitted ?? 0));
-      const sending = !stream.getAudioTracks()[0].enabled || sent > (peer.lastTx ?? 0);
-      if (receiving && sending && !peer.track.muted && !peer.audio.paused &&
+      if (flowing && !peer.track.muted && !peer.audio.paused &&
           peer.audio.currentTime > (peer.lastTime ?? 0)) {
+        peer.rxSsrc = input.ssrc;
+        peer.txSsrc = output?.ssrc;
         peer.lastRx = input.packetsReceived;
-        peer.lastTx = sent;
-        peer.lastEmitted = input.jitterBufferEmittedCount;
+        peer.lastTx = output?.packetsSent ?? 0;
+        peer.lastEmitted = input.jitterBufferEmittedCount ?? 0;
         peer.lastTime = peer.audio.currentTime;
         peer.lastFlow = now;
         if (!peer.ready) {
@@ -509,20 +537,26 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
           clearTimeout(peer.timer);
           onChange();
         }
-      } else if (peer.ready && now - peer.lastFlow > 2300) {
-        recheck(peer);
+      } else if (peer.ready) {
+        // Confirm an apparent gap quickly. Don't wait for another chat poll
+        // or reset the fallback deadline on every subsequent missed sample.
+        interval = 200;
+        if (stale || now-peer.lastFlow >= 1800) recheck(peer,true);
       }
-      if (peer.ready && input) quality(peer, input, stats);
-      if (peer.ready) adaptUplink(peer, output, stats);
+      if (peer.ready) {
+        const upstream = peer.uplink, downstream = peer.quality;
+        if (input) quality(peer, input, stats);
+        adaptUplink(peer, output, stats);
+        if (upstream !== peer.uplink || downstream !== peer.quality) voice.onQualityChange?.();
+      }
     } catch { /* The media timeout is still armed if the browser cannot report RTP. */ }
     finally {
       peer.measuring = false;
       if (peers.get(peer.id) === peer && !peer.failed && peer.connected && peer.playing) {
-        peer.nextMeasure = performance.now() + (peer.ready ? 1900 : 0);
-        if (!peer.ready) {
-          clearTimeout(peer.probe);
-          peer.probe = setTimeout(() => measure(peer), 100);
-        }
+        // Local WebRTC stats only. A stalled HTTPS snapshot must never
+        // suspend audio monitoring or start another network request.
+        if (!peer.ready) interval = 100;
+        peer.probe = setTimeout(() => measure(peer), interval);
       }
     }
   }
@@ -538,7 +572,6 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
     if (peer.quality?.jitterMs !== jitterMs || peer.quality?.lossPercent !== lossPercent ||
         peer.quality?.roundTripMs !== roundTripMs) {
       peer.quality = {jitterMs, lossPercent, roundTripMs};
-      voice.onQualityChange?.();
     }
   }
 
@@ -849,20 +882,20 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
     } catch { /* Older WebView2 builds keep the browser's default priority. */ }
   }
 
-  function mediaTimeout(peer) {
+  function mediaTimeout(peer, stalled = false) {
     clearTimeout(peer.timer);
-    peer.timer = setTimeout(() => connectionError(peer,'Нет звука от собеседника.'), peer.key ? 3000 : 10000);
+    const wait = peer.key ? (stalled ? 1700 : 3000) : 10000;
+    peer.timer = setTimeout(() => connectionError(peer,'Нет звука от собеседника.'), wait);
   }
 
-  function recheck(peer) {
+  function recheck(peer, stalled = false) {
     if (peers.get(peer.id) !== peer || peer.failed) return;
     peer.check++;
-    peer.nextMeasure = 0;
     if (peer.ready) {
       peer.ready = false;
       peer.quality = null;
       peer.interval = null;
-      mediaTimeout(peer);
+      mediaTimeout(peer,stalled);
       onChange();
     }
   }
@@ -978,6 +1011,7 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
       recheck(peer);
       peer.track = track;
       peer.receiver = receiver;
+      peer.voiceMid = transceiver.mid;
       peer.lastRx = peer.lastTx = peer.lastTime = peer.lastEmitted = 0;
       peer.interval = null;
       track.enabled = !peer.serverMuted && !silentForMe(peer.id);
@@ -1128,11 +1162,10 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
           failed(peer, 'Изменились параметры звонка. Войдите в голосовой канал ещё раз.');
         } else if (performance.now() >= peer.retryAt) fallback(peer, member.relay === true);
       } else if (member.relay && !peer.relay && peer.key && !peer.failed) fallback(peer, true);
-      else if (!peer.relay) measure(peer);
       else if (peer.route && relay.healthy) {
         peer.stableSince ??= performance.now();
         if (performance.now() - peer.stableSince >= 12000) peer.retries = 0;
-      } else peer.stableSince = null;
+      } else if (peer.relay) peer.stableSince = null;
     }
     try {
       for (const member of others) {

@@ -154,6 +154,115 @@ async function lostPost(a,b,accepted) {
   rx.close()
 }
 
+// Три перекрывающихся таймаута по 1600 мс. Свободный слот успевает
+// отправить свежий блок до того, как придут ещё два старых таймаута.
+async function timeouts(a,b,frames,change) {
+  const context={played:[]}, posts=[], failed=[]
+  const stream={getAudioTracks:()=>[{enabled:true,readyState:'live'}]}
+  const relay=createRelay({session:1,channel:1,privateKey:a.privateKey,context,stream,
+    exchange:(ch,session,seq,body,signal)=>{
+      const request=Promise.withResolvers()
+      posts.push({time:now,signal,seq,body,...request})
+      return request.promise
+    },onStatus(){}})
+  const add=to=>relay.add(to,b.publicKey,false,()=>true,v=>failed.push(v),true)
+  let route=await add(2)
+  const busy=[]
+  for(let i=0;i<4;i++) {
+    if(change==='idle' && i===1) advance(450)
+    advance(100)
+    const sent=context.tick(block(i))
+    await waitForPost(posts,i)
+    if(i===0) {
+      posts[0].resolve({frames:[frames[0]]})
+      await sent
+    } else busy.push(sent)
+  }
+  assert.ok(relay.healthy && route.confirmed)
+  while(now-posts[1].time<1600) {
+    advance(100)
+    context.tick(block(5))
+  }
+  assert.equal(posts.length,4)
+  for(let i=1;i<=3;i++) {
+    assert.equal(now-posts[i].time,1600)
+    assert.ok(!posts[i].signal.aborted)
+    posts[i].reject(new DOMException('Таймаут','TimeoutError'))
+    await busy[i-1]
+    if(i===1) {
+      await waitForPost(posts,4)
+      if(change==='mute') {route.mute(true);route.mute(false)}
+      if(change==='route') {
+        await add(3)
+        route.close()
+        route=await add(2)
+      }
+    }
+    if(i<3) {
+      advance(100)
+      if(change==='idle') relay.confirm()
+      else context.tick(block(6))
+    }
+  }
+  assert.equal(posts.length,5)
+  advance(20)
+  if(change==='denied') {
+    posts[4].reject({status:403})
+    await Promise.resolve()
+    assert.deepEqual(failed,[false])
+    assert.equal(relay.healthy,false)
+    relay.close()
+    return
+  }
+  posts[4].resolve({frames:[frames[1]]})
+  for(let i=0;i<100 && !relay.healthy;i++) await delay(2)
+  assert.ok(relay.healthy,'Свежий ответ отброшен после трёх таймаутов')
+  assert.equal(relay.responseMs,220)
+  const reset=change==='mute'||change==='route'
+  if(!reset) for(let i=0;i<100 && context.played.length<2;i++) await delay(2)
+  assert.deepEqual(context.played,reset ? [1] : [1,2])
+  assert.equal(route.confirmed,!reset)
+  const next=context.tick(block(7))
+  await waitForPost(posts,5)
+  posts[5].resolve({frames:[frames[2]]})
+  await next
+  assert.equal(route.confirmed,true)
+  assert.deepEqual(context.played,reset ? [1,3] : [1,2,3])
+  assert.deepEqual(failed,[])
+  relay.close()
+}
+
+// Долгий первый запрос уже не может содержать звук, пришедший после
+// второго. Пятый всё ещё может обогнать четвёртый на обратном пути.
+async function stalled(a,b,frames) {
+  const context={played:[]}, first=Promise.withResolvers(), fourth=Promise.withResolvers()
+  const stream={getAudioTracks:()=>[{enabled:false,readyState:'live'}]}
+  const responses=[first.promise,{frames:[frames[0]]},{frames:frames.slice(2,4)},
+    fourth.promise,{frames:[frames[5]]}]
+  const relay=createRelay({session:1,channel:1,privateKey:a.privateKey,context,stream,
+    exchange:(ch,session,seq)=>responses[seq-1],onStatus(){}})
+  await relay.add(2,b.publicKey,false,()=>true,assert.fail,true)
+  function tick() {
+    advance(100)
+    return context.tick()
+  }
+  const hung=tick()
+  await tick()
+  assert.deepEqual(context.played,[1])
+  await tick()
+  assert.deepEqual(context.played,[1,3,4],'Старый POST задержал начало следующей фразы')
+  const delayed=tick()
+  await tick()
+  assert.deepEqual(context.played,[1,3,4])
+  advance(20)
+  fourth.resolve({frames:[frames[4]]})
+  await delayed
+  assert.deepEqual(context.played,[1,3,4,5,6])
+  first.resolve({frames:[]})
+  await hung
+  relay.close()
+}
+
 async function main() {
   const [a,b]=await Promise.all([voiceKeys(),voiceKeys()])
   const frames=[], sender={}
@@ -262,7 +371,9 @@ async function main() {
   await congested(a,b,true)
   for(const change of ['epoch','size','stale']) await congested(a,b,true,change)
   for(const accepted of [true,false]) await lostPost(a,b,accepted)
+  for(const change of [null,'mute','route','idle','denied']) await timeouts(a,b,frames,change)
+  await stalled(a,b,frames)
   assert.equal(timers.size,0)
-  console.log('OK: порядок ответов, RTT 360/420 мс, 9 блоков за 7 POST, приоритет голоса, мут и смена сессии')
+  console.log('OK: порядок ответов, RTT 360/420 мс, 9 блоков за 7 POST, 3 таймаута, приоритет голоса, мут и отказ в доступе')
 }
 main().catch(error=>{console.error(error);process.exitCode=1})

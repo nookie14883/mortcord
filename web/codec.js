@@ -206,12 +206,14 @@ export function encodeVoice(context, processedStream, onPacket, onError, epoch =
 // Correct drift inside a block, keeping playback at the original sample rate.
 // Find a nearby matching waveform, then overlap 5 ms to repeat or skip a few
 // milliseconds without changing pitch or cutting at an arbitrary sample.
-function adjustPlayout(samples, error, missed) {
+function adjustPlayout(samples, error, missed, pressure) {
   if (Math.abs(error) < .008) return samples;
   const width = 240, mid = (SAMPLES - width) / 2;
   // After one lost packet allow up to 4 ms more correction to refill the
   // buffer, avoiding a second underrun on the next slightly late packet.
-  const limit = missed && error > 0 ? 600 : 408;
+  // Only a late batch with more audio ready can spend up to 18 ms
+  // catching up. Keep the normal 8.5 ms target during conversation.
+  const limit = pressure && error < -.018 ? 864 : missed && error > 0 ? 600 : 408;
   const target = Math.min(limit, Math.round(Math.abs(error) * RATE / 2));
   const direction = Math.sign(error);
   let best = Infinity, shift = 0;
@@ -286,7 +288,13 @@ export function decodeVoice(context, onError, onPlayed) {
       const now = context.currentTime;
       const start = end > now ? end : now + (block.resume ? .006 : block.lead);
       const missed = block.resume && !block.contiguous;
-      const samples = adjustPlayout(block.samples, block.target - (start - block.nominal), missed);
+      // When the network settles at a higher delay, each new block may
+      // already be due. Shortening it then creates a gap on every tick.
+      const offset = start - block.nominal;
+      const pressure = (pending.length > 0 || start > now + .080) && offset > .260;
+      let drift = block.target - offset;
+      if (!pending.length && start < now + .055 && offset > .210) drift = Math.max(0, drift);
+      const samples = adjustPlayout(block.samples, drift, missed, pressure);
       const buffer = context.createBuffer(1, samples.length, RATE);
       buffer.copyToChannel(samples, 0);
       const source = context.createBufferSource();
@@ -345,7 +353,10 @@ export function decodeVoice(context, onError, onPlayed) {
     const contiguous = resume && distance === 1;
     // Keep the arrival clock across a short break, even if the first
     // packet of the next phrase is late. Do not replay the missing audio.
-    nominal = recent ? Math.min(now, nominal + distance * .1005) : now;
+    // A long wait is mostly network delay. Don't let it move the clock
+    // so far that a returning burst appears to be on time.
+    const step = jitter > .2 && now - nominal - distance * .100 > .2 ? .10005 : .1005;
+    nominal = recent ? Math.min(now, nominal + distance * step) : now;
     // Keep a peak across short pauses and recurring bursts, then decay
     // quickly once the path settles. Never carry audio across a reset.
     const late = now - nominal;
