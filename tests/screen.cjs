@@ -13,16 +13,76 @@ async function fragments(url) {
   const {publisher,subscriber}=await import(url)
   let emit
   const decoded=[]
+  const pressure=[]
   const noop=()=>{}
   const tx=publisher({kind:'screen'},noop,(_track,_settings,output)=>{
     emit=(id,key,size=64)=>output(new Uint8Array(size).fill(id),key)
-    return {adapt:noop,keyframe:noop,close:noop}
+    return {adapt:busy=>pressure.push(busy),keyframe:noop,close:noop}
   })
   const rx=subscriber({videoKind:'screen'},noop,noop,noop,()=>({
     push(data,key) {decoded.push([data[0],data.length,key]);return true},
     close:noop, reset:noop
   }))
   const take=()=>tx.take(44500,performance.now())
+  // Replay 30 fps over an irregular delivery clock. Several POSTs may
+  // reach the viewer together. No actual sleep, browser timers or network.
+  function pacing(fps,batches) {
+    let now=0,timer,count=0,largest=0
+    const clock={
+      performance:{now:()=>now},
+      setTimeout(run,delay) {return timer={at:now+Math.max(1,Math.ceil(delay)),run}},
+      clearTimeout() {timer=null}
+    }
+    const advance=end=>{
+      while(timer && timer.at<=end) {
+        const job=timer
+        timer=null
+        now=job.at
+        job.run()
+      }
+      now=end
+    }
+    const seen=[],arrived=[],gaps=[],waits=[]
+    let previous
+    const player=subscriber({videoKind:'screen'},noop,noop,noop,()=>({
+      push(bytes) {
+        seen.push(bytes[0])
+        waits.push(now-arrived[bytes[0]])
+        if(previous!==undefined)gaps.push(now-previous)
+        previous=now
+        return true
+      },
+      close:noop,reset:noop
+    }),clock)
+    tx.restart()
+    for(const [at,n] of batches) {
+      advance(at)
+      for(let i=0;i<n;i++) {
+        arrived[++count]=now
+        emit(count,count===1)
+      }
+      for(let packet=take();packet;packet=take()) {
+        const view=new DataView(packet.buffer,packet.byteOffset,packet.byteLength)
+        largest=Math.max(largest,(packet.length-1)/81)
+        for(let pos=1;pos<packet.length;pos+=81) {
+          // 17-byte header + 64-byte synthetic frame, with a wrapping clock.
+          const id=packet[pos+17]
+          view.setUint32(pos+5,0xffffff00+Math.round((id-1)*1000/fps))
+        }
+        player.push(packet)
+      }
+    }
+    advance(1100)
+    const result={count,played:seen.length,ordered:seen.every((id,i)=>id===i+1),largest,
+      wait:Math.max(...waits),minGap:Math.min(...gaps),maxGap:Math.max(...gaps)}
+    emit(41,false)
+    emit(42,false)
+    player.push(take())
+    const waiting=!!timer
+    player.close()
+    result.cancelled=waiting && !timer
+    return result
+  }
   try {
     emit(1,true,90000)
     rx.push(take())
@@ -47,18 +107,48 @@ async function fragments(url) {
     const invalid=take()
     invalid[9]^=1 // Timestamp of the second fragment
     rx.push(invalid)
-    return {decoded,sentDelta}
+    const timing=pacing(30,[[0,3],[102,3],[304,6],[393,3],[514,3],[703,6],[783,3],[909,3]])
+    const legacy=pacing(20,[[0,2],[102,2],[204,2],[306,2]])
+    pressure.length=0
+    for(let i=0;i<3;i++) {
+      for(let n=0;n<5;n++)emit(10,false)
+      take()
+      tx.adapt(false)
+    }
+    take()
+    tx.adapt(false)
+    const backlog=pressure.splice(0)
+    for(const low of [true,true,false,true,true,true,false])tx.adapt(false,low)
+    tx.adapt(true,false)
+    return {decoded,sentDelta,timing,legacy,backlog,pressure}
   } finally {tx.close();rx.close()}
 }
 function checkFragments(result) {
   assert.deepEqual(result.decoded,[[3,64,true],[5,90000,true],[7,64,true]],'Восстановление с ближайшего ключевого кадра')
   assert.equal(result.sentDelta,false,'Не отправлять зависимые кадры после сброса')
+  const {count,played,ordered,largest,wait,minGap}=result.timing
+  console.log('Резервное видео · %d/%d кадров, очередь до %d мс',played,count,wait)
+  assert.ok(ordered && played===count,'Серия кадров не должна сбрасывать декодер')
+  assert.ok(wait<=101 && minGap>=8,'Задержка и интервал показа')
+  assert.ok(largest<=4,'Совместимость с очередью старых зрителей')
+  assert.ok(result.timing.cancelled && result.legacy.cancelled,'Остановка показа отменяет отложенный кадр')
+  assert.equal(result.legacy.played,8)
+  assert.equal(result.legacy.minGap,50,'Сохранение темпа 20 к/с')
+  assert.deepEqual(result.backlog,[false,false,true,false],'Снижение скорости при устойчивом накоплении')
+  assert.deepEqual(result.pressure,[false,false,false,false,false,true,false,true],
+    'Краткий пик не снижает качество, высокий RTT вызывает немедленную реакцию')
 }
 
 // Устанавливается поверх синтетического микрофона и блокировки WebRTC из relay.cjs.
 function syntheticVideo(direct) {
   relayTest.cleanStart=true
   const test=window.screenTest={prompts:[],sources:[],sent:0,received:0,polls:0,seq:0,lost:0,invalid:0}
+  test.profiles=[]
+  const configure=VideoEncoder.prototype.configure
+  VideoEncoder.prototype.configure=function(config) {
+    test.profiles.push([config.framerate,config.bitrate])
+    return configure.call(this,config)
+  }
   if(direct) {
     // Убираем только отказ setLocalDescription из simulate, сохраняем запрет внешнего ICE.
     const pc=window.RTCPeerConnection.prototype
@@ -184,7 +274,8 @@ async function start(p) {
   const prompt=await p.evaluate(()=>screenTest.prompts.at(-1))
   assert.equal(prompt.kind,'screen')
   assert.ok(prompt.click && prompt.audio===false)
-  assert.ok(prompt.height>0 && prompt.height<=720 && prompt.fps>0 && prompt.fps<=20)
+  assert.equal(prompt.height,720)
+  assert.equal(prompt.fps,30)
 }
 
 async function invite(a,b) {
@@ -252,10 +343,25 @@ async function scenario(browser) {
   await frame(b,'screen',2)
   await sound()
 
+  stage='Выбор качества резервной трансляции без нового захвата'
+  for(const fps of [20,12,30]) {
+    await a.click('#videos .video-settings')
+    await a.click('#screenOptions [data-fps="'+fps+'"]')
+    await a.waitForFunction(f=>screenTest.profiles.at(-1)?.[0]===f,fps)
+    if(fps===12)assert.ok(await a.evaluate(()=>screenTest.profiles.at(-1)[1]<=580000))
+    await frame(b,'screen',2)
+    assert.equal(await a.evaluate(()=>screenTest.prompts.length),1)
+  }
+  stage='Смена окна на резервном соединении'
+  await a.locator('#videos .video-switch').click()
+  await a.waitForFunction(()=>screenTest.sources.length===2 && screenTest.sources[0].readyState==='ended' && screenTest.sources[1].enabled)
+  await a.evaluate(()=>{screenTest.blue=false})
+  await frame(b,'screen',0)
+  await sound()
   stage='Смена источника на камеру, остановка захвата'
   await call(a,'camera')
   await frame(b,'camera',1)
-  assert.ok(await a.evaluate(()=>screenTest.sources[0].readyState==='ended' && screenTest.sources[1].readyState==='live'))
+  assert.ok(await a.evaluate(()=>screenTest.sources[1].readyState==='ended' && screenTest.sources[2].readyState==='live'))
   await a.click('#videos .video-stop')
   await Promise.all([stopped(a),hidden(a),hidden(b)])
   const before=await sent(a)

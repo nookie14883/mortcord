@@ -1,6 +1,6 @@
 // One VP8 encoder and one upload per call. The service forwards ciphertext
 // and only the recipient's wrapped packet key. No use of the chat/file API.
-import {encodeScreen, decodeScreen} from './screencodec.js';
+import {encodeScreen, decodeScreen, SCREEN_FPS} from './screencodec.js';
 export {screenCodecAvailable} from './screencodec.js';
 
 const CAP = 44500, HEADER = 17, MAX_FRAME = 126000;
@@ -42,8 +42,11 @@ async function seal(bytes, targets, label) {
 export function publisher(intent, fail, encode = encodeScreen) {
   const queue = [];
   let serial = 0, closed = false, encoder, waitingKey = true;
+  let carry = 0, stalled = false, pressure = 0;
   const restart = () => {
     queue.length = 0;
+    carry = pressure = 0;
+    stalled = false;
     waitingKey = true;
     encoder?.adapt(true);
     encoder?.keyframe();
@@ -62,16 +65,29 @@ export function publisher(intent, fail, encode = encodeScreen) {
   };
   encoder = encode(intent.track, {...intent.profile, kind:intent.kind}, output, fail);
   return {
-    intent, restart, adapt:busy => encoder.adapt(busy),
+    intent, restart,
+    adapt(slow, lowCredit) {
+      // One large keyframe can spend most of the allowance on its own.
+      // React immediately to high RTT but give a short burst time to drain.
+      const partialKey = queue[0]?.key && queue[0].offset > 0;
+      pressure = (stalled || lowCredit) && !partialKey ? Math.min(3,pressure+1) : 0;
+      encoder.adapt(slow || pressure >= 3);
+    },
     close() {closed = true; encoder.close(); queue.length = 0;},
     take(limit, now) {
-      if (!queue.length || limit < HEADER + 64) return;
+      if (!queue.length || limit < HEADER + 64) {
+        stalled = false;
+        carry = 0;
+        return;
+      }
       if (now - queue[0].time > 600) { restart(); return; }
       const buffer = new Uint8Array(limit);
       const view = new DataView(buffer.buffer);
       let pos = 0;
       buffer[pos++] = intent.kind === 'screen' ? 1 : 2;
-      while (queue.length && pos + HEADER < limit) {
+      // Older viewers can queue four frames. Spread larger bursts over
+      // regular polls, stepping down only after repeated spillover.
+      for (let i=0; i<4 && queue.length && pos + HEADER < limit; i++) {
         const row = queue[0];
         view.setUint8(pos++, row.key ? 1 : 0);
         view.setUint32(pos, row.id); pos += 4;
@@ -84,20 +100,24 @@ export function publisher(intent, fail, encode = encodeScreen) {
         pos += n;
         if (row.offset === row.bytes.length) queue.shift();
       }
+      stalled = queue.length > 0 && queue.length >= carry;
+      carry = queue.length;
       return buffer.subarray(0,pos);
     }
   };
 }
 
-export function subscriber(peer, show, remove, fail, decode = decodeScreen) {
+export function subscriber(peer, show, remove, fail, decode = decodeScreen, clock = globalThis) {
   const kind = peer.videoKind;
-  let decoder, part, last, visible = false, at = performance.now();
-  let due = 0, timestamp, timer;
+  const interval = 1000/(kind === 'camera' ? 20 : SCREEN_FPS);
+  let decoder, part, last, visible = false, at = clock.performance.now();
+  let previous = -Infinity, cadence = 0, timestamp, timer, queued = 0;
   const pending = [];
   function reset() {
-    clearTimeout(timer);
+    clock.clearTimeout(timer);
     pending.length = 0;
-    due = 0;
+    previous = -Infinity;
+    queued = cadence = 0;
     timestamp = null;
     last = part = null;
     decoder?.reset();
@@ -109,19 +129,26 @@ export function subscriber(peer, show, remove, fail, decode = decodeScreen) {
     decoder = part = last = null;
     visible = false;
   }
-  // Two frames commonly arrive in a single HTTPS response. Restore their
-  // original spacing without building a queue behind a slow connection.
+  // Several polls can arrive together. Keep VP8 dependencies intact and
+  // shorten the intervals only as much as the queued deadlines require.
   function play() {
-    const now = performance.now();
+    clock.clearTimeout(timer);
+    const now = clock.performance.now();
     while (pending.length) {
-      const {time,frame,key} = pending[0];
-      if (time>now+1) {
-        timer = setTimeout(play, time-now);
+      let step = Math.max(interval,cadence);
+      for (let i=0; i<pending.length; i++) {
+        step = Math.min(step, (pending[i].deadline-previous)/(i+1));
+      }
+      // Don't flood the decoder in a single callback after a delayed timer.
+      const delay = previous + Math.max(8,step) - now;
+      if (delay > 0) {
+        timer = clock.setTimeout(play, Math.ceil(delay));
         return;
       }
-      pending.shift();
+      const {frame,key} = pending.shift();
+      queued -= frame.length;
       if (!decoder.push(frame,key)) return reset();
-      at = now;
+      previous = at = now;
       if (!visible) {
         visible = true;
         show(peer.id, decoder.track, kind);
@@ -160,20 +187,22 @@ export function subscriber(peer, show, remove, fail, decode = decodeScreen) {
         part.data.set(bytes.subarray(pos,pos+n),offset);
         part.offset += n;
         pos += n;
-        if (part.offset < size) return;
+        if (part.offset < size) break;
         const frame = part.data;
         part = null;
-        if (pending.length >= 4) reset();
+        // More small deltas, same memory ceiling as four large keyframes.
+        if (pending.length >= 12 || queued + frame.length > 4*MAX_FRAME) reset();
         if (!key && !last) continue;
         decoder ??= decode(fail);
-        const now = performance.now();
-        const gap = last ? Math.min(100,(time-timestamp)>>>0) : 0;
-        due = Math.min(now+100,Math.max(now,due+gap));
+        const now = clock.performance.now();
+        const gap = last ? (time-timestamp)>>>0 : 0;
+        if (gap >= 12 && gap <= 100) cadence = cadence ? .75*cadence + .25*gap : gap;
         timestamp = time;
         last = id;
-        pending.push({time:due,frame,key:!!key});
-        if (pending.length===1) play();
+        pending.push({deadline:now+100,frame,key:!!key});
+        queued += frame.length;
       }
+      if (pending.length) play();
     }
   };
 }
@@ -278,7 +307,7 @@ export function createScreenRelay({session, channel, exchange, notify}) {
       if (signal.aborted) return;
       if (!Array.isArray(result?.frames) || result.frames.length>8) throw Error();
       failures = 0;
-      if (source) source.adapt(credit<10000 || performance.now()-now>215);
+      if (source) source.adapt(performance.now()-now>215, credit<10000);
       for (const frame of result.frames) {
         if (signal.aborted) return;
         await receive(frame,signal);

@@ -24,18 +24,18 @@ async function main() {
     })
     await page.goto(host)
     const result = await page.evaluate(async () => {
-      const {screenCodecAvailable,encodeScreen,decodeScreen} = await import('/screencodec.js')
+      const {screenCodecAvailable,encodeScreen,decodeScreen,SCREEN_FPS} = await import('/screencodec.js')
       const check = (v,reason) => { if (!v) throw Error(reason) }
       check(screenCodecAvailable(),'Нет WebCodecs или потокового видео')
       const delay = ms => new Promise(resolve=>setTimeout(resolve,ms))
       const results = []
-      for (const kind of ['pause','screen','camera','noise']) {
+      for (const [kind,hz=0] of [['motion',30],['motion',60],['camera',60],['pause'],['screen'],['spike'],['noise']]) {
         const source = new MediaStreamTrackGenerator({kind:'video'})
         const writer = source.writable.getWriter()
         const canvas = new OffscreenCanvas(1600,900), paint = canvas.getContext('2d')
         const image = new OffscreenCanvas(16,9).getContext('2d',{willReadFrequently:true})
-        const packets = [], frames = []
-        let error, loss=false, recovered=false, first, delta, overflow=false
+        const packets = [], frames = [], configs = []
+        let error, loss=false, recovered=false, first, delta, overflow=false, spikes=0
         const fail = e => { error = e }
         const until = async (test,reason) => {
           for (let i=0;i<180;i++) {
@@ -54,21 +54,29 @@ async function main() {
             try {
               image.drawImage(value,0,0,16,9)
               const [red,green] = image.getImageData(7,4,1,1).data
-              frames.push({width:value.displayWidth,height:value.displayHeight,ts:value.timestamp,red,green})
+              frames.push({width:value.displayWidth,height:value.displayHeight,ts:value.timestamp,red,green,time:performance.now()})
             } finally { value.close() }
           }
         })()
         const settings = {kind:kind==='camera'?'camera':'screen',width:2560,height:1440,fps:120}
-        // VP8 sizes depend on the platform encoder. Inject one oversized
-        // output to force the retry even on a codec that always hits its rate.
+        // VP8 sizes depend on the platform encoder. Inject oversized
+        // outputs to exercise retries even on a codec that hits its rate.
         const NativeEncoder = VideoEncoder
-        if (kind==='noise') window.VideoEncoder = class extends NativeEncoder {
+        window.VideoEncoder = class extends NativeEncoder {
           constructor(init) {
             super({...init,output(chunk) {
-              if (overflow) return init.output(chunk)
+              if (kind==='spike' && chunk.type==='delta' && spikes<2) {
+                spikes++
+                return init.output({type:'delta',byteLength:16001})
+              }
+              if (kind!=='noise' || overflow) return init.output(chunk)
               overflow=true
               init.output({type:'key',byteLength:126001})
             }})
+          }
+          configure(config) {
+            configs.push(config)
+            super.configure(config)
           }
         }
         const sender = encodeScreen(source,settings,(bytes,key)=>{
@@ -103,13 +111,13 @@ async function main() {
             paint.fillStyle='white'
             paint.font='32px sans-serif'
             paint.fillText('Mortcord '+i,24,90)
-            paint.fillRect(10+i*20,120,100,100)
+            paint.fillRect(10+(i*20)%1450,120,100,100)
             if (kind==='pause' && i===2) {
               paint.fillStyle='#19e419'
               paint.fillRect(660,360,180,180)
             }
           }
-          const frame = new VideoFrame(canvas,{timestamp:i*50000})
+          const frame = new VideoFrame(canvas,{timestamp:Math.round(i*1e6/(hz||20))})
           try { await writer.write(frame) } finally { frame.close() }
         }
         // Hold one write while several actual VP8 frames finish decoding.
@@ -149,7 +157,26 @@ async function main() {
           await until(()=>frames.length,'Первый ключевой кадр')
           check(packets[0].key,'Первый пакет не ключевой')
           const {width,height,red,green} = frames[0]
-          if (kind==='pause') {
+          if (hz) {
+            if (kind==='camera') check(width===960 && height===540 && green>160 && red<60,'Размер или цвет камеры')
+            else check(width===1280 && height===720 && red>160 && green<60,'Размер или цвет экрана')
+            // Pace real 30/60 Hz sources against an absolute clock. Count
+            // decoded frames during two seconds, excluding initial warm-up.
+            const start=performance.now()
+            for(let i=1;i<=Math.ceil(hz*2.25);i++) {
+              await delay(Math.max(0,start+i*1000/hz-performance.now()))
+              await send(i)
+            }
+            const sample=frames.filter(f=>f.time>=start+250 && f.time<start+2250)
+            const camera=kind==='camera'
+            check(configs[0].framerate===(camera?20:SCREEN_FPS) && configs[0].bitrate===1100000,
+              'Начальная частота кадров и битрейт')
+            check(sample.length>=(camera?30:50),'Мало декодированных кадров при '+hz+' Гц')
+            const fps=+(1000*(sample.length-1)/(sample.at(-1).time-sample[0].time)).toFixed(1)
+            check(fps>=(camera?15:25) && fps<=(camera?21:31),'Частота кадров при '+hz+' Гц — '+fps)
+            results.push({kind,hz,fps})
+            check(sample.every(f=>f.width===width && f.height===height),'Разрешение в движении')
+          } else if (kind==='pause') {
             const start=performance.now()
             await send(1)
             await send(2)
@@ -164,6 +191,13 @@ async function main() {
             sender.close()
             await slowOutput(false)
             await slowOutput(true)
+          } else if (kind==='spike') {
+            for(let i=1;i<=2;i++) {
+              await send(i)
+              await until(()=>frames.length>i,'Восстановление после переполнения дельты')
+              check(spikes===i && packets[i].key && frames[i].height===720,'Повторный ключевой кадр')
+              check(configs.at(-1).framerate===(i===1?SCREEN_FPS:20),'Реакция на повторное переполнение')
+            }
           } else if (kind==='screen') {
             check(width===1280 && height===720 && red>160 && green<60,'Размер или цвет экрана')
             await until(()=>frames.length>=2,'Неподвижный экран')
@@ -178,6 +212,8 @@ async function main() {
             sender.adapt(true)
             await send(27)
             await delay(1650)
+            check(configs.at(-1).width===1280 && configs.at(-1).framerate===20 && configs.at(-1).bitrate===800000,
+              'Сначала понизить частоту и битрейт, сохранив 720p')
             sender.adapt(true)
             await send(28)
             await until(()=>frames.at(-1).width<=960,'Снижение разрешения')
@@ -191,10 +227,6 @@ async function main() {
             await send(30)
             await until(()=>packets.length>before,'Возврат источника')
             check(packets[before].key,'Нет ключевого кадра при возврате источника')
-          } else if (kind==='camera') {
-            check(width===960 && height===540 && green>160 && red<60,'Размер или цвет камеры')
-            for(let i=1;i<12;i++) {await send(i);await delay(60)}
-            await until(()=>frames.length>=8,'Поток камеры')
           } else check(overflow && width<=960 && height<=540,'Восстановление после переполнения')
           check(frames.every((f,i)=>!i || f.ts>frames[i-1].ts),'Немонотонный PTS')
           check(packets.every(p=>p.size>0 && p.size<=(p.key?126000:16000)),'Размер VP8')

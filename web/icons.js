@@ -18,6 +18,7 @@ const paths = {
   plus: 'M5 12h14M12 5v14',
   minus: 'M5 12h14',
   pause: 'M7 5h3v14H7zM14 5h3v14h-3z',
+  switchWindow:'M9 17H5q-2 0-2-2V6q0-2 2-2h10q2 0 2 2v3M7 11h6m-2-2 2 2-2 2M11 16v3q0 1 1 1h8q1 0 1-1v-7q0-1-1-1h-3m0 4h-5m2-2-2 2 2 2',
   play: 'M7 4v16l13-8z',
   close: 'M6 6l12 12M6 18 18 6',
   compass: 'M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0ZM16 8l-2.5 5.5L8 16l2.5-5.5Z',

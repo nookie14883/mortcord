@@ -1,6 +1,7 @@
 // One visible VP8 frame per packet. Check the dimensions in the actual
 // key frame before allowing the decoder to allocate its reference buffers.
 const MAX_KEY = 126000, MAX_DELTA = 16000, KEY_MS = 1200;
+export const SCREEN_FPS = 30;
 
 export function screenCodecAvailable() {
   return typeof VideoEncoder === 'function' && typeof VideoDecoder === 'function' &&
@@ -24,8 +25,10 @@ function valid(bytes, key) {
 
 // Reduce cadence before sacrificing text resolution. Let WebCodecs scale
 // directly from the source VideoFrame without a CPU canvas readback.
+// Width, height, base FPS, bitrate, optional screen FPS. Retain the base
+// rate for camera capture and for the per-pixel budget on small windows.
 const profiles = [
-  [1280,720,20,1100000], [1280,720,13,800000], [960,540,12,580000],
+  [1280,720,20,1100000,SCREEN_FPS], [1280,720,13,800000,20], [960,540,12,580000],
   [768,432,10,380000], [512,288,8,235000], [320,180,6,130000],
 ];
 
@@ -34,10 +37,11 @@ export function encodeScreen(track, settings, output, fail) {
   const bound = (value, max) => Number.isFinite(value) && value > 0 ? Math.min(value,max) : max;
   const maxW = bound(settings.width,screen ? 1280 : 960);
   const maxH = bound(settings.height,screen ? 720 : 540);
-  const maxFps = Math.max(1,bound(settings.fps,20));
+  const maxFps = Math.max(1,bound(settings.fps,screen ? SCREEN_FPS : 20));
+  const maxRate = screen ? bound(settings.bitrate,1100000) : 1100000;
   let encoder, reader, retained, timer, deferred, format, closed = false;
   let level = 0, next = 0, request = true, lastKey = -Infinity, timestamp = 0;
-  let changed = -Infinity, stableSince = 0, lastSuccess = 0, overload = 0;
+  let changed = -Infinity, lastOverflow = -Infinity, stableSince = 0, lastSuccess = 0, overload = 0;
   const active = () => !closed && track.readyState === 'live' && track.enabled && !track.muted;
 
   function discard() {
@@ -122,7 +126,12 @@ export function encodeScreen(track, settings, output, fail) {
       // immediately step down in dimensions, not just lower its FPS.
       encoder.reset();
       format = null;
-      change(key ? Math.max(2,level+1) : level+1,performance.now());
+      const now = performance.now();
+      // VP8 can overshoot on the first delta after a periodic keyframe
+      // even on a static page. Retry at the same size once per second.
+      if (key || !screen || now-lastOverflow < 1000)
+        change(key ? Math.max(2,level+1) : level+1,now);
+      lastOverflow = now;
       schedule(90);
       return;
     }
@@ -148,15 +157,15 @@ export function encodeScreen(track, settings, output, fail) {
       return;
     }
     overload = 0;
-    const [w,h,f,rate] = profiles[level];
+    const [w,h,baseFps,rate,screenFps=baseFps] = profiles[level];
     const scale = Math.min(1, maxW/frame.displayWidth, maxH/frame.displayHeight,
       w/frame.displayWidth, h/frame.displayHeight);
     const width = Math.max(2,2*Math.floor(frame.displayWidth*scale/2));
     const height = Math.max(2,2*Math.floor(frame.displayHeight*scale/2));
-    const framerate = Math.min(f,maxFps);
+    const framerate = Math.min(screen ? screenFps : baseFps,maxFps);
     if (!format || width !== format.width || height !== format.height || level !== format.level) {
       if (format) encoder.reset();
-      const bitrate = Math.min(rate, Math.max(130000, Math.round(width*height*framerate*.18)));
+      const bitrate = Math.min(rate, maxRate, Math.max(130000, Math.round(width*height*Math.min(baseFps,maxFps)*.18)));
       encoder.configure({codec:'vp8', width,height,framerate,bitrate,bitrateMode:'constant',
         latencyMode:'realtime', contentHint:screen ? 'text' : 'motion'});
       format = {width,height,level};

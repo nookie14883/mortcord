@@ -72,13 +72,14 @@ function syntheticDevices() {
       window.delayCapture = false
       await new Promise(resolve => window.finishPicker = resolve)
     }
+    const blue = window.nextBlue
     const canvas = document.createElement('canvas')
     canvas.width = 320
     canvas.height = 180
     const ctx = canvas.getContext('2d')
     let tick = 0
     function paint() {
-      ctx.fillStyle = kind === 'screen' ? '#e41919' : '#19e419'
+      ctx.fillStyle = kind === 'screen' ? (blue ? '#1919e4' : '#e41919') : '#19e419'
       ctx.fillRect(0,0,320,180)
       ctx.fillStyle = '#fff'
       ctx.fillRect((tick++ * 5) % 310,10,9,10)
@@ -160,6 +161,11 @@ async function viewer(page) {
   await focus.locator('.video-caption[data-size]').waitFor()
   const zoom = focus.locator('.view-expand')
   assert.equal(await zoom.innerText(),'100%')
+  await focus.locator('.view-right').click()
+  await focus.locator('.video-self[data-kind=camera]').waitFor()
+  await page.keyboard.press('ArrowLeft')
+  await focus.locator('.video-tile:not(.video-self)[data-kind=screen]').waitFor()
+  assert.equal(await focus.locator('.view-tools').count(),1)
   await focus.locator('.view-plus').click()
   assert.equal(await zoom.innerText(),'125%')
   await page.mouse.move(840,400)
@@ -193,6 +199,54 @@ async function viewer(page) {
   await page.setViewportSize({width:1360,height:840})
   await frame(page,'screen')
   assert.equal(await page.locator('#videos .video-tile:not(.video-self) video').evaluate(v=>v.style.scale),'')
+}
+
+async function changeDisplay(page,viewer) {
+  const tile = page.locator('#videos .video-self')
+  const settings = tile.locator('.video-settings')
+  const swap = tile.locator('.video-switch')
+  const count = await page.evaluate(()=>prompts.length)
+  await preview(page,'source')
+  await settings.click()
+  await preview(page,'quality')
+  await page.locator('#screenOptions input[value="480"]').check()
+  await page.click('#screenStart')
+  await page.waitForFunction(()=>window.videoTestPc.getSenders().some(s=>
+    s.track===sources[1] && s.getParameters().encodings[0].maxBitrate<=900000))
+  assert.equal(await page.evaluate(()=>prompts.length),count)
+  await frame(viewer,'screen')
+  // Rejected constraints should leave the last confirmed settings intact.
+  await page.evaluate(()=>{sources[1].applyConstraints=async()=>{throw new DOMException('Denied','OverconstrainedError')}})
+  await settings.click()
+  await page.locator('#screenOptions input[value="1080"]').check()
+  await page.click('#screenStart')
+  await settings.click()
+  assert.ok(await page.locator('#screenOptions input[value="480"]').isChecked())
+  await page.keyboard.press('Escape')
+  await page.evaluate(()=>{window.deny=true})
+  await swap.click()
+  await page.waitForFunction(()=>!window.deny && sources[1].enabled && sources[1].readyState==='live')
+  await frame(viewer,'screen')
+  await tile.locator('.video-pause').click()
+  await page.evaluate(()=>{window.nextBlue=true})
+  await swap.click()
+  await page.waitForFunction(()=>sources.length===3 && !sources[2].enabled && sources[1].readyState==='ended')
+  assert.ok(await page.evaluate(()=>prompts.at(-1).video.height.max===480))
+  await viewer.locator('#videos .video-tile:not(.video-self)').waitFor({state:'detached'})
+  await tile.locator('.video-pause').click()
+  await viewer.waitForFunction(()=>{
+    const v=document.querySelector('#videos .video-tile:not(.video-self) video')
+    if(!v?.videoWidth)return false
+    const ctx=document.createElement('canvas').getContext('2d')
+    ctx.drawImage(v,0,0,1,1)
+    return ctx.getImageData(0,0,1,1).data[2]>150
+  })
+  await page.evaluate(()=>{window.delayCapture=true})
+  await swap.click()
+  await page.waitForFunction(()=>!!window.finishPicker && !sources[2].enabled)
+  await tile.locator('.video-stop').click()
+  await page.evaluate(()=>window.finishPicker())
+  await page.waitForFunction(()=>sources.length===4 && sources.every(t=>t.readyState==='ended'))
 }
 
 async function main() {
@@ -254,6 +308,7 @@ async function main() {
     await frame(b,'camera')
     await b.locator('#videos .video-view').click()
     await b.locator('dialog.video-focus[open] video').waitFor()
+    assert.ok(await b.locator('dialog.video-focus .view-right').isHidden())
     await b.keyboard.press('Escape')
     await b.locator('dialog.video-focus').waitFor({state:'detached'})
     await screen(b,[720,30],[1440,120])
@@ -308,7 +363,7 @@ async function main() {
     await screen(a,[480,60],[1080,30])
     await frame(b,'screen')
     assert.equal(await a.evaluate(() => sources[0].readyState),'ended')
-    await a.locator('#videos .video-stop').click()
+    await changeDisplay(a,b)
     await released(a)
     await b.evaluate(() => {
       const source = sources.at(-1)

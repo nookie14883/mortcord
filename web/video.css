@@ -28,7 +28,7 @@
 .video-tile video {object-fit:contain;pointer-events:none}
 .video-tile.video-self[data-kind=camera] video {transform:scaleX(-1)}
 .video-tile .video-view:hover {background:#080910}
-.video-caption,.video-tile .video-stop {
+.video-caption {
   position:absolute;
   inset:auto auto 9px 9px;
   background:#0a0a13d6;
@@ -41,22 +41,29 @@
   overflow:hidden;
   text-overflow:ellipsis;
 }
-.video-tile .video-stop {inset:9px auto auto 9px;background:#a2233b}
-.video-pause {
-  position:absolute;inset:9px auto auto 9px;width:28px;height:27px;
-  background:#10101cde;color:white;border-radius:8px;
+.video-actions {
+  position:absolute;inset:9px auto auto 9px;display:flex;gap:4px;
+  background:#11111eee;padding:3px;border-radius:11px;
+  box-shadow:0 2px 10px #0003;
 }
-.video-pause+.video-stop {left:42px}
-.video-tile .video-pause:hover {background:#39384f;color:white}
-.video-tile.paused video {visibility:hidden}
-.video-tile.paused .video-caption {display:none}
+.video-actions button {
+  color:#fff;width:27px;height:27px;border-radius:8px;
+  font:600 12px/1.35 var(--body);
+}
+.video-actions button:hover {background:#39384f;color:white}
+.video-actions button:disabled {opacity:.45}
+.video-tile .video-stop {width:auto;padding:0 8px;background:#a2233b}
+.video-tile:is(.paused,.selecting) video {visibility:hidden}
+.video-tile:is(.paused,.selecting) .video-caption {display:none}
 .video-tile.video-self.paused {outline-color:var(--accent)}
 #call .share[data-paused=true][aria-pressed=true] {background:var(--active);color:var(--accent)}
-.video-tile.paused .video-view::before {
+.video-tile:is(.paused,.selecting) .video-view::before {
   content:"Показ на паузе";position:absolute;inset:0;
   background:#11111e;color:white;font:600 14px/1.3 var(--body);
   display:grid;place-items:center;
 }
+.video-tile.selecting .video-view::before {content:"Выбор окна…"}
+.video-tile.selecting .video-pause {visibility:hidden}
 .video-tile.paused .video-pause {background:#bba6ff;color:#201632}
 .video-tile .video-stop:hover {background:#ca304e;color:white}
 .video-view::after {
@@ -95,20 +102,25 @@ dialog.video-focus {
   content:attr(data-size);font-size:12px;font-weight:500;
   margin-left:12px;color:#cccce1;font-variant-numeric:tabular-nums;
 }
-.video-focus .video-self .video-caption {max-width:calc(100% - 245px)}
-.video-focus .video-stop {inset:16px 63px auto auto;font-size:13px;padding:9px 13px}
-.video-focus .video-pause {inset:16px 170px auto auto;width:36px;height:36px}
+.video-focus .video-self .video-caption {max-width:calc(100% - 310px)}
+.video-focus .video-actions {inset:13px 62px auto auto;border-radius:14px}
+.video-focus .video-actions button {width:36px;height:36px}
+.video-focus .video-actions .video-stop {width:auto;font-size:13px;padding:0 12px}
 .video-focus .paused .video-view::before {font:700 20px var(--display);padding-bottom:52px}
-.video-focus .paused .video-pause {
-  inset:calc(50% + 8px) auto auto 50%;translate:-50% 0;
+.video-focus .paused .video-actions .video-pause {
+  position:fixed;inset:calc(50dvh + 8px) auto auto 50dvw;translate:-50% 0;
   width:auto;height:40px;padding-inline:16px;border-radius:12px;
 }
 .video-focus .paused .video-pause::after {content:attr(aria-label);font-weight:600;white-space:nowrap}
-.view-tools,.view-close {
+.view-tools,.view-close,.view-left,.view-right {
   position:absolute;z-index:1;background:#14141ff2;color:#fff;
   border:1px solid #ffffff24;box-shadow:0 6px 24px #0004;
 }
 .view-close {inset:16px 16px auto auto;width:36px;height:36px;border-radius:12px}
+.view-left,.view-right {top:50%;translate:0 -50%;width:36px;height:44px;border-radius:14px}
+.view-left {left:16px}
+.view-left svg {rotate:180deg}
+.view-right {right:16px}
 .view-tools {
   left:50%;bottom:22px;translate:-50% 0;display:flex;align-items:center;
   padding:5px;gap:3px;border-radius:16px;
@@ -119,15 +131,22 @@ dialog.video-focus {
 .view-mic::before {content:"";position:absolute;left:-9px;height:18px;border-left:1px solid #ffffff30}
 .view-tools .off {background:#ff758529;color:#ff9ba7}
 .view-tools button:disabled {opacity:.42}
-.view-tools button:enabled:hover,.video-focus .view-close:hover {background:#ffffff24;color:white}
-.video-focus :is(.view-tools,.view-close,.video-caption) {transition:opacity .15s}
+.view-tools button:enabled:hover {background:#ffffff24;color:white}
+.video-focus :is(.view-left,.view-right,.view-close):hover {background:#383849;color:white}
+.video-focus :is(.view-tools,.view-close,.view-left,.view-right,.video-caption) {transition:opacity .15s}
 .video-focus.idle .video-view {cursor:none}
-.video-focus.idle :is(.view-tools,.view-close,.video-caption):not(:hover,:has(:focus-visible),:focus-visible) {
+.video-focus.idle :is(.view-tools,.view-close,.view-left,.view-right,.video-caption):not(:hover,:has(:focus-visible),:focus-visible) {
   opacity:0;pointer-events:none;
 }
 @media (max-width:460px) {
   .video-focus .video-self .video-caption {display:none}
   .video-focus .video-caption {font-size:12px}
+}
+@media (max-width:560px),(max-height:590px) {
+  #videos .video-actions {gap:2px;inset:6px auto auto 6px}
+  #videos .video-actions button {width:24px;height:25px}
+  #videos .video-actions .video-stop {font-size:0;width:26px;padding:0}
+  #videos .video-stop::after {content:"";width:10px;height:10px;border-radius:2px;background:#fff}
 }
 .video-caption.limited::before {content:"↓";color:#ffd47c;margin-right:6px}
 
@@ -153,6 +172,13 @@ dialog.video-focus {
 #screenOptions input:focus-visible+span {outline:2px solid var(--accent);outline-offset:2px}
 #screenOptions p {font-size:13px;line-height:1.45;color:var(--muted);margin:0 0 16px}
 #screenOptions>small {display:block;text-align:center;color:var(--muted);font-size:12px;margin-top:8px}
+#screenOptions .relay-mode {
+  display:grid;grid-template-columns:1fr auto 16px;width:100%;text-align:left;
+  padding:12px;margin-top:6px;gap:10px;font-size:14px;background:var(--field);
+}
+#screenOptions .relay-mode span {color:var(--soft);font-size:12px}
+#screenOptions .relay-mode[aria-pressed=false] svg {visibility:hidden}
+#screenOptions .relay-mode:is(:hover,[aria-pressed=true]) {background:var(--active);color:var(--accent)}
 @media (max-width:400px) {
   #dialog:has(#screenOptions) {padding:16px}
   #screenOptions fieldset .screen-sizes {grid-template-columns:repeat(2,minmax(0,1fr))}

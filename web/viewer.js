@@ -2,7 +2,7 @@ import {icon} from './icons.js';
 
 // Only transform the existing playback surface. No new capture, decoder,
 // canvas copy or network request when zooming or moving around the picture.
-export function viewerControls(dialog, tile, voice) {
+export function viewerControls(dialog, tile, voice,move) {
   const {video,view,caption,root} = tile;
   const events = new AbortController();
   const listen = (target,name,fn) => target.addEventListener(name,fn,{signal:events.signal});
@@ -27,7 +27,10 @@ export function viewerControls(dialog, tile, voice) {
   const plus = button('plus','Увеличить (+)',()=>zoom(1));
   const mic = button('mic','Микрофон',()=>voice.toggleMute());
   const audio = button('headphones','Звук',()=>voice.toggleDeafen());
-  button('close','Свернуть (Esc)',()=>dialog.close(),dialog);
+  const close = button('close','Свернуть (Esc)',()=>dialog.close(),dialog);
+  const previous = button('right','Предыдущее видео (←)',()=>move(-1),dialog);
+  previous.className = 'view-left';
+  const next = button('right','Следующее видео (→)',()=>move(1),dialog);
 
   function state(button,off,glyph,label) {
     if (button.title === label) return;
@@ -71,13 +74,13 @@ export function viewerControls(dialog, tile, voice) {
     position();
   }
   function zoom(delta,event) {
-    const next = Math.max(0,Math.min(step+delta,steps.length-1));
-    const ratio = steps[next]/steps[step];
+    const level = Math.max(0,Math.min(step+delta,steps.length-1));
+    const ratio = steps[level]/steps[step];
     const px = event ? event.clientX-view.clientWidth/2 : 0;
     const py = event ? event.clientY-view.clientHeight/2 : 0;
     x = px-(px-x)*ratio;
     y = py-(py-y)*ratio;
-    step = next;
+    step = level;
     view.classList.toggle('zoomed',!!step);
     minus.disabled = !step;
     plus.disabled = step===steps.length-1;
@@ -111,6 +114,8 @@ export function viewerControls(dialog, tile, voice) {
     if (e.key==='+' || e.key==='=') zoom(1);
     else if (e.key==='-') zoom(-1);
     else if (e.key==='0') zoom(-step);
+    else if (!step && !next.hidden && (e.key==='ArrowLeft' || e.key==='ArrowRight'))
+      move(e.key==='ArrowLeft' ? -1 : 1);
     else if (step && ['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(e.key)) {
       x += e.key==='ArrowLeft'?64:e.key==='ArrowRight'?-64:0;
       y += e.key==='ArrowUp'?64:e.key==='ArrowDown'?-64:0;
@@ -124,9 +129,11 @@ export function viewerControls(dialog, tile, voice) {
   zoom(0);
   return {
     sync,
+    navigation(count) { previous.hidden = next.hidden = count < 2; },
     destroy() {
       clearTimeout(timer);
       events.abort();
+      for (const control of [tools,close,previous,next]) control.remove();
       delete caption.dataset.size;
       video.style.translate = video.style.scale = '';
       view.classList.remove('zoomed');
