@@ -306,6 +306,11 @@ export function audioControls(voice,dialog,modal,notify) {
     byId('pttOptions').hidden=s.mode!=='ptt'
     drawKey()
     for(const id of ['Noise','Agc','Echo','Global','Calibrate']) byId('mic'+id).checked=s[id.toLowerCase()]
+    const neural=byId('micNeural')
+    neural.disabled=!s.noise
+    neural.checked=s.noise && s.neural
+    byId('neuralHint').textContent=s.noise?'На этом ПК':'Включите подавление шума'
+    byId('micTone').value=s.tone
     byId('micBalance').checked=voice.balance!==false
     for(const id of ['Threshold','Gain']) {
       const val=s[id.toLowerCase()]
@@ -455,7 +460,15 @@ export function audioControls(voice,dialog,modal,notify) {
       </div>
       <div class="mic-filters">
         ${toggle('Noise','Подавление шума<small>Гул, фон и клавиатура</small>')}
+        ${toggle('Neural','Нейрофильтр<small id="neuralHint">На этом ПК</small>')}
         ${toggle('Echo','Подавление эха')}
+        <label class="mic-tone">Тембр
+          <select id="micTone">
+            <option value="natural">Естественный</option>
+            <option value="warm">Тёплый</option>
+            <option value="clear">Чёткий</option>
+          </select>
+        </label>
       </div>
       ${toggle('Balance','Выровнять голоса<small>Меньше перепадов громкости между собеседниками</small>')}
       <div class="output-levels">
@@ -487,7 +500,8 @@ export function audioControls(voice,dialog,modal,notify) {
         voice.setVolume(0,100,true)
         voice.sounds.setVolume()
         if(mic.outputId) await outputDevice('')
-        await apply({mode:'voice',gain:100,threshold:-45,key:'F8',noise:true,echo:true,agc:false,calibrate:false,deviceId:'',global:false})
+        await apply({mode:'voice',gain:100,threshold:-45,key:'F8',noise:true,neural:false,tone:'natural',
+          echo:true,agc:false,calibrate:false,deviceId:'',global:false})
       }
       if(button.id==='micTest') {
         stopCue()

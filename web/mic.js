@@ -71,6 +71,191 @@ if (typeof registerProcessor === 'function') {
     }
   }
 
+  // Two broad peaking biquads, with unity gain at DC and Nyquist.
+  class ToneFilter {
+    constructor() {
+      this.low = {};
+      this.high = {};
+      this.reset();
+    }
+
+    peak(band, hz, q, gainDb) {
+      const omega = 2 * Math.PI * Math.min(hz / sampleRate, .42);
+      const a = 10 ** (gainDb / 40), alpha = Math.sin(omega) / (2 * q);
+      const norm = 1 / (1 + alpha / a);
+      band.delta = alpha * (a - 1 / a) * norm;
+      band.a1 = -2 * Math.cos(omega) * norm;
+      band.a2 = (1 - alpha / a) * norm;
+    }
+
+    reset(tone) {
+      this.low.z1 = this.low.z2 = this.high.z1 = this.high.z2 = 0;
+      this.active = tone === 'warm' || tone === 'clear';
+      if (tone === 'warm') {
+        this.peak(this.low, 200, .9, 1.8);
+        this.peak(this.high, 3800, .8, -1.1);
+      } else if (tone === 'clear') {
+        this.peak(this.low, 300, .8, -1.6);
+        this.peak(this.high, 2800, .85, 2);
+      }
+    }
+
+    apply(band, x) {
+      // Filter only the correction: numerator [delta, 0, -delta].
+      if (x === 0 && Math.abs(band.z1) < 1e-15 && Math.abs(band.z2) < 1e-15) {
+        band.z1 = band.z2 = 0;
+        return 0;
+      }
+      const input = band.delta * x, correction = input + band.z1;
+      band.z1 = band.z2 - band.a1 * correction;
+      band.z2 = -input - band.a2 * correction;
+      return x + correction;
+    }
+
+    sample(x) {
+      if (!this.active) return x;
+      return this.apply(this.high, this.apply(this.low, x));
+    }
+  }
+
+  // Optional per-bin speech mask. Weights from tools/train-voice.py, with
+  // one bias at the end of each row. No sound leaves the worklet for inference.
+  const weights = [
+    [0.61689,0.33764,-0.11948,-0.407,0.43809,-0.17466,-0.01472,-0.1964,-0.77827,-1.44493,0.23706,0.65545,0.51549,-0.03052,0.02356],
+    [-0.25899,-0.2332,-0.46445,0.62811,-0.06203,0.2794,-0.04875,0.24226,0.15499,0.75701,-0.7727,-0.28889,-0.99069,-0.3139,0.17438],
+    [0.33918,1.4832,-0.03849,-0.32113,0.19828,0.03137,-0.16485,-0.18708,-0.14166,-0.00897,0.29523,0.60056,0.08008,0.19947,-0.49903],
+    [0.05552,-0.15891,0.17574,-0.90807,-0.07776,0.13503,0.44777,0.6479,0.03244,-0.22054,0.40773,-0.06098,-1.04483,-0.52178,0.67939],
+    [1.7348,0.10375,0.01096,-0.08019,-0.01254,-0.12355,-0.33161,0.02735,-0.14397,0.15702,-0.11418,-0.015,0.03543,0.00804,-1.18326],
+    [1.47802,0.54531,-0.85148,-0.41453,0.61667,0.38933,-0.39623,-0.41144,-0.02825,-0.24092,-0.90251,-0.31099,0.65883,0.29533,0.51582],
+    [-0.09232,0.30392,-0.40195,1.30885,0.38147,0.0884,-0.59103,0.71673,0.1271,-0.04083,-0.12093,0.21226,-0.49486,0.21878,0.36795],
+    [0.56553,0.54701,-0.12428,-0.6335,0.80392,0.10861,-0.50003,-0.40004,0.19436,0.00044,-0.67526,0.05537,-0.2847,0.41192,-0.77375],
+    [0.48075,-0.80706,-0.17209,0.76593,-0.12357,-0.35649,-0.00076,-0.38759,0.23388,-0.14754,-0.10085,-0.28703,-1.66684,-1.86845,0.38484],
+    [0.85987,-0.75232,0.42572,0.28602,0.30002,-0.14775,-0.18746,0.45229,0.17272,0.11478,-0.39423,0.42529,-0.06068,1.30061,0.40245],
+    [-0.21688,0.41316,0.02379,-0.07282,-0.08237,-1.11994,0.10974,0.72453,0.46124,0.43183,-0.02956,0.04426,-1.31023,-0.41161,-1.55128],
+    [0.01714,-0.07929,0.01175,0.13124,-0.21368,-1.2355,-0.72737,-0.64872,-0.23117,0.09409,-0.33489,0.13446,-0.81212,1.03541,0.57718],
+    [-0.56443,-0.41645,0.11,-0.09725,0.40264,-0.94298,-0.55097,-0.36731,0.05119,-1.3991,0.18134,0.74609,-0.06488,0.29137,0.86088],
+    [0.18733,-0.20065,-0.20263,0.33494,0.41674,0.14717,-0.47266,-0.55953,-0.20337,-0.27265,0.20194,0.50993,-0.95531,-0.11922,0.62352],
+    [-0.05557,0.01073,0.04281,-0.13044,0.0828,0.0014,0.22979,0.13605,0.22276,-0.10171,-0.19245,0.63984,1.36587,-1.5233,0.03897],
+    [0.4771,0.61264,-0.58871,-0.1038,0.48016,-0.02665,0.04495,-0.36236,0.10057,0.23429,0.01404,-0.27216,-0.86617,-1.95134,0.31998],
+    [-0.28304,-0.4298,0.71651,-0.87366,1.44222,0.41429,-0.29046,-1.29922,0.67973,0.77744,0.87799,-0.39809,-0.15534,-0.66735,-0.60102,-0.19204,0.42171],
+    [-1.20456,-0.70857,-0.22775,-0.42243,1.29782,0.35965,0.10417,-1.05092,0.50671,0.77728,0.79132,-0.59461,1.02824,-0.43762,-1.24205,0.67967,-0.49772],
+    [0.06578,-0.16859,-0.06776,-0.22663,-0.07074,-0.19647,0.11022,-0.11702,-0.05299,-0.28704,-0.10797,-0.08072,-0.17233,-0.03217,0.055,-0.26565,-0.07579],
+    [-1.21203,-1.82105,0.28735,-0.74053,1.07994,0.59352,0.05622,-0.83185,0.45362,0.13986,1.15444,-0.48443,1.39854,-0.31365,-1.90735,-0.34488,-0.02054],
+    [-0.44095,0.109,-1.04589,0.16634,0.17545,0.21968,-0.06667,0.2722,0.66639,0.62974,-2.47388,0.39775,0.11121,0.65183,0.04272,-0.02201,0.54244],
+    [0.60685,0.38031,0.2478,0.65821,-1.3469,0.46675,0.63607,1.17799,-0.3261,0.04494,-0.43583,0.68165,-0.01691,0.32135,0.30281,0.23455,0.01082],
+    [0.48931,0.39804,0.54576,0.45708,-1.243,0.37209,0.62937,0.70737,-0.01967,0.1479,-0.50238,0.56019,-0.16819,0.27211,0.41181,0.36874,-0.08591],
+    [-0.16717,-0.23853,-0.08952,-0.19442,-0.06522,-0.21186,-0.08521,-0.03442,0.01379,-0.26999,-0.18278,0.0415,-0.23081,-0.10619,0.00352,-0.15609,-0.03231],
+    [-1.20969,-1.52839,0.23564,-1.38088,-1.02232,0.57768,0.81577,0.13123,0.02225],
+  ];
+
+  const ratio = (x, y) => Math.min(2, Math.max(-2, .5 * Math.log10((x+1e-10)/(y+1e-10))));
+  class SpeechMask {
+    constructor(size) {
+      this.size = size;
+      const bins = size/2 + 1;
+      this.band = new Uint8Array(bins);
+      this.pitch = new Float32Array(bins);
+      this.current = new Float32Array(bins);
+      this.previous = new Float32Array(bins);
+      this.mask = new Float32Array(bins);
+      this.result = new Float32Array(bins);
+      this.energy = new Float32Array(3);
+      this.past = new Float32Array(3);
+      this.ambient = new Float32Array(3);
+      this.x = new Float32Array(14);
+      this.a = new Float32Array(16);
+      this.b = new Float32Array(8);
+      for (let k=0; k<bins; k++) {
+        const f = k * sampleRate / size;
+        this.band[k] = f < 350 ? 0 : f < 3300 ? 1 : 2;
+        this.pitch[k] = Math.log2(1 + f / 250) / 3 - 1;
+      }
+      this.reset();
+    }
+
+    reset() {
+      this.previous.fill(0);
+      this.past.fill(0);
+      this.mask.fill(1);
+      this.support = this.strong = 0;
+    }
+
+    layer(input, output, first) {
+      for (let j=0; j<output.length; j++) {
+        const row = weights[first+j];
+        let value = row[input.length];
+        for (let i=0; i<input.length; i++) value += input[i]*row[i];
+        output[j] = Math.max(0, value);
+      }
+    }
+
+    predict() {
+      this.layer(this.x, this.a, 0);
+      this.layer(this.a, this.b, 16);
+      const row = weights[24];
+      let y = row[8];
+      for (let i=0; i<8; i++) y += row[i] * this.b[i];
+      return 1 / (1 + Math.exp(-y));
+    }
+
+    apply(real, imag, floor, gain, key, impact, isolated) {
+      const {size, band, current, previous, mask, result, energy, ambient, past, x} = this;
+      energy.fill(0);
+      ambient.fill(0);
+      for (let i=0; i<current.length; i++) {
+        current[i] = real[i]*real[i] + imag[i]*imag[i];
+        energy[band[i]] += current[i];
+        ambient[band[i]] += floor[i];
+      }
+      // Avoid colouring clean input and wait for an actual room estimate.
+      const total = energy[0] + energy[1] + energy[2];
+      if (ambient[0] + ambient[1] + ambient[2] < size * size * 5e-8) {
+        this.support = this.strong = 0;
+        return gain;
+      }
+      // Relative level, spectral shape, three bands against the room and
+      // against the previous frame. Per-bin features occupy the first slots.
+      x[5] = ratio(total, .0001 * size * size);
+      x[6] = ratio(energy[2], total);
+      x[7] = ratio(energy[0], total);
+      for (let j=0; j<3; j++) {
+        x[8+j] = ratio(energy[j], ambient[j]);
+        x[11+j] = ratio(energy[j], past[j]);
+        past[j] = energy[j];
+      }
+      const end = Math.min(current.length - 3, Math.ceil(11250 * size / sampleRate));
+      let harmonics = 0;
+      for (let i=0; i<end; i++) {
+        const near = (current[Math.max(0,i-3)] + current[Math.max(0,i-2)] + current[i+2] + current[i+3]) / 4;
+        x[0] = this.pitch[i];
+        x[1] = ratio(current[i], floor[i]);
+        x[2] = ratio(current[i], previous[i]);
+        x[3] = ratio(current[i], near);
+        x[4] = ratio(current[i], total / size);
+        const target = .18 + .82 * this.predict();
+        mask[i] += (target - mask[i]) * (target > mask[i] ? .95 : .7);
+        if (mask[i] > .74 && current[i] > Math.max(3*floor[i], size*size*5e-9)) harmonics++;
+      }
+      this.support = harmonics >= 10 ? this.support + 1 : 0;
+      this.strong = harmonics >= 28 && energy[1] > energy[0] && energy[2] > total * .007 &&
+        total > 7*(ambient[0]+ambient[1]+ambient[2]);
+      this.current = previous;
+      this.previous = current;
+      // Smooth neighbouring bins and leave some air above the trained range.
+      mask.fill(Math.max(.45, mask[end-1]), end);
+      for (let i=0; i<mask.length; i++) {
+        const factor = .6*mask[i] + .2*(mask[Math.max(i-1,0)] + mask[Math.min(i+1, mask.length-1)]);
+        const keep = Math.min(1, factor * (i * sampleRate / size > 3000 ? 1.5 : 1.28));
+        // Never undo the rumble or isolated key protections. Elsewhere,
+        // ease the spectral cut where the model sees strong speech.
+        const recover = i * sampleRate / size < 140 || key || (impact && (isolated || this.support < 2))
+          ? 0 : Math.max(0, factor - .55);
+        result[i] = gain[i] * keep + (1 - gain[i]) * recover;
+      }
+      return result;
+    }
+  }
+
   // Half-overlapping sine windows sum to unity after analysis and synthesis.
   // Reuse every array, including the FFT plan, on the audio thread.
   class NoiseFilter {
@@ -167,7 +352,8 @@ if (typeof registerProcessor === 'function') {
     }
 
     process(learn) {
-      const {size, position, input, output, real, imag, floor, power, gain} = this;
+      const {size, position, input, output, real, imag, floor, power} = this;
+      let gain = this.gain;
       if (this.hits && currentTime - this.lastKey > 12) {
         this.hits = 0;
         this.keys.fill(0);
@@ -183,6 +369,7 @@ if (typeof registerProcessor === 'function') {
         real[i] = value;
       }
       if (energy < 1e-13) {
+        this.neural?.reset();
         power.fill(0);
         this.reference.fill(0);
         this.impact = Math.max(0, this.impact - size / 2);
@@ -227,6 +414,9 @@ if (typeof registerProcessor === 'function') {
         gain[0] *= .1;
         gain[1] *= .28;
       }
+      if (this.neural) {
+        gain = this.neural.apply(real, imag, floor, gain, key, impact, this.isolated);
+      }
       // Real input has mirrored frequency bins. Smooth each pair just once.
       // DC and Nyquist have no imaginary component and only one neighbour.
       const half = size/2;
@@ -262,6 +452,7 @@ if (typeof registerProcessor === 'function') {
       this.delay = new Float32Array(Math.round(sampleRate * 0.04));
       this.smoothed = new Float32Array(this.delay.length);
       this.filter = new NoiseFilter();
+      this.tone = new ToneFilter();
       this.mains = new Mains();
       this.slopes = new Float32Array(Math.max(2,Math.round(sampleRate*.016/128)));
       this.attack = 1 - Math.exp(-1 / (sampleRate * 0.003));
@@ -270,6 +461,12 @@ if (typeof registerProcessor === 'function') {
       this.frame = new Float32Array(128);
       this.count = 0;
       const configure = data => {
+        if (data.neural && data.noise) {
+          this.filter.neural ??= new SpeechMask(this.filter.size);
+          if (data.reset) this.filter.neural.reset();
+        } else this.filter.neural = null;
+        if (data.reset || data.tone !== this.params?.tone) this.tone.reset(data.tone);
+        this.colour = data.tone === 'warm' || data.tone === 'clear';
         if (data.reset) {
           this.delay.fill(0);
           this.smoothed.fill(0);
@@ -279,6 +476,7 @@ if (typeof registerProcessor === 'function') {
           this.slopes.fill(0);
           this.motion = this.slopeIndex = 0;
           this.position = this.hold = this.volume = this.power = 0;
+          this.grace = 0;
           this.count = this.energy = this.speakingUntil = 0;
           this.written = 0;
           this.last = this.high = this.candidate = this.burst = this.duration = 0;
@@ -420,6 +618,7 @@ if (typeof registerProcessor === 'function') {
       // A confirmed strike must not mask the quieter key-up a moment later.
       if (period || isolated) this.high = Math.min(this.high, Math.max(this.beforeClick, high));
       if (isolated || period) {
+        this.filter.isolated = isolated;
         this.filter.impact = sampleRate * (period ? .057 : .048);
         this.peak = db(previous);
       }
@@ -542,7 +741,8 @@ if (typeof registerProcessor === 'function') {
           if (this.voiced && this.motion > 0 && signal > this.floor + 5) this.protect = sampleRate * .135;
           if (!this.voiced && !this.burst && !this.ringing && !consonant) {
             const floor = Math.max(-70, Math.min(-16, raw));
-            const rise = this.protect ? .015 : .25;
+            const speech = this.filter.neural?.support >= 2 && currentTime < this.grace;
+            const rise = this.protect ? .015 : speech ? .04 : .25;
             this.floor += (floor - this.floor) * (floor > this.floor ? rise : .1);
           }
         }
@@ -607,6 +807,16 @@ if (typeof registerProcessor === 'function') {
         const typing = p.calibrate && this.voicedFrames >= 2 && this.filter.hits >= 3 &&
           currentTime - this.filter.lastKey < 1;
         this.hold = Math.max(this.hold, sampleRate * (onset ? .09 : typing ? .36 : .24));
+        // A confirmed phrase gives the model a short window to bridge a
+        // missed syllable. Outside it require both spectral and input evidence.
+        if (this.voicedFrames >= 2 && p.calibrate) this.grace = currentTime + .45;
+      } else if (p.calibrate && this.filter.neural?.support >= 2 && !this.ringing &&
+                 this.filter.hits >= 3 && this.filter.keyAge > sampleRate*.01 && this.motion > 0) {
+        const onset = this.filter.neural.strong && !this.filter.impact && raw > Math.max(this.floor + 3, signal - 6);
+        // The spectrum precedes a fresh impact in the lookahead buffer.
+        if (onset || (!this.burst && currentTime < this.grace)) {
+          this.hold = Math.max(this.hold, sampleRate * .085);
+        }
       }
       const gate = !p.automatic || this.hold > 0;
       const open = !p.testing && gate;
@@ -629,6 +839,7 @@ if (typeof registerProcessor === 'function') {
           this.position = (this.position + 1) % this.delay.length;
         }
         if (p.noise) value = this.filter.sample(value, !this.freeze);
+        if (this.colour) value = this.tone.sample(value);
         this.volume += (target - this.volume) * rate;
         const magnitude = Math.abs(frame[i] = value * this.volume);
         if (magnitude > .9) {
@@ -708,6 +919,7 @@ export function checkLevel(clip, rate, hot, settings) {
 
 const defaults = {
   mode:'voice', threshold:-45, gain:100, noise:true, echo:true, agc:false,
+  neural:false, tone:'natural',
   deviceId:'', key:'F8', global:false, calibrate:false,
 };
 const hardware = ['deviceId','noise','echo','agc'];
@@ -721,10 +933,11 @@ const stopTracks = stream => stream?.getTracks().forEach(track => {
 function normalize(current, patch) {
   const next = {...current};
   if (['voice','ptt'].includes(patch?.mode)) next.mode = patch.mode;
+  if (['natural','warm','clear'].includes(patch?.tone)) next.tone = patch.tone;
   for (const [k,min,max] of [['threshold',-70,-15], ['gain',0,200]]) {
     if (Number.isFinite(patch?.[k])) next[k] = Math.min(max, Math.max(min, Math.round(patch[k])));
   }
-  for (const k of ['noise','echo','agc','global','calibrate']) {
+  for (const k of ['noise','neural','echo','agc','global','calibrate']) {
     if (typeof patch?.[k] === 'boolean') next[k] = patch[k];
   }
   if (typeof patch?.deviceId === 'string' && patch.deviceId.length <= 512) next.deviceId = patch.deviceId;
@@ -807,7 +1020,8 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
       enabled, reset, epoch:c.epoch, testing, clip, automatic:settings.mode === 'voice',
       native:held && settings.global && !document.hasFocus(),
       gain, gainDb:20 * Math.log10(gain || 1), threshold:settings.threshold,
-      noise:settings.noise, calibrate:settings.calibrate,
+      noise:settings.noise, neural:settings.noise && settings.neural,
+      tone:settings.tone, calibrate:settings.calibrate,
     }, clip ? [clip.buffer] : []);
   }
 

@@ -34,14 +34,15 @@ async function checkMeter(browser) {
     window.counts={level:0,status:0,writes:0}
     window.db=-100
     const mic={
-      settings:{mode:'voice',key:'F8',gain:100,threshold:-45},speaking:false,devices:async()=>[],press(){},
+      settings:{mode:'voice',key:'F8',gain:100,threshold:-45,noise:true,neural:false,tone:'natural'},
+      speaking:false,devices:async()=>[],press(){},
       async configure(patch) {this.testReport=null;Object.assign(this.settings,patch)},
       get level(){counts.level++;return db},
       get transmitting(){counts.status++;return true},
       testPhase:'',get testing(){return !!this.testPhase},testProgress:0,
       async test(enable){this.testPhase=enable?'recording':''}
     }
-    window.voice={mic,sounds:{volume:75},channelId:null,connecting:false}
+    window.voice={mic,sounds:{volume:75,setVolume(){}},setVolume(){},channelId:null,connecting:false}
     window.ui=audioControls(voice,dialog,(title,html)=>{
       dialog.innerHTML='<header><h2>'+title+'</h2><button class="icon">×</button></header>'+html
       dialog.showModal()
@@ -66,6 +67,24 @@ async function checkMeter(browser) {
   assert.ok(await fits(),'Настройки не помещаются на экране 1280 × 720')
   assert.deepEqual(await page.locator('[data-mode]').evaluateAll(list=>list.map(b=>b.dataset.mode)),['voice','ptt'])
   const click=id=>page.evaluate(id=>document.querySelector(id).click(),id)
+  assert.equal(await page.inputValue('#micTone'),'natural')
+  assert.equal(await page.textContent('#neuralHint'),'На этом ПК')
+  await click('#micNeural')
+  assert.ok(await page.isChecked('#micNeural'))
+  await click('#micNoise')
+  assert.ok(await page.isDisabled('#micNeural'))
+  assert.equal(await page.isChecked('#micNeural'),false)
+  assert.ok(await page.evaluate(()=>voice.mic.settings.neural))
+  await page.selectOption('#micTone','warm')
+  assert.equal(await page.evaluate(()=>voice.mic.settings.tone),'warm')
+  await click('#micNoise')
+  assert.ok(await page.isChecked('#micNeural'))
+  await click('#micReset')
+  assert.equal(await page.isChecked('#micNeural'),false)
+  assert.equal(await page.inputValue('#micTone'),'natural')
+  await click('[data-mode=ptt]')
+  assert.ok(await fits(),'Настройки рации не помещаются на экране 1280 × 720')
+  await click('[data-mode=voice]')
   await click('#micCalibrate')
   for (const id of ['#micGain','#micThreshold','#micAgc']) assert.equal(await page.isVisible(id),false)
   await page.evaluate(()=>{voice.mic.calibration={gain:4,threshold:-41};ui.sync()})
@@ -74,6 +93,9 @@ async function checkMeter(browser) {
   assert.equal(await page.textContent('#autoHint'),'Усиление +4 дБ')
   assert.equal(await page.isVisible('#micKey'),true)
   await page.setViewportSize({width:340,height:360})
+  await page.selectOption('#micTone','clear')
+  assert.equal(await page.evaluate(()=>voice.mic.settings.tone),'clear')
+  assert.ok(await page.locator('#micTone').evaluate(el=>el.clientWidth>=el.scrollWidth))
   const capture=()=>page.locator('#micKey').evaluate(button=>{button.focus();button.click()})
   await capture()
   assert.ok(await page.locator('#dialog').evaluate(el=>el.clientWidth>=el.scrollWidth),'Горизонтальная прокрутка на узком экране')
@@ -131,6 +153,7 @@ async function checkMeter(browser) {
   await page.evaluate(()=>{voice.muted=true;window.db=-100;ui.sync()})
   assert.deepEqual(await measure(),idle)
   await page.evaluate(()=>{document.querySelector('#micTest').click();window.db=-27})
+  for (const id of ['#micNeural','#micTone']) assert.ok(await page.isDisabled(id))
   await page.evaluate(()=>{voice.mic.switching=true;ui.sync()})
   assert.ok(await page.isEnabled('#micTest'),'Во время подключения должна работать отмена пробы')
   await page.evaluate(()=>{voice.mic.switching=false;ui.sync()})
@@ -183,9 +206,9 @@ async function checkMeter(browser) {
 }
 
 // Настоящий процессор в OfflineAudioContext. Никаких записей, разрешений или устройств.
-async function checkFilter(browser,rate) {
+async function checkFilter(browser,rate,neural=false) {
   const page=await fixture(browser,'<p>Аудиотест</p>')
-  const result=await page.evaluate(async rate => {
+  const result=await page.evaluate(async ({rate,neural}) => {
     const url=URL.createObjectURL(await (await fetch('/mic.js')).blob())
     const length=rate*3
     let ms=0, rendered=0
@@ -194,7 +217,7 @@ async function checkFilter(browser,rate) {
       await ctx.audioWorklet.addModule(url)
       // Offline rendering can finish before port messages arrive.
       const source=ctx.createBufferSource(), node=new AudioWorkletNode(ctx,'mortcord-mic',{
-        processorOptions:{reset:true,enabled:true,automatic,gain:1,gainDb:0,threshold:-45,noise,calibrate},
+        processorOptions:{reset:true,enabled:true,automatic,gain:1,gainDb:0,threshold:-45,noise,calibrate,neural},
       })
       let processorError
       node.onprocessorerror = e => { processorError = e.message || 'Ошибка AudioWorklet' }
@@ -496,8 +519,8 @@ async function checkFilter(browser,rate) {
       withKeys:common/Math.sqrt(hissPower*mixPower||1),
       nextWord:rms(words,1.62,1.64),afterWords:rms(words,2.4,2.85),
     }
-  },rate)
-  console.log('RMS',rate,Object.fromEntries(Object.entries(result).map(([k,v])=>[k,+v.toFixed(5)])))
+  },{rate,neural})
+  console.log(neural?'Neural RMS':'RMS',rate,Object.fromEntries(Object.entries(result).map(([k,v])=>[k,+v.toFixed(5)])))
   assert.ok(result.clicks>.005 && result.residual<.00001,'Щелчки открыли микрофон')
   assert.ok(result.lowStart>.8 && result.lowBody>.94,'Паузы между импульсами низкого голоса закрыли микрофон')
   assert.ok(result.rapidKeys<.00005,'Хвост предыдущего нажатия пропускает клавиши')
@@ -535,6 +558,7 @@ async function checkFilter(browser,rate) {
   assert.ok(result.answerGap<.00005 && Math.abs(result.repeat/result.repeatEnd-1)<.06,
     'Автонастройка подняла щелчки в паузе или повторную громкую фразу')
   await page.close()
+  return result
 }
 
 async function checkInputClipping(browser) {
@@ -588,12 +612,19 @@ async function main() {
   })
   try {
     if (process.argv.includes('--dsp')) {
-      for (const rate of [44100,48000]) await checkFilter(browser,rate)
+      for (const rate of [44100,48000]) await checkFilter(browser,rate,process.argv.includes('--neural'))
       return
     }
     await checkMeter(browser)
     await checkInputClipping(browser)
-    for (const rate of [44100,48000]) await checkFilter(browser,rate)
+    for (const rate of [44100,48000]) {
+      const standard=await checkFilter(browser,rate)
+      const neural=await checkFilter(browser,rate,true)
+      assert.ok(neural.held<standard.held*.6 && neural.tapping<standard.tapping*.6,
+        'В режиме рации нейрофильтр должен уменьшать шум вентилятора и повторных нажатий')
+      assert.ok(neural.retained>standard.retained*.94 && neural.hissMatch>.98,
+        'Нейрофильтр слишком сильно подавляет шипящие')
+    }
     const page=await fixture(browser,'<button>Test</button>')
     await page.click('button')
     await page.evaluate(async () => {
@@ -625,7 +656,14 @@ async function main() {
         return out.stream
       }
       const create = () => createMic('test.', () => false, message => { throw new Error(message) })
-      localStorage.setItem('test.mic',JSON.stringify({mode:'open'}))
+      const post=MessagePort.prototype.postMessage
+      MessagePort.prototype.postMessage=function(data,...args) {
+        if (typeof data?.gainDb==='number') {
+          window.micConfig={neural:data.neural,tone:data.tone,testing:data.testing,reset:data.reset}
+        }
+        return post.call(this,data,...args)
+      }
+      localStorage.setItem('test.mic',JSON.stringify({mode:'open',neural:'yes',tone:'unknown'}))
       const ctl = create()
       Object.assign(window,{ctl, mic:ctl.mic, context, create, gain})
       await ctl.mic.test(true)
@@ -634,6 +672,7 @@ async function main() {
       throw new Error(predicate.toString()+' — '+error.message)
     })
     assert.equal(await page.evaluate(()=>mic.settings.mode),'voice')
+    assert.deepEqual(await page.evaluate(()=>micConfig),{neural:false,tone:'natural',testing:true,reset:true})
     await wait(() => mic.testing && mic.level > -30 && !mic.transmitting && !mic.speaking)
     await wait(() => mic.testPhase==='playing' && raw.readyState==='ended')
     assert.ok(await page.evaluate(() => playbacks[0].duration===3 && playbacks[0].peak>0.05 && playbacks[0].peak<0.06))
@@ -653,6 +692,21 @@ async function main() {
       ctl.allow(true)
     })
     await wait(() => mic.transmitting && mic.speaking && amplitude() > 0.08)
+    const changed=await page.evaluate(async()=>{
+      const original=raw
+      await mic.configure({neural:true,tone:'warm'})
+      const live=micConfig, saved=create().mic.settings
+      await mic.test(true)
+      const preview=micConfig, privateTest=!sent.enabled
+      await mic.test(false)
+      await mic.configure({neural:false,tone:'natural'})
+      return {live,preview,privateTest,same:raw===original,neural:saved.neural,tone:saved.tone}
+    })
+    assert.deepEqual(changed,{
+      live:{neural:true,tone:'warm',testing:false,reset:false},
+      preview:{neural:true,tone:'warm',testing:true,reset:true},
+      privateTest:true,same:true,neural:true,tone:'warm'
+    })
     await page.evaluate(() => mic.configure({threshold:-15}))
     await wait(() => !mic.transmitting && !mic.speaking && amplitude() < 0.001)
     await page.evaluate(() => mic.test(true))
@@ -740,10 +794,11 @@ async function main() {
     // device-level adjustment, never a suggestion to raise Mortcord's gain.
     await page.evaluate(async()=>{
       ctl.allow(false)
-      await mic.configure({mode:'ptt',gain:1,noise:false,agc:false})
+      await mic.configure({mode:'ptt',gain:1,noise:false,agc:false,neural:true,tone:'clear'})
       gain.gain.value=1.6
       await mic.test(true)
     })
+    assert.ok(await page.evaluate(()=>mic.settings.neural && !micConfig.neural && micConfig.tone==='clear'))
     await wait(()=>mic.testPhase==='playing' && !raw.enabled && !sent.enabled)
     await wait(()=>!mic.testing)
     assert.ok(await page.evaluate(()=>!mic.testReport && mic.testWarning.includes('Windows') &&
