@@ -19,6 +19,8 @@
 #micPanel .mic-modes button {gap:7px;min-height:34px}
 #micPanel .mic-modes [aria-pressed=true] {background:var(--panel);box-shadow:0 1px 5px #0001}
 #micPanel #pttOptions {margin-top:10px}
+#micPanel #micKey[aria-pressed=true] {background:var(--active);color:var(--accent)}
+#micPanel #micError {overflow-wrap:anywhere}
 #micPanel .mic-toggle {gap:6px;min-height:32px}
 #micPanel .mic-toggle input {flex:none}
 #micPanel .mic-calibration {margin:14px 0 10px;font-weight:600}
@@ -44,4 +46,6 @@
   #micPanel .mic-monitor {gap:8px}
   #micPanel #micTest {padding:0 8px;min-width:0}
   #micPanel .mic-readout div {align-items:end}
+  #micPanel .mic-key {gap:6px;flex-wrap:wrap}
+  #micPanel #micKey {white-space:nowrap}
 }

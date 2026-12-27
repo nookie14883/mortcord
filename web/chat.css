@@ -1,5 +1,11 @@
 /* Действия над репликой */
-.copy:has(.message-tools) {padding-right:70px}
+.message .copy {padding-right:0}
+.copy:has(.message-tools) {--tools-space:70px}
+.copy:has(.reactions) {--tools-space:37px}
+.message.grouped .copy,.copy>.meta {padding-right:var(--tools-space,0)}
+.copy:has(.message-tools)>.meta {min-height:23px}
+#latest.unread {width:auto;padding-inline:12px 9px;border-radius:20px;gap:6px}
+#latest.unread::before {content:"Новые";font-weight:600;font-size:13px}
 .message-tools {
   display:flex;gap:3px;position:absolute;top:0;right:0;opacity:0;
   pointer-events:none;transition:opacity .13s;

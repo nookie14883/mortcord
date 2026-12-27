@@ -94,10 +94,12 @@ export function management({context,dialog,modal,api,refresh,notify,escape,actio
     origin=null
   }
   function open(e) {
+    // Windows may fire a second contextmenu on the focused row at keyup.
+    if(menu.contains(e.target)) return e.preventDefault()
     close()
     const {state,server,rights,users,voice}=context()
     if(!server || dialog.open || e.target.closest('input,textarea,select')) return
-    const node=e.target.closest('#call [data-action=deafen]')||e.target.closest('.channel-line')?.querySelector('.channel')||
+    const node=e.target.closest(':is(#call,#quickCall) [data-action=deafen]')||e.target.closest('.channel-line')?.querySelector('.channel')||
       e.target.closest('.server-tile,.cover,.channel,.group-head,.listener,[data-action=member],.message .avatar,#channels,#servers,#profile')
     if(!node) return
     const id=Number(node.dataset.id||node.dataset.userId)
@@ -164,10 +166,13 @@ export function management({context,dialog,modal,api,refresh,notify,escape,actio
     }
     if(!rows) return
     e.preventDefault()
-    origin=node
+    // The trigger can be a nested gear or fold button, not the row itself.
+    origin=e.target.closest('button')||node
     menu.dataset.server=sid
+    menu.setAttribute('aria-label',heading||'Mortcord')
     menu.innerHTML=(heading?`<strong class="cut">${escape(heading)}</strong>`:'')+rows
     menu.hidden=false
+    menu.scrollTop=0
     const box=node.getBoundingClientRect()
     const [x,y]=e.clientX||e.clientY?[e.clientX,e.clientY]:[box.x,box.bottom]
     menu.style.left=Math.max(6,Math.min(x,innerWidth-menu.offsetWidth-8))+'px'
@@ -175,8 +180,13 @@ export function management({context,dialog,modal,api,refresh,notify,escape,actio
     menu.querySelector('input,button[data-action]')?.focus({preventScroll:true})
   }
   document.addEventListener('contextmenu',open)
+  document.addEventListener('keydown',e=>{
+    if(e.defaultPrevented || e.repeat || e.altKey || e.ctrlKey || e.metaKey || !menu.hidden) return
+    if(e.key==='ContextMenu' || (e.shiftKey && e.key==='F10')) open(e)
+  })
   document.addEventListener('pointerdown',e=>{if(!menu.contains(e.target))close()},true)
-  window.addEventListener('resize',()=>close())
+  document.addEventListener('focusin',e=>{if(!menu.hidden && !menu.contains(e.target))close()})
+  window.addEventListener('resize',()=>close(true))
   window.addEventListener('blur',()=>close())
   function changeVolume(input,save) {
     const level=input.valueAsNumber, id=Number(input.dataset.id)
@@ -222,7 +232,8 @@ export function management({context,dialog,modal,api,refresh,notify,escape,actio
     }
     const sid=Number(menu.dataset.server)
     if(button?.dataset.action==='quickRole') button.origin=origin
-    close()
+    // A native dialog remembers the element focused on open.
+    close(true)
     if(!button || !context().state.servers.some(s=>s.id===sid))return
     if(sid!==context().server?.id && button.dataset.action!=='readServer') select(sid)
     action(button).catch(err=>notify(err.message))
@@ -299,9 +310,10 @@ export function management({context,dialog,modal,api,refresh,notify,escape,actio
       else select.focus()
     }
     picker.onclick=()=>toggle(panel.hidden)
-    input.onkeydown=e=>{
-      if(e.key==='Escape') { e.preventDefault();toggle(false) }
-      if(e.key==='Enter'&&!e.isComposing) { e.preventDefault();add.click() }
+    panel.onkeydown=e=>{
+      if(e.isComposing) return
+      if(e.key==='Escape') { e.preventDefault();e.stopPropagation();toggle(false) }
+      if(e.target===input && e.key==='Enter') { e.preventDefault();add.click() }
     }
     add.onclick=async ()=>{
       const name=input.value.trim()

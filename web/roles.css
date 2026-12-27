@@ -18,6 +18,9 @@ button.listener>svg {margin-left:auto}
 .role-list p.role-hint {margin:14px 0 0;font-size:13px;color:var(--muted)}
 .role-back {margin:-8px 0 15px;color:var(--accent);font-size:13px;font-weight:600;padding:4px 6px 4px 0}
 #dialog:has(.permissions) {width:min(528px,94vw);padding:19px}
+#dialog[open]:has(.role-fields),#edit[data-type=roleSave] {display:flex;flex-direction:column;min-height:0}
+#edit .role-fields {overflow:auto;padding:5px;margin:-5px;scroll-padding-block:8px}
+#edit[data-type=roleSave]>.primary {flex:none}
 .role-presets {display:flex;gap:4px;border-radius:12px;padding:4px;background:var(--field);margin-top:19px}
 .role-presets button {border-radius:9px;min-height:32px;flex:1;font-size:13px;font-weight:600;color:var(--muted)}
 .role-presets button:is(:hover,[aria-pressed=true]) {background:var(--panel);color:var(--accent)}

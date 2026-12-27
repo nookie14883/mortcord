@@ -157,6 +157,11 @@ export function chatControls({context,draft,feed,escape,notify,api,refresh,syncD
       e.stopPropagation()
       closePicker()
       feed.focus({preventScroll:true})
+    } else if(e.key==='ArrowLeft' || e.key==='ArrowRight') {
+      e.preventDefault()
+      const buttons=[...picker.querySelectorAll('button')]
+      const delta=e.key==='ArrowLeft'?-1:1
+      buttons[(buttons.indexOf(e.target)+delta+buttons.length)%buttons.length].focus({preventScroll:true})
     }
   })
   picker.addEventListener('click',closePicker)

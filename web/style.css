@@ -45,7 +45,7 @@ h2,strong,.meta button {font-family:var(--display);font-weight:700}
 .row {justify-content:flex-start;gap:11px;width:100%;text-align:left;min-height:40px;padding:7px 12px;font-weight:500;color:var(--soft)}
 #app {display:grid;grid-template-columns:var(--nav) var(--side) minmax(0,1fr) var(--people);height:100dvh;overflow:hidden}
 #app>* {min-width:0;min-height:0}
-#veil,.mobile-call,#top [data-action=menu],#top [data-action=theme] {display:none}
+#veil,#quickCall,#top [data-action=menu],#top [data-action=theme] {display:none}
 #servers,#sidebar,main,#people {display:flex;flex-direction:column}
 #servers {align-items:center;gap:14px;background:var(--rail);padding:19px 0;overflow:auto;scrollbar-width:none}
 .mark {width:38px;height:38px;flex:none}
@@ -135,7 +135,7 @@ h3 span {margin-left:4px;font-variant-numeric:tabular-nums}
 .topic,.tools,.find,.people-title {display:flex;align-items:center;gap:10px}
 .topic {font-size:19px;min-width:0}
 .topic svg {color:var(--muted)}
-.tools {gap:14px}
+.tools {gap:14px;flex:none}
 .find {color:var(--muted);background:var(--panel);font-size:13px;height:36px;padding:0 10px;width:112px;border:1px solid var(--line);border-radius:10px}
 kbd {font:11px var(--body);border:1px solid var(--line);padding:1px 5px;border-radius:4px;margin-left:auto}
 .people-toggle {color:var(--accent)}
@@ -145,7 +145,13 @@ kbd {font:11px var(--body);border:1px solid var(--line);padding:1px 5px;border-r
 #search input[type=search] {background:none;border:0;padding:6px 0;flex:1;outline:none}
 #search:focus-within {border-color:var(--accent)}
 #search input::-webkit-search-cancel-button {display:none}
-#app:has(#search:not([hidden])) .find {visibility:hidden}
+#top:has(+ #search:not([hidden])) .find {display:none}
+#searchSteps {display:flex;gap:2px}
+#searchSteps button {width:29px;height:30px;border-radius:8px}
+#searchSteps button:first-child svg {rotate:180deg}
+#searchSteps button:hover {color:var(--accent);background:var(--active)}
+#search .icon[data-action=search] {width:31px;height:32px}
+#search #results {flex:none}
 #results,#remaining {font-size:12px;font-variant-numeric:tabular-nums;color:var(--muted);white-space:nowrap}
 mark {border-radius:3px;color:var(--fg);background:color-mix(in srgb,var(--accent) 35%,transparent)}
 #feed {flex:1;overflow:auto;overscroll-behavior:contain}
@@ -165,6 +171,20 @@ mark {border-radius:3px;color:var(--fg);background:color-mix(in srgb,var(--accen
 .meta button {color:var(--soft);font-size:15.5px;text-align:left;overflow-wrap:anywhere}
 .own .meta button {color:var(--accent)}
 .meta button:hover {text-decoration:underline;background:none}
+.message[data-hit] {isolation:isolate}
+.message[data-hit]::before {
+  content:"";position:absolute;grid-row:1/2;inset:-5px -9px;
+  background:var(--tint);box-shadow:inset 3px 0 var(--accent);
+  border-radius:9px;z-index:-1;pointer-events:none;
+}
+.message[data-hit]:has(.day)::before {grid-row:2/3}
+.message[data-hit] mark {background:var(--accent);color:var(--accent-ink)}
+.meta .hit-jump {
+  margin-left:auto;flex:none;gap:2px;align-self:center;white-space:nowrap;
+  padding:3px 6px;font:600 12px/1.35 var(--body);border-radius:7px;color:var(--accent);
+}
+.meta .hit-jump:hover {background:var(--active);text-decoration:none}
+.meta:has(.hit-jump) [data-action=member] {display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 time {font-variant-numeric:tabular-nums;color:var(--muted);font-size:12px}
 .text {margin-top:3px;white-space:pre-wrap;overflow-wrap:anywhere;font-size:15.5px;color:var(--fg);line-height:1.46}
 .file-card {margin-top:7px;max-width:100%;width:320px;padding:12px;gap:12px;text-align:left;background:var(--panel);border:1px solid var(--line);color:var(--accent)}
@@ -337,7 +357,14 @@ dialog input:not([type=checkbox],[type=radio],[type=range]):focus {background:va
   #top {gap:7px;padding:0 8px}
   .tools {gap:1px;margin-left:auto}
   .topic {font-size:17px;gap:5px}
-  #top [data-action=menu],#top [data-action=theme],.mobile-call {display:flex}
+  #top [data-action=menu],#top [data-action=theme] {display:flex}
+  #quickCall:not(:empty) {display:flex;gap:2px;margin-right:5px;padding:3px;border-radius:13px;background:var(--panel)}
+  #quickCall:not(:empty)~[data-action=theme] {display:none}
+  #quickCall .icon {width:30px;height:30px;color:var(--fg);border-radius:10px}
+  #quickCall .off {background:color-mix(in srgb,var(--danger) 14%,transparent);color:var(--danger)}
+  #quickCall .end {color:var(--danger-ink)}
+  #search {gap:6px;padding-inline:12px}
+  .meta:has(.hit-jump) {gap:6px}
   .find {padding:0 8px;background:none;border:0}
   .find span {display:none}
   .find svg {width:19px;height:19px}
@@ -361,9 +388,18 @@ dialog input:not([type=checkbox],[type=radio],[type=range]):focus {background:va
   .channel {min-height:35px}
   .cover {height:78px}
 }
-@media(max-height:480px) {
+@media(max-height:550px) {
   #sidebar {overflow:auto}
-  #channels {min-height:110px}
+  #sidebar .brand-row {height:44px}
+  #sidebar .brand-row .brand {font-size:20px}
+  #sidebar .cover {height:48px;padding:9px 12px;font-size:15px}
+  #sidebar .cover span {-webkit-line-clamp:1}
+  #sidebar #profile {padding-block:3px}
+  #sidebar #call:not(:empty) {padding:5px 12px 7px}
+  #sidebar #call .transmission {margin:1px 0}
+  #channels {min-height:68px}
+  #channels .group {margin-top:7px}
+  #composer textarea {max-height:18dvh}
   #servers {gap:8px;padding:10px 0}
   .server-list {max-height:calc(100% - 225px)}
 }

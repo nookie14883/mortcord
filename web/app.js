@@ -15,6 +15,7 @@ import {chatControls,unpack,reactionOptions} from './replies.js'
 import {mentionControls,readReceipts} from './mentions.js'
 import {createDrafts} from './drafts.js'
 import {channelSwitcher} from './switcher.js'
+import {messageSearch} from './search.js'
 import {access,roleControls,roleName} from './roles.js'
 
 const $ = s => document.querySelector(s)
@@ -35,7 +36,8 @@ const audio=audioControls(voice,dialog,modal,notify)
 const feed = $('#feed')
 const draft = $('#composer textarea')
 const search = $('#search input')
-const timeline=createTimeline({feed,latest:$('#latest'),results:$('#results'),escape,avatar,btn,paintAvatars,network,endpoint:()=>client.api})
+const onResults=messageSearch(search,feed,showResult)
+const timeline=createTimeline({feed,latest:$('#latest'),onResults,escape,avatar,btn,paintAvatars,network,endpoint:()=>client.api})
 const emojiButton=$('#composer [data-action=emoji]')
 const sendButton=$('#composer .send')
 const remaining=$('#remaining')
@@ -204,8 +206,18 @@ function paintAvatars(root) {
 const initial=name=>escape(Array.from(name)[0].toUpperCase())
 const serverImage=img=>img?`<img alt="" src="data:image/jpeg;base64,${escape(img)}">`:''
 const title = (name, count) => `<h3>${name} <span>${count}</span></h3>`
-const mobile = () => matchMedia('(max-width: 760px)').matches
-const peoplePanel = () => matchMedia('(max-width: 1070px)').matches
+const narrowWindow=matchMedia('(max-width: 760px)')
+const overlayMembers=matchMedia('(max-width: 1070px)')
+const mobile=()=>narrowWindow.matches
+const peoplePanel=()=>overlayMembers.matches
+$('#app').classList.toggle('members-hidden',localStorage.getItem(storage+'hideMembers')==='1')
+
+function syncPanels() {
+  const app=$('#app')
+  const open=peoplePanel()?app.classList.contains('members-open'):!app.classList.contains('members-hidden')
+  $('#top .people-toggle')?.setAttribute('aria-expanded',String(open))
+  $('#top [data-action=menu]')?.setAttribute('aria-expanded',String(app.classList.contains('nav-open')))
+}
 
 // Keep keyboard focus in the visible pane while a narrow window shows a drawer.
 function drawer(name='') {
@@ -219,9 +231,14 @@ function drawer(name='') {
   $('main').inert=nav||people
   $('#servers').inert=$('#sidebar').inert=people
   $('#people').inert=nav
-  const focus=nav?'.channel.selected':people?'#people [data-action=dismiss]':
+  syncPanels()
+  const focus=nav?'.channel.selected[data-action=open]':people?'#people [data-action=dismiss]':
     wasNav?'#top [data-action=menu]':'#top [data-action=people]'
-  $(focus)?.focus({preventScroll:true})
+  const target=$(focus) || (nav && $('#server .cover'))
+  if(target) {
+    target.focus({preventScroll:true})
+    if(nav) target.scrollIntoView({block:'nearest'})
+  }
   mentions.check()
 }
 
@@ -297,6 +314,13 @@ function renderCall() {
   }
   const back=room && !voice.connecting && origin.id!==server?.id
   const title=back?`Вернуться к звонку · ${escape(origin.name)}`:''
+  const muted=voice.muted||voice.deafened
+  const mic=voice.serverMuted?`<button class="icon off" disabled title="Микрофон отключён на сервере" aria-label="Микрофон отключён на сервере">${icon('muted')}</button>`:
+    voice.mic.missing?btn('reconnectMic','muted','Переподключить микрофон','','off'):
+    btn('mute',muted?'muted':'mic',muted?'Включить микрофон':'Отключить микрофон','',muted?'off':'')
+  const phones=btn('deafen',voice.deafened?'deaf':'headphones',(voice.deafened?'Включить звук':'Отключить звук')+' · ПКМ для громкости','',voice.deafened?'off':'')
+  if($('#quickCall')) put('#quickCall',mobile() && active?
+    (room?mic+phones:'')+btn('leave','phone','Отключиться от голоса','','end'):'')
   put('#call',active?`<div class="call-name">${icon('volume',18)}${back?
     `<button data-action="returnCall" title="${title}" aria-label="${title}"><strong class="cut">${escape(room.name)}</strong>${icon('right',15)}</button>`:
     `<strong class="cut">${voice.connecting?'Подключение…':escape(room.name)}</strong>`}
@@ -306,10 +330,7 @@ function renderCall() {
       voice.route?`<span class="relay-status" role="status">${escape(voice.route)}</span>`:''}
     ${room && !voice.deafened && !voice.volume(0)?`<button class="restore-voices" data-action="restoreVoices">${icon('volumeOff',15)}Включить голоса</button>`:''}
     ${room?`<div class="transmission" id="transmission"></div><div class="controls">
-    ${voice.serverMuted?`<button class="icon off" disabled title="Микрофон отключён на сервере" aria-label="Микрофон отключён на сервере">${icon('muted')}</button>`:
-      voice.mic.missing?btn('reconnectMic','muted','Переподключить микрофон','','off'):
-      btn('mute',voice.muted||voice.deafened?'muted':'mic',voice.muted||voice.deafened?'Включить микрофон':'Отключить микрофон','',voice.muted||voice.deafened?'off':'')}
-    ${btn('deafen',voice.deafened?'deaf':'headphones',(voice.deafened?'Включить звук':'Отключить звук')+' · ПКМ для громкости','',voice.deafened?'off':'')}
+    ${mic}${phones}
     ${state.voice.video?share('screen','Показать экран','Остановить показ')+share('camera','Включить камеру','Выключить камеру'):''}</div>`:''}`:'')
   audio.sync()
 }
@@ -396,10 +417,11 @@ function renderNav() {
   renderChannels()
   put('#profile',`<button class="row" data-action="profile" title="Настройки профиля">
     ${avatar(state.me,true)}<span class="bio"><strong class="cut">${escape(users.get(state.me).name)}</strong><small>${offline?'Нет связи':statusLabel(users.get(state.me))}</small></span>${icon('settings',19)}</button>${btn('audio','audio','Микрофон и звук')}`)
-  put('#top',`${btn('menu','menu','Каналы и серверы')}<strong class="topic">${icon(channel.private?'lock':'hash',24)}<span class="cut">${escape(channel.name)}</span></strong>
-    <div class="tools">${voice.channelId?btn('leave','phone','Отключиться от голоса','','mobile-call'):''}
-    <button class="find" data-action="search" aria-label="Поиск">${icon('search',17)}<span>Поиск</span></button>
-    ${btn('people','people','Участники','','people-toggle')}${btn('theme','palette','Сменить тему')}</div>`)
+  if(put('#top',`${btn('menu','menu','Каналы и серверы')}<strong class="topic" title="${escape(channel.name)}">${icon(channel.private?'lock':'hash',24)}<span class="cut">${escape(channel.name)}</span></strong>
+    <div class="tools"><div id="quickCall" role="group" aria-label="Управление звонком"></div>
+    <button class="find" data-action="search" aria-label="Поиск" title="Поиск в этом канале">${icon('search',17)}<span>Поиск</span></button>
+    ${btn('people','people','Участники','','people-toggle')}${btn('theme','palette','Сменить тему')}</div>`)) previous.delete('#quickCall')
+  syncPanels()
   renderPeople()
   renderCall()
   cards.decorate()
@@ -501,7 +523,7 @@ function render() {
     channel=server=rights=null
     chat.sync()
     drawer()
-    $('#app').className=''
+    $('#app').classList.remove('members-open','nav-open')
   }
   if(start) {
     if(!onboarding) rememberChats()
@@ -636,12 +658,18 @@ function toggleSearch() {
   $('#search').hidden=!$('#search').hidden
   if($('#search').hidden) {
     search.value=''
-    renderMessages(true)
-    draft.focus()
+    renderMessages()
+    const target=rights.write?draft:feed
+    target.focus({preventScroll:true})
   } else {
     showEmoji(false)
+    mentionInput.close()
     search.focus()
   }
+}
+function showResult(id) {
+  if(!$('#search').hidden) toggleSearch()
+  chat.jump(id)
 }
 // Настройки пользователя и сервера.
 function avatarDialog(personal=false) {
@@ -716,7 +744,11 @@ async function action(button) {
     case 'menu': drawer('menu'); break
     case 'people':
       if(peoplePanel()) drawer('people')
-      else $('#app').classList.toggle('members-hidden')
+      else {
+        const hidden=$('#app').classList.toggle('members-hidden')
+        syncPanels()
+        localStorage.setItem(storage+'hideMembers',hidden?'1':'0')
+      }
       break
     case 'dismiss': drawer(); break
     case 'search': toggleSearch(); break
@@ -853,10 +885,8 @@ async function action(button) {
       break
     case 'reply': chat.select(n); break
     case 'cancelReply': chat.select(null); break
-    case 'jumpReply':
-      if(!$('#search').hidden) toggleSearch()
-      chat.jump(n)
-      break
+    case 'showResult':
+    case 'jumpReply': showResult(n); break
     case 'addReaction':
       modal('Реакция',reactionOptions(n))
       break
@@ -1010,7 +1040,14 @@ document.addEventListener('keydown',e=>{
     return
   }
   if(!server || dialog.open) return
-  if((e.ctrlKey||e.metaKey)&&e.code==='KeyK') {e.preventDefault();drawer();toggleSearch()}
+  if((e.ctrlKey||e.metaKey) && !e.altKey && !e.shiftKey && ['KeyK','KeyF'].includes(e.code)) {
+    e.preventDefault()
+    if(e.repeat) return
+    drawer()
+    if(e.code==='KeyF' && !$('#search').hidden) {search.focus();search.select()}
+    else toggleSearch()
+    return
+  }
   if(e.key==='Escape') {
     if(!$('#emoji').hidden) {showEmoji(false);draft.focus();return}
     if($('main').inert) {drawer();return}
@@ -1031,7 +1068,7 @@ search.addEventListener('input',()=>renderMessages(false))
 draft.addEventListener('input',()=>{syncDraft();drafts.edited()})
 $('#latest').insertAdjacentHTML('beforeend',icon('down',17))
 $('#search span').innerHTML=icon('search',18)
-$('#search button').innerHTML=icon('close',18)
+$('#search [data-action=search]').innerHTML=icon('close',18)
 feed.addEventListener('animationend',e=>e.target.classList.remove('arrive'))
 $('#attachment').onchange=e=>{
   if(rights?.write && !chat.waiting()) files.upload(e.target.files[0])
@@ -1048,10 +1085,14 @@ for(const name of ['dragover','drop']) document.addEventListener(name,e=>{
   e.preventDefault()
   if(name==='drop' && server && rights?.write && !chat.waiting() && e.target.closest('main')) files.upload(e.dataTransfer.files[0])
 })
-window.addEventListener('resize',()=>{
+function layoutChanged() {
+  if(!server) return
   if(!mobile() && $('.nav-open') || !peoplePanel() && $('.members-open')) drawer()
-  if(server) renderPeople()
-})
+  renderPeople()
+  renderCall()
+  syncPanels()
+}
+for(const media of [narrowWindow,overlayMembers]) media.addEventListener('change',layoutChanged)
 emojiButton.innerHTML=icon('smile',23)
 $('#composer [data-action=attach]').innerHTML=icon('attach',21)
 sendButton.innerHTML=icon('send',21)

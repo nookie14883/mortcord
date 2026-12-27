@@ -4,7 +4,7 @@
 
 [![Скачать Mortcord для Windows x64](designs/windows.svg)](https://github.com/nookie14883/mortcord/releases/latest/download/Mortcord-Windows-x64.zip)
 
-[Что нового в 0.21.0](https://github.com/nookie14883/mortcord/releases/tag/v0.21.0) · [Помощь](docs/GUIDE.md) · [Новости](https://t.me/VKUP_AUTO) · [Все версии](https://github.com/nookie14883/mortcord/releases)
+[Что нового в 0.22.0](https://github.com/nookie14883/mortcord/releases/tag/v0.22.0) · [Помощь](docs/GUIDE.md) · [Новости](https://t.me/VKUP_AUTO) · [Все версии](https://github.com/nookie14883/mortcord/releases)
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="designs/white.png">
@@ -20,7 +20,7 @@
 
 В режиме рации удерживайте **F8**. Нажмите правой кнопкой на наушники, чтобы изменить громкость всех голосов, или на участника под каналом, чтобы настроить только его. Микрофон при этом остаётся в прежнем состоянии.
 
-Нажмите **Ctrl+J**, чтобы найти чат на любом из своих серверов. Mortcord запоминает последний канал каждого сервера и сохраняет черновики в защищённом хранилище Windows. Чтобы вернуться к разговору, нажмите название звонка.
+**Ctrl+J** открывает чаты всех серверов. **Ctrl+F** ищет сообщения в текущем чате. Выберите результат стрелками и нажмите **Enter**, чтобы увидеть переписку вокруг него. Черновики хранятся на этом компьютере под защитой Windows.
 
 ## Mortcord и Discord на одном ПК
 

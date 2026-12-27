@@ -72,6 +72,7 @@ fn asset(path: &str) -> Option<(&'static str, &'static str)> {
         "/peek.js" => ("text/javascript", include_str!("../web/peek.js")),
         "/drafts.js" => ("text/javascript", include_str!("../web/drafts.js")),
         "/switcher.js" => ("text/javascript", include_str!("../web/switcher.js")),
+        "/search.js" => ("text/javascript", include_str!("../web/search.js")),
         "/switcher.css" => ("text/css", include_str!("../web/switcher.css")),
         "/banner.js" => ("text/javascript", include_str!("../web/banner.js")),
         "/invitations.js" => ("text/javascript", include_str!("../web/invitations.js")),
@@ -373,6 +374,7 @@ mod tests {
     #[test]
     fn serves_only_embedded_assets() {
         assert!(asset("/?profile=2").is_some());
+        assert!(asset("/search.js").is_some());
         assert!(asset("/data/mortcord.log").is_none());
         assert!(asset("/../src/main.rs").is_none());
     }

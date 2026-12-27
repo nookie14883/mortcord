@@ -18,7 +18,9 @@ export function audioControls(voice,dialog,modal,notify) {
   let revision=0, displayInterval=0, deviceRevision=0
   const byId=id=>document.getElementById(id)
   const panel=()=>byId('micPanel')
-  const testBlocked=()=>voice.connecting || !!mic.switching || !!mic.routing || Boolean(!mic.missing && voice.channelId && voice.deafened)
+  const zeroGain=()=>!mic.settings.calibrate && mic.settings.gain===0
+  const testBlocked=()=>!mic.testing && (voice.connecting || !!mic.switching || !!mic.routing ||
+    (!mic.missing && (zeroGain() || Boolean(voice.channelId && voice.deafened))))
   let cueContext
   function stopCue() {
     cueContext?.close().catch(()=>{})
@@ -88,7 +90,7 @@ export function audioControls(voice,dialog,modal,notify) {
     const s=mic.settings
     const muted=voice.muted||voice.deafened||voice.serverMuted
     const label=voice.serverMuted?'Микрофон отключён на сервере':mic.missing?'Нет микрофона':mic.testing?'Проверка · звук только у вас':
-      muted?'Микрофон выключен':mic.transmitting?'Передача голоса':
+      muted?'Микрофон выключен':zeroGain()?'Усиление 0 %':mic.transmitting?'Передача голоса':
       s.mode==='ptt'?'Удерживайте '+keyLabel(s.key):'Активация голосом'
     if(row.textContent!==label) row.textContent=label
     const speaking=!muted && mic.speaking
@@ -108,7 +110,7 @@ export function audioControls(voice,dialog,modal,notify) {
       timeout=setTimeout(()=>{nativeDown=false;if(!localDown) mic.press(false)},650)
     }
   })
-  window.addEventListener('blur',()=>{release();setTimeout(sync,0)})
+  window.addEventListener('blur',()=>{cancelCapture();release();setTimeout(sync,0)})
   window.addEventListener('focus',()=>{release();sync()})
   window.addEventListener('pagehide',()=>{release();schedule(0)})
   document.addEventListener('visibilitychange',()=>{release();sync();draw()})
@@ -120,12 +122,22 @@ export function audioControls(voice,dialog,modal,notify) {
       return
     }
     if(!down) return
-    if(capturing && panel()) {
+    // Shift+F10 opens the channel or user menu, even with F10 bound to PTT.
+    if(code==='F10' && e.shiftKey) return cancelCapture()
+    if(capturing && dialog.open && panel()) {
+      if(code==='Tab' || e.ctrlKey || e.metaKey || e.altKey || e.isComposing) {
+        cancelCapture()
+        return
+      }
+      if(code==='ShiftLeft' || code==='ShiftRight') return
       e.preventDefault()
       e.stopImmediatePropagation()
       if(e.repeat) return
-      if(code==='Escape') {capturing=false;draw();return}
-      if(!supportedKey.test(code)) return error('Выберите букву, цифру, F1–F12, пробел или боковую кнопку мыши.')
+      if(code==='Escape') return cancelCapture()
+      if(!supportedKey.test(code)) {
+        byId('pttHint').textContent='Выберите букву, цифру, F1–F12, пробел или боковую кнопку мыши. Esc отменяет выбор.'
+        return
+      }
       capturing=false
       apply({key:code,global:backgroundKey.test(code) && mic.settings.global})
       return
@@ -143,8 +155,10 @@ export function audioControls(voice,dialog,modal,notify) {
   }
   function error(message) {
     const text=byId('micError')
-    if(text) text.textContent=message
-    else if(message) notify(message)
+    if(text) {
+      text.textContent=message
+      if(message) text.scrollIntoView({block:'nearest'})
+    } else if(message) notify(message)
   }
   function choose(select,id,missing) {
     if(id && !Array.from(select.options).some(o=>o.value===id)) select.add(new Option(missing,id))
@@ -179,6 +193,21 @@ export function audioControls(voice,dialog,modal,notify) {
     } catch(e) {if(select.isConnected) error(e.message)}
     finally {if(select.isConnected) draw()}
   }
+  function cancelCapture() {
+    if(!capturing) return
+    capturing=false
+    if(panel()) drawKey()
+  }
+  function drawKey() {
+    const s=mic.settings, button=byId('micKey')
+    button.textContent=capturing?'Нажмите клавишу…':keyLabel(s.key)
+    button.setAttribute('aria-pressed',String(capturing))
+    byId('micGlobal').closest('label').hidden=!native || !backgroundKey.test(s.key)
+    byId('pttHint').textContent=capturing?'Нажмите одну клавишу. Esc отменяет выбор.':
+      s.global && native?'Работает и в других окнах.':
+      native && !backgroundKey.test(s.key)?'Для работы в фоне выберите F1–F12 или боковую кнопку мыши.':
+      'Удерживайте кнопку в окне Mortcord.'
+  }
   function draw() {
     const el=panel()
     if(!el || !dialog.open || document.hidden) return
@@ -187,11 +216,7 @@ export function audioControls(voice,dialog,modal,notify) {
     byId('micManual').hidden=!!s.calibrate
     byId('voiceGate').hidden=s.mode!=='voice' || !!s.calibrate
     byId('pttOptions').hidden=s.mode!=='ptt'
-    byId('micKey').textContent=capturing?'Нажмите клавишу…':keyLabel(s.key)
-    byId('micGlobal').closest('label').hidden=!native || !backgroundKey.test(s.key)
-    byId('pttHint').textContent=s.global && native?'Работает и в других окнах.':
-      native && !backgroundKey.test(s.key)?'Для работы в фоне выберите F1–F12 или боковую кнопку мыши.':
-      'Удерживайте кнопку в окне Mortcord.'
+    drawKey()
     for(const id of ['Noise','Agc','Echo','Global','Calibrate']) byId('mic'+id).checked=s[id.toLowerCase()]
     byId('micBalance').checked=voice.balance!==false
     for(const id of ['Threshold','Gain']) {
@@ -229,8 +254,9 @@ export function audioControls(voice,dialog,modal,notify) {
     const fix=byId('micFix')
     fix.hidden=!report?.gain
     if(report?.gain) fix.textContent=(report.gain>mic.settings.gain?'Усилить до ':'Убавить до ')+report.gain+' %'
-    hint.classList.toggle('invalid',!!mic.testWarning)
+    hint.classList.toggle('invalid',!!mic.testWarning || (!mic.missing && zeroGain()))
     hint.textContent=mic.missing?'Выберите устройство или подключите прежнее. После подключения микрофон останется выключенным.':
+      zeroGain()?'Увеличьте усиление выше 0 % или включите автокалибровку.':
       mic.testWarning || report?.text || (voice.channelId && voice.deafened?'Для проверки включите звук в звонке.':
       phase==='recording'?'Скажите пару слов. Запись услышите только вы.':
       phase==='playing'?'Звук только у вас. Запись не сохраняется.':
@@ -278,7 +304,7 @@ export function audioControls(voice,dialog,modal,notify) {
     const label=phase==='starting'?'Подключение…':phase==='recording'?'Запись · '+left+' с':
       phase==='playing'?'Прослушивание':!voice.channelId?'Микрофон не активен':
       mic.missing?'Устройство отключено':voice.serverMuted?'Микрофон отключён на сервере':
-      voice.deafened||voice.muted?'Микрофон выключен':mic.transmitting?'Передача голоса':
+      voice.deafened||voice.muted?'Микрофон выключен':zeroGain()?'Усиление 0 %':mic.transmitting?'Передача голоса':
       mic.settings.mode==='ptt'?'Рация на паузе':'Ожидание голоса'
     const status=byId('micStatus'), level=byId('micLevel')
     if(status.textContent!==label) status.textContent=label
@@ -308,15 +334,16 @@ export function audioControls(voice,dialog,modal,notify) {
         <small id="micHint" aria-live="polite"></small>
         <button id="micFix" type="button" title="Применить предложенное усиление" hidden></button>
       </div>
+      <div id="micError" role="alert"></div>
       <fieldset id="micOptions" aria-label="Настройки передачи">
       <div class="mic-modes" role="group" aria-label="Активация микрофона">
         <button data-mode="voice">${icon('audio',17)}По голосу</button>
         <button data-mode="ptt">${icon('mic',17)}Рация</button>
       </div>
       <section id="pttOptions">
-        <div class="mic-key"><strong>Кнопка рации</strong><button id="micKey" type="button" class="secondary"></button></div>
+        <div class="mic-key"><strong id="micKeyLabel">Кнопка рации</strong><button id="micKey" type="button" class="secondary" aria-labelledby="micKeyLabel micKey" aria-describedby="pttHint"></button></div>
         ${toggle('Global','Рация в фоне')}
-        <small id="pttHint"></small>
+        <small id="pttHint" aria-live="polite"></small>
       </section>
       <label class="mic-toggle mic-calibration">
         <span>Автокалибровка<small id="autoHint"></small></span>
@@ -341,15 +368,15 @@ export function audioControls(voice,dialog,modal,notify) {
         </div>
       </div>
       </fieldset>
-      <div id="micError" role="alert"></div>
       <footer><button id="micReset">Сбросить</button><button class="primary" data-action="close">Готово</button></footer>
     </section>`)
     const el=panel()
+    byId('micKey').addEventListener('blur',cancelCapture)
     el.addEventListener('click',async e=>{
       const button=e.target.closest('button')
       if(!button) return
-      if(button.id==='micKey') {capturing=!capturing;draw();return}
-      capturing=false
+      if(button.id==='micKey') {capturing=!capturing;drawKey();return}
+      cancelCapture()
       if(button.dataset.mode) await apply({mode:button.dataset.mode})
       if(button.id==='cuePreview') await listen()
       if(button.id==='micFix' && mic.testReport?.gain) await apply({gain:mic.testReport.gain})

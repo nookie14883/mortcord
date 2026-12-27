@@ -16,13 +16,13 @@ assert.equal(path.dirname(target), root)
 assert.equal(path.dirname(exe), path.join(target, 'debug'))
 const host = 'http://127.0.0.1:4141'
 const api = 'http://127.0.0.1:47831/mortcord/v1'
-const version = '0.21.0'
+const version = '0.22.0'
 const hash = text => createHash('sha256').update(text, 'ascii').digest('hex')
 const random = size => randomBytes(size).toString('hex')
 const assets = new Set(['index.html', 'app.js', 'profile.js', 'protocol.js', 'icons.js', 'voice.js', 'sounds.js', 'sealed.js','mic.js','audio.js','settings.css','updates.js','manage.js','manage.css','invitations.js',
   'style.css', 'setup.css', 'roles.js', 'roles.css', 'mark.svg', 'files.js', 'horizon.svg','timeline.js','relay.js','codec.js',
   'audio.css','video.js','viewer.js','video.css','mentions.js','mentions.css','replies.js','chat.css','cards.js','cards.css','banner.js','peek.js',
-  'drafts.js','switcher.js','switcher.css','screenrelay.js','screencodec.js','playback.js'])
+  'drafts.js','switcher.js','switcher.css','search.js','screenrelay.js','screencodec.js','playback.js'])
 const errors = []
 const requests = []
 let stage = 'Запуск тестового API'

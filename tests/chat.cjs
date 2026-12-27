@@ -72,7 +72,12 @@ async function scenario(browser) {
   const source=message(b,first)
   await source.locator('.text').dblclick()
   assert.equal(await b.locator('#dialog').isVisible(),false)
-  await b.click('#quickReactions [data-emoji="💜"]')
+  await b.keyboard.press('ArrowLeft')
+  await b.locator('#quickReactions .choices button:last-child:focus').waitFor()
+  await b.keyboard.press('ArrowRight')
+  await b.keyboard.press('ArrowRight')
+  await b.locator('#quickReactions [data-emoji="💜"]:focus').waitFor()
+  await b.keyboard.press('Enter')
   await message(a,first).locator('.reaction').filter({hasText:'💜'}).waitFor()
   await hidden(b.locator('#quickReactions'))
 
@@ -142,6 +147,29 @@ async function scenario(browser) {
   await b.locator('#chatPace.waiting').filter({hasText:'Пауза'}).waitFor()
   await message(a,'Серия 8').waitFor()
   assert.equal(await message(a,'Серия 9').count(),0)
+
+  stage='Позиция чтения при ответе и изменении размера окна'
+  const feed=a.locator('#feed')
+  const bottom=()=>a.waitForFunction(()=>{
+    const el=document.querySelector('#feed')
+    return el.scrollHeight>el.clientHeight && el.scrollHeight-el.scrollTop-el.clientHeight<8
+  })
+  await a.setViewportSize({width:400,height:470})
+  await bottom()
+  await reply(message(a,'Серия 8'))
+  await a.locator('#replying').waitFor()
+  await bottom()
+  await input(a).fill('Черновик\nещё строка\nи ещё одна\nпоследняя')
+  await bottom()
+  await a.setViewportSize({width:400,height:420})
+  await bottom()
+  assert.ok(await feed.evaluate(el=>el.scrollWidth===el.clientWidth))
+  await feed.evaluate(el=>{el.scrollTop=0})
+  await a.locator('#latest').waitFor()
+  await a.keyboard.press('Escape')
+  await hidden(a.locator('#replying'))
+  await a.setViewportSize({width:420,height:470})
+  assert.ok(await feed.evaluate(el=>el.scrollTop<3))
   assert.deepEqual(errors,[])
 }
 

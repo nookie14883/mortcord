@@ -3,7 +3,7 @@
 #servers .home-button:hover {background:var(--active)}
 .home-button .mark {transition:transform .25s var(--ease)}
 .home-button:hover .mark {transform:rotate(-9deg) scale(1.05)}
-#actions {position:fixed;z-index:20;overflow:auto;max-height:calc(100dvh - 16px);width:min(254px,96vw);padding:6px;border-radius:14px;background:var(--panel);border:1px solid var(--line);box-shadow:0 12px 40px #07071442}
+#actions {position:fixed;z-index:20;overflow:auto;overscroll-behavior:contain;max-height:calc(100dvh - 16px);width:min(254px,96vw);padding:6px;border-radius:14px;background:var(--panel);border:1px solid var(--line);box-shadow:0 12px 40px #07071442}
 #actions strong {font-size:13px;color:var(--muted);padding:7px 10px 11px;margin:0 2px 4px;border-bottom:1px solid var(--line)}
 #actions .row {font-size:14px;padding:8px 10px;min-height:36px;border-radius:8px}
 #actions .row:is(:hover,:focus-visible) {background:var(--active);color:var(--accent);outline:0}
@@ -134,7 +134,7 @@ dialog .once {cursor:pointer}
 .acl details[open] summary svg:last-child {transform:rotate(180deg)}
 .acl small {font-size:12px;color:var(--muted);margin:7px 4px 0}
 .acl small.access-warning {color:var(--danger)}
-.role-options {border:1px solid var(--line);border-radius:11px;margin-top:4px;max-height:clamp(132px,32dvh,244px);overflow:auto;overscroll-behavior:contain}
+.role-options {border:1px solid var(--line);border-radius:11px;margin-top:4px;max-height:clamp(132px,32dvh,244px);overflow:auto;overscroll-behavior:contain;scroll-padding-top:32px}
 .role-options>div {display:grid;grid-template-columns:minmax(0,1fr) 65px 65px;align-items:center;font-size:13px;min-height:35px;padding:0 4px 0 11px}
 .role-options.use-only>div {grid-template-columns:minmax(0,1fr) 65px}
 .role-options>div:first-child {position:sticky;top:0;background:var(--field);color:var(--soft);font-size:12px;min-height:29px}

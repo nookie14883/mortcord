@@ -121,14 +121,14 @@ export function roleControls({context,dialog,modal,avatar,escape,api,refresh,not
     const rights=permissions.map(([key,label,symbol])=>`<label class="role-check">
       ${icon(symbol,17)}<span>${label}</span>
       <input type="checkbox" name="permission" value="${key}" ${value.includes(key)?'checked':''}></label>`).join('')
-    modal(id?'Настроить роль':'Новая роль',back+
+    modal(id?'Настроить роль':'Новая роль','<div class="role-fields">'+back+
       `<label>Название<input name="name" autocomplete="off" placeholder="Например, Организатор" value="${escape(role?.name||'')}" required maxlength="32" autofocus></label>
       ${tint?palette():''}
       <div class="role-presets" role="group" aria-label="Шаблоны прав">${presets.map(([label])=>
         `<button type="button">${label}</button>`).join('')}</div>
       <fieldset class="permissions"><legend>Права на сервере</legend>${rights}</fieldset>
       <small class="role-note">Модерация действует на участников и гостей.</small>
-      ${id && (!count || role.canDelete)?`<button type="button" class="role-delete danger" data-action="deleteRole" data-id="${id}">${icon('trash',16)}Удалить роль</button>`:''}`,
+      ${id && (!count || role.canDelete)?`<button type="button" class="role-delete danger" data-action="deleteRole" data-id="${id}">${icon('trash',16)}Удалить роль</button>`:''}</div>`,
       'roleSave',id?'Сохранить права':'Создать роль')
     dialog.querySelector('form').dataset.role=id
     setupColor(dialog.querySelector('form'),role)
@@ -209,8 +209,14 @@ export function roleControls({context,dialog,modal,avatar,escape,api,refresh,not
     const id=Number(card.dataset.user)
     if(info(id).key===signature) return
     const select=dialog.querySelector('select[name=role]')
-    const focus=dialog.querySelector(':focus')?.dataset.action
+    const active=dialog.querySelector(':focus')
+    const focus=active?.dataset.action
+    const field=active?.matches('select[name=role]')?'select[name=role]':
+      active?.matches('#edit .primary')?'#edit .primary':null
+    const scroll=dialog.scrollTop
     member(id,select && !dialog.querySelector('#edit .primary').hidden?select.value:undefined,card.dataset.voice==='true')
+    dialog.scrollTop=scroll
+    if(field) (dialog.querySelector(field+':not([hidden])')||dialog.querySelector('select[name=role]'))?.focus()
     if(focus) dialog.querySelector(`[data-action="${focus}"]`)?.focus()
   }
 

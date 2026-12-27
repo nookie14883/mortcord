@@ -63,8 +63,12 @@
       <header id="top"></header>
       <div id="search" role="search" hidden>
         <span aria-hidden="true"></span>
-        <input type="search" placeholder="Поиск в этом канале" aria-label="Поиск в этом канале" maxlength="120">
+        <input type="search" placeholder="Поиск в этом канале" aria-label="Поиск в этом канале" aria-controls="messages" aria-keyshortcuts="Control+F" maxlength="120">
         <output aria-label="Число совпадений" id="results"></output>
+        <div id="searchSteps" hidden>
+          <button type="button" class="icon" aria-label="Предыдущее сообщение" title="Предыдущее сообщение (↑)"></button>
+          <button type="button" class="icon" aria-label="Следующее сообщение" title="Следующее сообщение (↓)"></button>
+        </div>
         <button data-action="search" aria-label="Закрыть поиск" title="Закрыть поиск (Esc)" class="icon"></button>
       </div>
       <section id="videos" aria-label="Видео звонка" hidden></section>

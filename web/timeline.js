@@ -12,11 +12,11 @@ export function messageLinks(text,network,api='') {
   return text.split(new RegExp('(\\b(?:mortcord://join/#'+web+')[\\da-f]{32}\\.[\\da-f]{64}\\b)','gi'))
 }
 
-export function createTimeline({feed,latest,results,escape,avatar,btn,paintAvatars,network,endpoint}) {
+export function createTimeline({feed,latest,onResults,escape,avatar,btn,paintAvatars,network,endpoint}) {
   const list=feed.querySelector('#messages')
   const template=document.createElement('template')
   const bookmarks=new Map()
-  let viewed
+  let viewed, follow=true
   let rows=new Map(), lastId=0, filter='', empty=''
   const atBottom=()=>feed.scrollHeight-feed.scrollTop-feed.clientHeight<8
 
@@ -35,11 +35,17 @@ export function createTimeline({feed,latest,results,escape,avatar,btn,paintAvata
   }
 
   function updateJump() {
-    latest.hidden=!!filter || atBottom()
+    follow=atBottom()
+    latest.hidden=!!filter || follow
     if(latest.hidden) latest.classList.remove('unread')
   }
   feed.addEventListener('scroll',updateJump,{passive:true})
-  new ResizeObserver(updateJump).observe(feed)
+  // Keep the last line visible when the composer, reply preview or video
+  // takes space from the feed. Leave readers of older messages in place.
+  new ResizeObserver(()=>{
+    if(follow && !filter && !atBottom()) feed.scrollTop=feed.scrollHeight
+    updateJump()
+  }).observe(feed)
   latest.addEventListener('click',()=>{
     feed.scrollTop=feed.scrollHeight
     feed.focus({preventScroll:true})
@@ -57,6 +63,7 @@ export function createTimeline({feed,latest,results,escape,avatar,btn,paintAvata
   function clear() {
     bookmarks.clear()
     viewed=null
+    follow=true
     rows.clear()
     list.replaceChildren()
     lastId=0
@@ -79,7 +86,7 @@ export function createTimeline({feed,latest,results,escape,avatar,btn,paintAvata
     let entries
     const roster=()=>entries??=directory(server,users)
     const byId=new Map(channel.messages.map(m=>[m.id,m]))
-    let previous, day, changed=false, incoming=false
+    let previous, day, changed=false
     for(const m of channel.messages) {
       const old=rows.get(m.id)
       const body=old?.text===m.text?old.body:unpack(m)
@@ -115,7 +122,8 @@ export function createTimeline({feed,latest,results,escape,avatar,btn,paintAvata
       template.innerHTML=`<article data-message="${m.id}" data-user-id="${m.author}" class="message ${me===m.author?'own':''} ${grouped?'grouped':''}">
         ${divider?`<div class="day">${divider}</div>`:''}
         ${head}<div class="copy">
-          ${grouped?'':`<div class="meta"><button data-action="member" data-id="${m.author}">${escape(user.name)}</button><time>${time}</time></div>`}
+          ${grouped?'':`<div class="meta"><button data-action="member" data-id="${m.author}">${escape(user.name)}</button><time>${time}</time>
+            ${filter?`<button class="hit-jump" data-action="showResult" data-id="${m.id}" title="Показать в чате">В чат${icon('right',14)}</button>`:''}</div>`}
           ${body.reply?replyLink(body.reply,quote,escape):''}
           ${meta?fileCard(m,meta,escape):`<div class="text">${text(m,body.text,pattern,entries,m.author===me?null:me,rights.member.role)}</div>`}
           ${chips?`<div class="reactions">${chips}${add}</div>`:''}
@@ -123,10 +131,7 @@ export function createTimeline({feed,latest,results,escape,avatar,btn,paintAvata
         </div></article>`
       const node=template.content.firstElementChild
       paintAvatars(node)
-      if(!jump && !filter && !changedQuery && m.id>lastId) {
-        incoming=true
-        if(near) node.classList.add('arrive')
-      }
+      if(near && !jump && !filter && !changedQuery && m.id>lastId) node.classList.add('arrive')
       if(old && !changedQuery && chips!==old.chips) node.querySelector('.reactions')?.classList.add('pop')
       next.set(m.id,{node,fields,text:m.text,meta,chips,body})
       changed=true
@@ -154,23 +159,20 @@ export function createTimeline({feed,latest,results,escape,avatar,btn,paintAvata
       }
     }
     lastId=channel.messages.at(-1)?.id??0
-    const count=filter?'Найдено '+rows.size:''
-    if(results.textContent!==count) results.textContent=count
     // При входе показываем начало непрочитанного, даже если самые ранние
     // сообщения уже выпали из доступной истории.
     const first=jump && !filter && unreadFrom && [...rows].find(([id])=>id>=unreadFrom)
     const anchor=restore && rows.get(restore.id)
     if(anchor) {
       feed.scrollTop+=anchor.node.getBoundingClientRect().top-feed.getBoundingClientRect().top-restore.offset
-      latest.classList.toggle('unread',!!unreadFrom)
     } else if(first) {
       feed.scrollTop+=first[1].node.getBoundingClientRect().top-feed.getBoundingClientRect().top-12
-      latest.classList.add('unread')
     } else if(changedQuery && filter) feed.scrollTop=0
-    else if(jump || (changed && near && !filter)) feed.scrollTop=feed.scrollHeight
-    if(incoming && !near) latest.classList.add('unread')
+    else if(jump || (!filter && (changedQuery || (changed && near)))) feed.scrollTop=feed.scrollHeight
     if(jump) feed.classList.add('arrive')
     if(changed || jump || changedQuery) updateJump()
+    latest.classList.toggle('unread',!!unreadFrom && !latest.hidden)
+    if(changed || jump || changedQuery) onResults(filter,rows,changedQuery)
   }
   return {render,clear}
 }

@@ -176,7 +176,7 @@ export function profileCards({context,dialog,modal,escape,avatar,api,notify,reso
       }
       const colors=new Map(server.roles.map(r=>[r.id,/^#[a-f0-9]{6}$/i.test(r.color)?r.color:'']))
       const people=new Map(server.members.map(m=>[m.id,colors.get(m.role)]))
-      for(const node of document.querySelectorAll('.member-name,.listener .cut,.meta button[data-id],.member-card strong,.bio strong,.group[data-role] h3,.role-row .cut,.mention')) {
+      for(const node of document.querySelectorAll('.member-name,.listener .cut,.meta [data-action=member],.member-card strong,.bio strong,.group[data-role] h3,.role-row .cut,.mention')) {
         const role=node.closest('[data-role]')?.dataset.role || node.closest('.role-row')?.dataset.id
         const id=node.dataset.person||node.closest('[data-id]')?.dataset.id||node.closest('.member-card')?.dataset.user||state.me
         const color=node.matches('.mention.mine')?'':(role?colors.get(role):people.get(+id))||''
