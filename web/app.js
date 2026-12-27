@@ -77,6 +77,10 @@ const files=fileControls({api,modal,dialog,notify,network,current:()=>channel?.i
   }
 })
 const listenerAvatar='#channels .listener .avatar'
+voice.onVolumeChange=id=>{
+  if(!id) renderCall()
+  else if(server) renderChannels()
+}
 voice.onSpeakingChange=(id,speaking)=>{
   for(const node of document.querySelectorAll(`${listenerAvatar}[data-user-id="${id}"]`))
     node.classList.toggle('speaking',speaking)
@@ -257,8 +261,9 @@ function renderGroup(kind,section) {
         ${c.canManage?btn('editChannel','settings','Настроить канал «'+c.name+'»',c.id):''}</div>
         ${inCall.map(p=>{
           const indicator=voiceStatus(p)
+          const silent=p.id!==state.me && voice.volume(p.id)===0
           return `<button class="listener" data-action="member" data-id="${p.id}" data-voice-status="${indicator.status}">${avatar(p.id)}
-            <span class="cut">${escape(users.get(p.id).name)}</span>${indicator.html}</button>`
+            <span class="cut">${escape(users.get(p.id).name)}</span>${silent?`<span class="local-silent" role="img" aria-label="Выключен только у вас" title="Выключен только у вас">${icon('volumeOff',16)}</span>`:''}${indicator.html}</button>`
         }).join('')}`
     }).join('')}</section>`
 }
@@ -298,11 +303,12 @@ function renderCall() {
     ${btn('leave','phone','Отключиться','','end')}</div>
     ${voice.retry?'<button class="relay-status retry" data-action="retryVoice">Повторить подключение</button>':
       voice.route?`<span class="relay-status" role="status">${escape(voice.route)}</span>`:''}
+    ${room && !voice.deafened && !voice.volume(0)?`<button class="restore-voices" data-action="restoreVoices">${icon('volumeOff',15)}Включить голоса</button>`:''}
     ${room?`<div class="transmission" id="transmission"></div><div class="controls">
     ${voice.serverMuted?`<button class="icon off" disabled title="Микрофон отключён на сервере" aria-label="Микрофон отключён на сервере">${icon('muted')}</button>`:
       voice.mic.missing?btn('reconnectMic','muted','Переподключить микрофон','','off'):
       btn('mute',voice.muted||voice.deafened?'muted':'mic',voice.muted||voice.deafened?'Включить микрофон':'Отключить микрофон','',voice.muted||voice.deafened?'off':'')}
-    ${btn('deafen','headphones',voice.deafened?'Включить звук':'Отключить звук','',voice.deafened?'off':'')}
+    ${btn('deafen',voice.deafened?'deaf':'headphones',(voice.deafened?'Включить звук':'Отключить звук')+' · ПКМ для громкости','',voice.deafened?'off':'')}
     ${state.voice.video?share('screen','Показать экран','Остановить показ')+share('camera','Включить камеру','Выключить камеру'):''}</div>`:''}`:'')
   audio.sync()
 }
@@ -869,6 +875,7 @@ async function action(button) {
       await refresh()
       break
     case 'reconnectMic': audio.show();break
+    case 'restoreVoices': voice.setVolume(0,voice.previousVolume(0),true);break
     case 'mute': voice.toggleMute(); break
     case 'camera':
     case 'screen':

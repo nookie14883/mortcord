@@ -200,7 +200,7 @@ async function checkFilter(browser,rate) {
     // Условные «ш» и «с» до появления основного тона. Полосовой шум
     // с плавным фронтом, затем гласная. Считаем долю исходного сигнала
     // в первых 65 мс, чтобы громкий фон не выдавать за сохранённую речь.
-    async function initial(hz,level,calibrate) {
+    async function initial(hz,level,calibrate,afterLoud=false) {
       const input=clean.slice(), consonant=new Float32Array(length)
       const pole=.91, a=2*pole*Math.cos(2*Math.PI*hz/rate)
       let prev=0, prev2=0, last=0, last2=0
@@ -210,7 +210,8 @@ async function checkFilter(browser,rate) {
         last2=last; last=x; prev2=prev; prev=y
         const envelope=Math.max(0,Math.min(1,(t-.61)/.012,(.704-t)/.012))
         consonant[i]=level*envelope*y
-        input[i]+=consonant[i]+fan[i]*.2+(t<.42?keys[i]:0)
+        const lead=afterLoud ? (t>.05 && t<.24 ? .5*sine(171*t) : 0) : (t<.42?keys[i]:0)
+        input[i]+=consonant[i]+fan[i]*.2+lead
       }
       const voice=await render(input,true,calibrate)
       let cross=0, energy=0, ref=0
@@ -257,6 +258,32 @@ async function checkFilter(browser,rate) {
     const vibration=clean.map((_,i)=>.05*sine(19*i/rate)+.032*sine(34*i/rate))
     const tremor=await render(vibration,true,true)
     const shaking=await render(clean.map((x,i)=>x+vibration[i]),true)
+    // Громкая фраза, полсекунды на вдох с фоном и клавишами, затем ответ.
+    // Время измеряем от выхода с учётом уже существующего буфера 40 мс.
+    const phrase=(t,level)=>{
+      const phase=t*(148+3*t)
+      return level*(sine(phase)+.43*sine(3*phase)+.24*sine(7*phase))
+    }
+    async function reply(level,pause) {
+      const start=1+pause
+      const input=fan.map((x,i)=>{
+        const t=i/rate, typing=t>1.3 && t<start-.07
+        const voice=t>=.2 && t<1 ? .46 : t>=start && t<start+.88 ? level : 0
+        return x*.11+phrase(t,voice)+(typing?keys[i]:0)
+      })
+      const audio=await render(input,true,true), at=start+.04
+      let cross=0, energy=0, ref=0
+      for (let i=Math.round(rate*at);i<rate*(at+.12);i++) {
+        const expected=phrase(i/rate-.04,level)
+        cross+=expected*audio[i]
+        energy+=audio[i]**2
+        ref+=expected**2
+      }
+      return {first:rms(audio,at,at+.12),late:rms(audio,at+.64,at+.86),
+        match:cross/Math.sqrt(energy*ref||1),gap:pause?rms(audio,1.34,start):0}
+    }
+    const answer=await reply(.012,.5), direct=await reply(.012,0), repeat=await reply(.46,.5)
+    const softStart=await initial(6100,.026,true,true)
     let sin=0,cos=0
     for(let i=rate;i<2*rate;i++) {
       const phase=84*(i/rate-.04)
@@ -298,6 +325,9 @@ async function checkFilter(browser,rate) {
       tremor:rms(tremor,0,2.9), vibration:rms(shaking,.85,2,speech),
       bassGain:2*sin/(rate*.04),phase:Math.atan2(cos,sin),
       humTail:rms(stopped,.915,1.1),
+      answer:answer.first, answerEnd:answer.late, answerMatch:answer.match, answerGap:answer.gap,
+      direct:direct.first, repeat:repeat.first, repeatEnd:repeat.late,
+      softStart:softStart.gain, softMatch:softStart.match,
     }
   },rate)
   console.log('RMS',rate,Object.fromEntries(Object.entries(result).map(([k,v])=>[k,+v.toFixed(5)])))
@@ -324,6 +354,12 @@ async function checkFilter(browser,rate) {
   assert.ok(result.ptt50<.0001 && result.ptt60<.0001 && result.humTail<.0001,'Гул в рации или после остановки')
   assert.ok(result.voice50<.003 && result.voice60<.003 && result.vibration<.004,'Гул или дрожание перекрывают речь')
   assert.ok(Math.abs(result.bassGain-1)<.01 && Math.abs(result.phase)<.01,'Искажён низкий голос')
+  assert.ok(result.answer>.012 && result.answer>result.answerEnd*.72 && result.answerMatch>.92,
+    'Ослаблено начало тихого ответа после паузы')
+  assert.ok(result.direct>.0065 && result.softStart>.7 && result.softMatch>.95,
+    'Ослаблен переход к тихой речи или начальная согласная')
+  assert.ok(result.answerGap<.00005 && Math.abs(result.repeat/result.repeatEnd-1)<.06,
+    'Автонастройка подняла щелчки в паузе или повторную громкую фразу')
   await page.close()
 }
 

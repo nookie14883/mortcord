@@ -279,7 +279,7 @@ export function decodeVoice(context, onError) {
       if (++block.count !== COUNT) return;
       pending.shift();
       const now = context.currentTime;
-      const start = end > now ? end : now + (block.contiguous ? .010 : .045);
+      const start = end > now ? end : now + (block.resume ? .010 : .045);
       const samples = adjustPlayout(block.samples, block.target - (start - block.nominal));
       const buffer = context.createBuffer(1, samples.length, RATE);
       buffer.copyToChannel(samples, 0);
@@ -322,9 +322,13 @@ export function decodeVoice(context, onError) {
     const now = context.currentTime;
     // Follow the earliest arrival clock with a little room for clock skew.
     // React quickly to late bursts and drain the cushion gradually afterwards.
-    const contiguous = lastPacket > 0 && seq === lastPacket + 1 && now - nominal < .4;
-    nominal = contiguous ? Math.min(now, nominal + .1005) : now;
-    jitter = contiguous ? Math.max(now - nominal, jitter * .94) : 0;
+    // A single missing packet is not a fresh call. Keep the delivery clock
+    // but fade across the break. Only received audio is scheduled.
+    const distance = seq - lastPacket;
+    const resume = lastPacket > 0 && (distance === 1 || distance === 2) && now - nominal < .4;
+    const contiguous = resume && distance === 1;
+    nominal = resume ? Math.min(now, nominal + distance * .1005) : now;
+    jitter = resume ? Math.max(now - nominal, jitter * .94) : 0;
     const target = Math.min(.16, .045 + jitter * 1.25);
     lastPacket = seq;
     try {
@@ -332,7 +336,7 @@ export function decodeVoice(context, onError) {
         decoder = new AudioDecoder({output, error:fail});
         decoder.configure(decoderConfig);
       }
-      pending.push({timestamp, count:0, contiguous, nominal, target, samples:new Float32Array(SAMPLES)});
+      pending.push({timestamp, count:0, contiguous, resume, nominal, target, samples:new Float32Array(SAMPLES)});
       for (const data of frames) {
         decoder.decode(new EncodedAudioChunk({type:'key', timestamp, duration:FRAME_US, data}));
         timestamp += FRAME_US;

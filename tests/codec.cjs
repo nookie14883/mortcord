@@ -62,7 +62,7 @@ async function exercise() {
     return packets
   }
 
-  async function render(rate, packets, unstable, reset=false, probe=false) {
+  async function render(rate, packets, unstable, reset=false, probe=false, missing=[]) {
     const ctx = new OfflineAudioContext(1, (count/10+1)*rate, rate)
     const starts = [], dropped = []
     let ready, seq, failure
@@ -82,6 +82,7 @@ async function exercise() {
     const schedule = new Map()
     let due = 0
     for (let i=0;i<(reset ? 3 : count);i++) {
+      if (missing.includes(i)) continue
       const delay = unstable && i>=16 && i<88 ? delivery[(i-16)%delivery.length] : 0
       due = Math.max(due, 20+100*i+delay)
       if (!schedule.has(due)) schedule.set(due,[])
@@ -126,6 +127,9 @@ async function exercise() {
         return
       }
       const offsets = starts.map(s=>Math.round((s.t-.02-(s.seq-1)*.1)*1000))
+      const expected = [...schedule.values()].flat()
+      check(starts.length===expected.length && starts.every((s,i)=>s.seq===expected[i]+1),
+        'Воспроизводить только доставленные пакеты, каждый ровно один раз')
       const gaps = starts.slice(1).map((s,i)=>Math.max(0,Math.round((s.t-starts[i].end)*1000)))
       let step=0, quiet=0, longest=0
       for (let i=1;i<raw.length;i++) step=Math.max(step,Math.abs(raw[i]-raw[i-1]))
@@ -147,7 +151,8 @@ async function exercise() {
       check(packets.every(p=>p[0]===1 && p.length===6+p.slice(1,6).reduce((a,b)=>a+b,0)),
         'Старый формат пяти кадров Opus')
       check(largest*2+3<=1450 && repaired<=2048 && (repaired+18)*7<=16384, 'Слишком большой пакет')
-      return {rate, unstable, kbps:(bytes/count-6)*.08, ordinary, repaired, dropped:dropped.length,
+      return {rate, unstable, lost:missing.join(','), kbps:(bytes/count-6)*.08, ordinary, repaired, dropped:dropped.length,
+        gaps:gaps.filter(g=>g>0).length,
         gapMs:gaps.reduce((sum,n)=>sum+n,0), quietMs:Math.round(longest*1000/rate),
         firstMs:offsets[0], peakMs:Math.max(...offsets), lastMs:offsets.at(-1),
         step:+step.toFixed(4), hz:+frequency.toFixed(2)}
@@ -186,7 +191,13 @@ async function exercise() {
   const rows = []
   for (const rate of [44100,48000]) {
     const packets = await encode(rate)
-    for (const unstable of [false,true]) rows.push(await render(rate,packets,unstable))
+    for (const unstable of [false,true]) {
+      rows.push(await render(rate,packets,unstable))
+      // Пропуски отдельных 100-мс пакетов на одинаковой фазе джиттера.
+      rows.push(await render(rate,packets,unstable,false,false,[20,44,68,92]))
+    }
+    // Потери с неравными интервалами, включая потерю перед поздней пачкой.
+    rows.push(await render(rate,packets,true,false,false,[20,37,75,92]))
     await render(rate,packets,false,true)
     await burst(rate,packets)
   }
@@ -235,7 +246,12 @@ async function main() {
       assert.equal(row.dropped,0)
       assert.ok(row.step<.06, 'Скачок амплитуды')
       assert.ok(row.firstMs<=55 && row.peakMs<=190 && row.lastMs<=85,'Глубина буфера')
-      assert.ok(Math.max(row.gapMs,row.quietMs)<= (row.unstable ? 60 : 1),'Пауза в речи')
+      if (row.lost) {
+        assert.ok(row.gaps<=5 && row.gapMs<320,'Повторное заполнение буфера после потери')
+        assert.ok(row.quietMs<=(row.unstable ? 120 : 80),'Долгое молчание после потери')
+      } else {
+        assert.ok(Math.max(row.gapMs,row.quietMs)<= (row.unstable ? 60 : 1),'Пауза в речи')
+      }
     }
   } finally { await browser.close() }
 }

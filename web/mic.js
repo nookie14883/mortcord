@@ -240,6 +240,7 @@ if (typeof registerProcessor === 'function') {
           this.confidence = this.voicedFrames = this.fricative = 0;
           this.quiet = false;
           this.voiced = false;
+          this.afterLoud = false;
         }
         // The native hotkey reports regularly. Expire it on the audio thread
         // as well, even if the hidden window has stopped running JS timers.
@@ -437,8 +438,22 @@ if (typeof registerProcessor === 'function') {
         }
         if (this.voiced && !this.burst && signal >= threshold) {
           const target = Math.max(-12, Math.min(6, -21 - signal));
-          const seconds = target < this.gainDb ? .045 : this.gainDb < 0 ? .08 : .2;
+          // Don't let a previous loud phrase attenuate the next quiet one.
+          // Recover only on confirmed, sustained speech above the local floor,
+          // never by increasing the gain during a pause or a keyboard attack.
+          const recoveryLimit = this.gainDb < -6 ? -26 : -32;
+          const soft = this.afterLoud && this.voicedFrames >= 2 && this.confidence > .72 &&
+            this.motion > 0 && !this.filter.impact && signal < recoveryLimit &&
+            raw < -28 && raw > this.floor + 5;
+          const seconds = target < this.gainDb ? .045 : soft ? .018 : this.gainDb < 0 ? .08 : .2;
           this.gainDb += (target - this.gainDb) * (1 - Math.exp(-n / (sampleRate * seconds)));
+          if (this.gainDb < -3) this.afterLoud = true;
+          if (this.gainDb >= 5) this.afterLoud = false;
+        } else if (this.afterLoud && this.gainDb < 0 && consonant && signal >= threshold && signal < -36 &&
+                   this.candidate >= sampleRate*.026 && !this.burst && !this.filter.impact) {
+          // A sustained quiet "s" may precede the first pitched vowel.
+          // Allow it to return to unity, without boosting unvoiced noise.
+          this.gainDb *= Math.exp(-n/(sampleRate*.015));
         }
         gain = 10 ** (this.gainDb / 20);
       }

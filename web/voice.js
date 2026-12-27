@@ -132,33 +132,56 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
     mixer?.balance(balance);
     try { localStorage.setItem(balanceKey, balance ? 'on' : 'off'); } catch {}
   }
+  // Zero is the local master. User IDs are positive. Keep the last confirmed
+  // level across a drag to zero, including after an app restart.
   const volumes = new Map();
-  const volumeKey = id => storagePrefix + 'listen.' + id;
-  function volume(id) {
+  function control(id) {
     if (!volumes.has(id)) {
-      let level = 100;
-      try { level = Number(localStorage.getItem(volumeKey(id)) ?? 100); } catch {}
-      volumes.set(id, Number.isInteger(level) && level >= 0 && level <= 200 ? level : 100);
+      const key = storagePrefix + 'listen.' + (id || 'all');
+      let level = 100, saved = 100;
+      try {
+        level = Number(localStorage.getItem(key) ?? 100);
+        if (!level) saved = Number(localStorage.getItem(key+'.restore') ?? 100);
+      } catch {}
+      if (!Number.isInteger(level) || level < 0 || level > 200) level = 100;
+      if (!Number.isInteger(saved) || saved < 1 || saved > 200) saved = 100;
+      volumes.set(id,{key,level,saved:level || saved});
     }
     return volumes.get(id);
   }
+  const volume = id => control(id).level;
+  const previousVolume = id => control(id).saved;
+  const silentForMe = id => !volume(0) || !volume(id);
   function setVolume(id, level, save = false) {
-    if (!validId(id) || !Number.isFinite(level)) return;
+    if ((id !== 0 && !validId(id)) || !Number.isFinite(level)) return;
     level = Math.max(0, Math.min(200, Math.round(level)));
-    volumes.set(id, level);
-    const peer = peers.get(id);
-    if (peer) adjustGain(peer, true);
-    if (save) {
-      try {
-        if (level === 100) localStorage.removeItem(volumeKey(id));
-        else localStorage.setItem(volumeKey(id), String(level));
-      } catch { onError('Не удалось сохранить громкость собеседника.'); }
+    const entry = control(id), was = entry.level;
+    entry.level = level;
+    if (level !== was) {
+      const toggle = !was !== !level;
+      for (const peer of peers.values()) {
+        if (id && peer.id !== id) continue;
+        if (toggle) syncPeer(peer,true);
+        else adjustGain(peer,true);
+      }
+      if (toggle) {
+        syncMeters();
+        voice.onVolumeChange?.(id);
+      }
     }
+    if (!save) return;
+    if (level) entry.saved = level;
+    try {
+      if (level === 100) localStorage.removeItem(entry.key);
+      else localStorage.setItem(entry.key, String(level));
+      if (!level) localStorage.setItem(entry.key+'.restore',String(entry.saved));
+      else localStorage.removeItem(entry.key+'.restore');
+    } catch { onError('Не удалось сохранить громкость.'); }
   }
   function adjustGain(peer, smooth = false) {
     if (!peer.output) return;
     const gain = peer.output.gain, now = peer.output.context.currentTime;
-    const value = voice.deafened || peer.serverMuted ? 0 : volume(peer.id) / 100;
+    const value = voice.deafened || peer.serverMuted ? 0 : volume(peer.id) * volume(0) / 10000;
     gain.cancelScheduledValues(now);
     if (smooth && value > 0) gain.setTargetAtTime(value, now, .008);
     else gain.setValueAtTime(value, now);
@@ -210,7 +233,7 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
     },
     speaking: id => speakers.has(Number(id)),
     onSpeakingChange: null,
-    join, leave, update, retryFailed, volume, setVolume,
+    join, leave, update, retryFailed, volume, setVolume, previousVolume,
     toggleMute() {
       if (voice.serverMuted) return;
       if (voice.mic.missing) return onError('Подключите микрофон в настройках звука.');
@@ -227,11 +250,12 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
     },
   };
 
-  function syncPeer(peer) {
-    const silent = voice.deafened || peer.serverMuted;
-    if (peer.track) peer.track.enabled = !peer.serverMuted;
+  function syncPeer(peer, smooth = false) {
+    const blocked = peer.serverMuted || silentForMe(peer.id);
+    const silent = voice.deafened || blocked;
+    if (peer.track) peer.track.enabled = !blocked;
     peer.route?.mute(silent);
-    adjustGain(peer);
+    adjustGain(peer,smooth);
   }
 
   function syncAudio() {
@@ -328,7 +352,7 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
   function samplePeers() {
     const now = performance.now();
     for (const peer of peers.values()) {
-      if (!peer.meter || peer.serverMuted) continue;
+      if (!peer.meter || peer.serverMuted || silentForMe(peer.id)) continue;
       if (!peer.route && (peer.pc.connectionState !== 'connected' || peer.track.muted || peer.track.readyState !== 'live')) {
         peer.until = 0;
       } else {
@@ -354,7 +378,7 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
     let active = false;
     const visible = !voice.deafened && !document.hidden;
     for (const peer of peers.values()) {
-      if (visible && peer.meter && !peer.serverMuted && (peer.route || peer.pc.connectionState === 'connected')) active = true;
+      if (visible && peer.meter && !peer.serverMuted && !silentForMe(peer.id) && (peer.route || peer.pc.connectionState === 'connected')) active = true;
       else {
         peer.until = 0;
         highlight(peer.id, false);
@@ -650,7 +674,7 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
         if (!current()) return;
         peer.confirmed = true;
       }
-      const route = await relay.add(remote, key, voice.deafened || peer.serverMuted, current,
+      const route = await relay.add(remote, key, voice.deafened || peer.serverMuted || silentForMe(peer.id), current,
         retry => recover(peer, retry, unavailable), peer.v4);
       if (!current()) return route?.close();
       peer.route = route;
@@ -680,7 +704,7 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
       if (peer.failed || peers.get(peer.id) !== peer) return;
       if (track.kind === 'video' && peer.v5) return voice.video.receive(peer, transceiver);
       if (track.kind !== 'audio') return;
-      track.enabled = !peer.serverMuted;
+      track.enabled = !peer.serverMuted && !silentForMe(peer.id);
       audio.srcObject = new MediaStream([track]);
       audio.play().catch(() => connectionError(peer, 'Не удалось воспроизвести звук.'));
       peer.track = track;

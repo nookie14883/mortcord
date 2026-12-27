@@ -24,7 +24,10 @@
 #micPanel .mic-calibration {margin:14px 0 10px;font-weight:600}
 #micPanel #autoHint {font-variant-numeric:tabular-nums}
 #micPanel .mic-toggle small {font-weight:400}
-.mic-levels,.mic-filters {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:22px}
+.mic-levels,.mic-filters,.output-levels {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:22px}
+.output-levels {margin:12px 0}
+.output-levels .cue-volume {margin:0;gap:8px}
+.output-levels .mic-range {min-width:0}
 #voiceGate[hidden]+.mic-range {grid-column:1/-1}
 #micPanel .mic-range {margin:0;row-gap:3px;column-gap:4px}
 #micPanel .mic-range label,#micPanel output {font-size:13px}
@@ -37,7 +40,7 @@
 @media (max-width:510px) {
   #micPanel .audio-devices {display:grid;grid-template-columns:minmax(0,1fr);gap:7px}
   #dialog:has(#micPanel) {padding:16px}
-  .mic-levels,.mic-filters {grid-template-columns:minmax(0,1fr);gap:8px}
+  .mic-levels,.mic-filters,.output-levels {grid-template-columns:minmax(0,1fr);gap:8px}
   #micPanel .mic-monitor {gap:8px}
   #micPanel #micTest {padding:0 8px;min-width:0}
   #micPanel .mic-readout div {align-items:end}

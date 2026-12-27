@@ -203,6 +203,8 @@ export function audioControls(voice,dialog,modal,notify) {
     if(!mic.routing) choose(byId('micOutput'),mic.outputId,'Вывод недоступен')
     byId('micCues').value=voice.sounds.volume
     byId('readCues').textContent=voice.sounds.volume+' %'
+    byId('micVoices').value=voice.volume?.(0)??100
+    byId('readVoices').textContent=byId('micVoices').value+' %'
     preview(el)
     updateDisplay()
   }
@@ -332,8 +334,11 @@ export function audioControls(voice,dialog,modal,notify) {
         ${toggle('Echo','Подавление эха')}
       </div>
       ${toggle('Balance','Выровнять голоса<small>Меньше перепадов громкости между собеседниками</small>')}
-      <div class="cue-volume">${range('Cues','Звуки звонка',0,100)}
-        <button type="button" class="secondary" id="cuePreview" title="Послушать звук входа" aria-label="Послушать звук входа">${icon('volume',18)}</button>
+      <div class="output-levels">
+        ${range('Voices','Голоса',0,200)}
+        <div class="cue-volume">${range('Cues','Сигналы',0,100)}
+          <button type="button" class="secondary" id="cuePreview" title="Послушать звук входа" aria-label="Послушать звук входа">${icon('volume',18)}</button>
+        </div>
       </div>
       </fieldset>
       <div id="micError" role="alert"></div>
@@ -351,6 +356,7 @@ export function audioControls(voice,dialog,modal,notify) {
       if(button.id==='micReset') {
         stopCue()
         voice.setBalance?.(true)
+        voice.setVolume(0,100,true)
         voice.sounds.setVolume()
         if(mic.outputId) await outputDevice('')
         await apply({mode:'voice',gain:100,threshold:-45,key:'F8',noise:true,echo:true,agc:false,calibrate:false,deviceId:'',global:false})
@@ -368,10 +374,18 @@ export function audioControls(voice,dialog,modal,notify) {
         finally {if(el.isConnected && dialog.open) draw()}
       }
     })
+    el.addEventListener('change',e=>{
+      if(e.target.id==='micVoices') voice.setVolume(0,e.target.valueAsNumber,true)
+    })
     el.addEventListener('input',e=>{
       const t=e.target
       if(!t.matches('input,select')) return
       if(t.id==='micOutput') return outputDevice(t.value)
+      if(t.id==='micVoices') {
+        voice.setVolume(0,t.valueAsNumber)
+        byId('readVoices').textContent=t.value+' %'
+        return
+      }
       if(t.id==='micBalance') {
         voice.setBalance?.(t.checked)
         return

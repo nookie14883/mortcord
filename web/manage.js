@@ -74,6 +74,17 @@ export function management({context,dialog,modal,api,refresh,notify,escape,actio
   const item=(action,glyph,text,id='',danger=false,pressed=false)=>
     `<button type="button" class="row ${danger?'danger':''}" role="menuitem" data-action="${action}" data-id="${id}" aria-pressed="${pressed}">${icon(glyph,17)}${escape(text)}</button>`
   const admin=s=>['owner','admin'].includes(s.member.role)
+  const muteLabel=(id,level)=>level ? (id?'Выключить у себя':'Выключить голоса') : 'Вернуть звук'
+  function volumeMenu(voice,id) {
+    const level=voice.volume(id)
+    return `<div class="listen">
+      <button type="button" class="listen-mute" aria-pressed="${!level}">${icon(level?'volume':'volumeOff',16)}${muteLabel(id,level)}</button>
+      <output for="listenVolume">${level}%</output>
+      <button type="button" class="listen-reset" aria-label="Вернуть 100%" title="Вернуть 100%">${icon('restore',14)}</button>
+      <input type="range" id="listenVolume" data-id="${id}" min="0" max="200" value="${level}"
+        aria-label="${id?'Громкость участника':'Громкость голосов'}" aria-valuetext="${level}%">
+    </div>`
+  }
   let origin
   function close(focus=false) {
     if(menu.hidden) return
@@ -86,12 +97,15 @@ export function management({context,dialog,modal,api,refresh,notify,escape,actio
     close()
     const {state,server,rights,users,voice}=context()
     if(!server || dialog.open || e.target.closest('input,textarea,select')) return
-    const node=e.target.closest('.channel-line')?.querySelector('.channel')||
+    const node=e.target.closest('#call [data-action=deafen]')||e.target.closest('.channel-line')?.querySelector('.channel')||
       e.target.closest('.server-tile,.cover,.channel,.group-head,.listener,[data-action=member],.message .avatar,#channels,#servers,#profile')
     if(!node) return
     const id=Number(node.dataset.id||node.dataset.userId)
     let rows='',heading='',sid=server.id
-    if(node.matches('.server-tile,.cover')) {
+    if(node.matches('[data-action=deafen]')) {
+      heading='Громкость голосов'
+      rows=volumeMenu(voice,0)+item('audio','audio','Микрофон и звук')
+    } else if(node.matches('.server-tile,.cover')) {
       const current=node.matches('.cover')?server:state.servers.find(s=>s.id===id)
       if(!current) return
       sid=current.id
@@ -113,13 +127,7 @@ export function management({context,dialog,modal,api,refresh,notify,escape,actio
         rows=item('profile','settings','Мой профиль')+item('userAvatar','image','Изменить аватар')+item('audio','audio','Микрофон и звук')
         if(inVoice && voice.channelId) rows+=item('mute','muted',voice.muted?'Включить микрофон':'Отключить микрофон')
       } else {
-        const value=voice.volume(who)
-        if(inVoice) rows=`<div class="listen">
-          <label for="listenVolume">${icon('volume',15)}Громкость</label>
-          <output for="listenVolume">${value}%</output>
-          <button type="button" class="listen-reset" aria-label="Вернуть 100%" title="Вернуть 100%">${icon('restore',14)}</button>
-          <input type="range" id="listenVolume" data-id="${who}" min="0" max="200" value="${value}" aria-valuetext="${value}%">
-        </div>`
+        if(inVoice) rows=volumeMenu(voice,who)
         if(person && rights.write) rows+=item('mention','mention','Упомянуть',who)
         if(person) rows+=item('member','people','Профиль',who)
         if(person?.canAssign) rows+=item('quickRole','shield','Назначить роль',who)
@@ -171,10 +179,15 @@ export function management({context,dialog,modal,api,refresh,notify,escape,actio
   window.addEventListener('resize',()=>close())
   window.addEventListener('blur',()=>close())
   function changeVolume(input,save) {
-    const level=input.valueAsNumber
+    const level=input.valueAsNumber, id=Number(input.dataset.id)
     input.setAttribute('aria-valuetext',level+'%')
     menu.querySelector('output').value=level+'%'
-    context().voice.setVolume(Number(input.dataset.id),level,save)
+    const mute=menu.querySelector('.listen-mute')
+    if(mute.getAttribute('aria-pressed')!==String(!level)) {
+      mute.setAttribute('aria-pressed',String(!level))
+      mute.innerHTML=icon(level?'volume':'volumeOff',16)+muteLabel(id,level)
+    }
+    context().voice.setVolume(id,level,save)
   }
   menu.addEventListener('input',e=>{if(e.target.id==='listenVolume')changeVolume(e.target,false)})
   menu.addEventListener('change',e=>{if(e.target.id==='listenVolume')changeVolume(e.target,true)})
@@ -197,11 +210,13 @@ export function management({context,dialog,modal,api,refresh,notify,escape,actio
     e.stopPropagation()
     const button=e.target.closest('button')
     if(e.target.closest('.listen')) {
-      if(button?.matches('.listen-reset')) {
+      if(button?.matches('.listen-reset,.listen-mute')) {
         const slider=menu.querySelector('input')
-        slider.value='100'
+        const id=Number(slider.dataset.id)
+        const reset=button.matches('.listen-reset')
+        slider.value=reset?100:slider.valueAsNumber?0:context().voice.previousVolume(id)
         changeVolume(slider,true)
-        slider.focus()
+        if(reset) slider.focus()
       }
       return
     }

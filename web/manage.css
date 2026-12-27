@@ -10,7 +10,12 @@
 #actions .danger,#actions .danger:is(:hover,:focus-visible) {color:var(--danger)}
 #actions .danger:is(:hover,:focus-visible) {background:color-mix(in srgb,var(--danger) 12%,transparent)}
 #actions .listen {display:grid;grid-template-columns:1fr auto auto;align-items:center;gap:4px;padding:3px 10px 10px;border-bottom:1px solid var(--line);margin-bottom:5px}
-.listen label {display:flex;align-items:center;gap:8px;font-size:13px;font-weight:600;color:var(--fg);margin:0}
+.listen-mute {display:flex;align-items:center;justify-content:flex-start;gap:7px;min-height:30px;font-size:13px;font-weight:600;color:var(--fg);padding:0 4px;margin-left:-4px}
+.listen-mute[aria-pressed=true],.listen-mute:hover {color:var(--accent);background:var(--active)}
+.listener .local-silent {display:flex;margin-left:auto;color:var(--accent)}
+.listener .local-silent+.restriction {margin-left:0}
+#call .restore-voices {gap:6px;padding:4px 8px;font-weight:600;font-size:12px;background:var(--active);color:var(--accent)}
+#call .restore-voices:hover {background:var(--accent);color:var(--accent-ink)}
 .listen output {font-size:13px;color:var(--accent);font-variant-numeric:tabular-nums}
 .listen-reset {width:23px;height:23px;color:var(--muted)}
 .listen-reset:hover {background:var(--active);color:var(--fg)}

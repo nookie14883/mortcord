@@ -224,7 +224,36 @@ async function main() {
     await volume.fill('0')
     await owner.waitForFunction(()=>measure().rms===0)
     await volume.fill('150')
+    // Measure the settled tone, not the first transient as the decoder restarts.
+    const levelBefore=await (await owner.waitForFunction(()=>{
+      const {rms,peak}=measure()
+      if (rms>.1 && Math.abs(peak-940)<70) return rms
+    },null,{polling:60})).jsonValue()
+    stage = 'Личное отключение резервного голоса'
+    await owner.click('#actions .listen-mute')
+    await owner.waitForFunction(()=>measure().rms===0)
+    await owner.locator('#channels .listener .local-silent').waitFor()
+    await owner.click('#actions .listen-mute')
+    assert.equal(await volume.inputValue(),'150')
+    stage = 'Возврат личной громкости'
     await owner.waitForFunction(()=>measure().rms>.1)
+    await owner.keyboard.press('Escape')
+    stage = 'Общая громкость резервного голоса'
+    await owner.locator('#call [data-action=deafen]').click({button:'right'})
+    await volume.fill('35')
+    await owner.waitForFunction(r=>{
+      const {rms,peak}=measure()
+      return Math.abs(peak-940)<70 && rms>r*.22 && rms<r*.49
+    },levelBefore)
+    stage = 'Отключение всех собеседников'
+    await owner.click('#actions .listen-mute')
+    await owner.waitForFunction(()=>measure().rms===0)
+    assert.ok(await owner.evaluate(()=>window.mic.enabled))
+    stage = 'Сброс общей громкости'
+    await owner.click('#actions .listen-reset')
+    await owner.waitForFunction(()=>measure().rms>.1)
+    await owner.keyboard.press('Escape')
+    await owner.locator('#channels .listener').filter({hasText:'Борис'}).click({button:'right'})
     await owner.locator('#actions .listen-reset').click()
     await owner.keyboard.press('Escape')
     await sound()
@@ -350,6 +379,7 @@ async function main() {
       console.error(await p.evaluate(()=>({
         status:document.querySelector('#call')?.textContent?.trim(),
         notice:document.querySelector('#notice')?.textContent,
+        level:document.querySelector('#listenVolume')?.value, sound:window.measure?.(),
         v6:window.relayTest?.joins.map(j=>j.v6), blocked:window.relayTest?.blocked,
         changes:window.relayTest?.fallback.length,posts:window.relayTest?.posts.length,
         frames:window.relayTest?.frames.length
