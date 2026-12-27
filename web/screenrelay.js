@@ -1,0 +1,288 @@
+// One VP8 encoder and one upload per call. The service forwards ciphertext
+// and only the recipient's wrapped packet key. No use of the chat/file API.
+import {encodeScreen, decodeScreen} from './screencodec.js';
+export {screenCodecAvailable} from './screencodec.js';
+
+const CAP = 44500, HEADER = 17, MAX_FRAME = 126000;
+const utf8 = new TextEncoder();
+const base64 = bytes => btoa(String.fromCharCode(...bytes));
+function raw(value, min, max) {
+  if (typeof value !== 'string' || value.length < min || value.length > max) throw Error();
+  const string = atob(value);
+  const bytes = new Uint8Array(string.length);
+  for (let i=0; i<bytes.length; i++) bytes[i] = string.charCodeAt(i);
+  return bytes;
+}
+const aes = bytes => crypto.subtle.importKey('raw', bytes, 'AES-GCM', false, ['encrypt','decrypt']);
+async function encrypt(key, bytes, label) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const data = await crypto.subtle.encrypt({name:'AES-GCM', iv, additionalData:utf8.encode(label)}, key, bytes);
+  const sealed = new Uint8Array(12 + data.byteLength);
+  sealed.set(iv);
+  sealed.set(new Uint8Array(data), 12);
+  return base64(sealed);
+}
+async function decrypt(key, bytes, label) {
+  const data = await crypto.subtle.decrypt({name:'AES-GCM', iv:bytes.subarray(0,12),
+    additionalData:utf8.encode(label)}, key, bytes.subarray(12));
+  return new Uint8Array(data);
+}
+async function seal(bytes, targets, label) {
+  const secret = crypto.getRandomValues(new Uint8Array(32));
+  const [data, keys] = await Promise.all([
+    aes(secret).then(key => encrypt(key, bytes, label)),
+    Promise.all(targets.map(async p => p.session+':'+await encrypt(p.route.videoKey, secret, label+':'+p.session))),
+  ]);
+  return [keys.join(','), data];
+}
+
+// Each POST may contain several small frames or a slice of a large keyframe.
+// The header is authenticated together with the picture. Never queue a long
+// recording behind slow HTTPS. Skip to a new keyframe instead.
+function publisher(intent, fail) {
+  const queue = [];
+  let serial = 0, closed = false, encoder;
+  const restart = () => {
+    queue.length = 0;
+    encoder?.adapt(true);
+    encoder?.keyframe();
+  };
+  const output = (bytes, key) => {
+    if (closed) return;
+    if (queue.length >= 12 || bytes.length > MAX_FRAME) {
+      restart();
+      return;
+    }
+    queue.push({bytes, key, id:++serial, offset:0, time:performance.now()});
+  };
+  encoder = encodeScreen(intent.track, {...intent.profile, kind:intent.kind}, output, fail);
+  return {
+    intent, restart, adapt:busy => encoder.adapt(busy),
+    close() {closed = true; encoder.close(); queue.length = 0;},
+    take(limit, now) {
+      if (!queue.length || limit < HEADER + 64) return;
+      if (now - queue[0].time > 600) { restart(); return; }
+      const buffer = new Uint8Array(limit);
+      const view = new DataView(buffer.buffer);
+      let pos = 0;
+      buffer[pos++] = intent.kind === 'screen' ? 1 : 2;
+      while (queue.length && pos + HEADER < limit) {
+        const row = queue[0];
+        view.setUint8(pos++, row.key ? 1 : 0);
+        view.setUint32(pos, row.id); pos += 4;
+        view.setUint32(pos, row.time); pos += 4;
+        view.setUint32(pos, row.bytes.length); pos += 4;
+        view.setUint32(pos, row.offset); pos += 4;
+        const n = Math.min(row.bytes.length - row.offset, limit - pos);
+        buffer.set(row.bytes.subarray(row.offset, row.offset + n), pos);
+        row.offset += n;
+        pos += n;
+        if (row.offset === row.bytes.length) queue.shift();
+      }
+      return buffer.subarray(0,pos);
+    }
+  };
+}
+
+function subscriber(peer, show, remove, fail) {
+  const kind = peer.videoKind;
+  let decoder, part, last, visible = false, at = performance.now();
+  let due = 0, timestamp, timer;
+  const pending = [];
+  function reset() {
+    clearTimeout(timer);
+    pending.length = 0;
+    due = 0;
+    timestamp = null;
+    last = part = null;
+    decoder?.reset();
+  }
+  function close() {
+    reset();
+    if (visible) remove(peer.id);
+    decoder?.close();
+    decoder = part = last = null;
+    visible = false;
+  }
+  // Two frames commonly arrive in a single HTTPS response. Restore their
+  // original spacing without building a queue behind a slow connection.
+  function play() {
+    const now = performance.now();
+    while (pending.length) {
+      const {time,frame,key} = pending[0];
+      if (time>now+1) {
+        timer = setTimeout(play, time-now);
+        return;
+      }
+      pending.shift();
+      if (!decoder.push(frame,key)) return reset();
+      at = now;
+      if (!visible) {
+        visible = true;
+        show(peer.id, decoder.track, kind);
+      }
+    }
+  }
+  return {
+    peer, kind, close, reset,
+    expire(now) {if (visible && now-at > 3000) close();},
+    push(bytes) {
+      if (bytes[0] !== (kind === 'screen' ? 1 : 2)) return;
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      let pos = 1, count = 0;
+      while (pos < bytes.length) {
+        if (++count > 12 || bytes.length - pos <= HEADER) return reset();
+        const key = view.getUint8(pos++);
+        const id = view.getUint32(pos); pos += 4;
+        const time = view.getUint32(pos); pos += 4;
+        const size = view.getUint32(pos); pos += 4;
+        const offset = view.getUint32(pos); pos += 4;
+        if (key > 1 || !id || size < 3 || size > MAX_FRAME || offset >= size) return reset();
+        if (!offset) {
+          if (!key && id !== last+1) reset();
+          part = {id, key, offset, time, data:new Uint8Array(size)};
+        }
+        if (!part || part.id !== id || part.time !== time || part.key !== key || part.offset !== offset ||
+            part.data.length !== size) return reset();
+        const n = Math.min(size-offset, bytes.length-pos);
+        part.data.set(bytes.subarray(pos,pos+n),offset);
+        part.offset += n;
+        pos += n;
+        if (part.offset < size) return;
+        const frame = part.data;
+        part = null;
+        if (pending.length >= 4) reset();
+        if (!key && !last) continue;
+        decoder ??= decodeScreen(fail);
+        const now = performance.now();
+        const gap = last ? Math.min(100,(time-timestamp)>>>0) : 0;
+        due = Math.min(now+100,Math.max(now,due+gap));
+        timestamp = time;
+        last = id;
+        pending.push({time:due,frame,key:!!key});
+        if (pending.length===1) play();
+      }
+    }
+  };
+}
+
+export function createScreenRelay({session, channel, exchange, notify}) {
+  const incoming = new Map(), seen = new WeakMap(), failed = new WeakSet();
+  let sender, targets = [], closed = false, flight, timer, next = 0, sequence = 0;
+  let failures = 0, credit = 80000, updated = performance.now(), stopVideo;
+  const label = (from,seq) => `mc-video1:${channel}:${from}:${seq}`;
+  function drop(peer) {
+    const sub = incoming.get(peer.session);
+    if (sub?.peer === peer) { incoming.delete(peer.session); sub.close(); }
+  }
+  function end() {
+    sender?.close();
+    sender = null;
+    targets = [];
+    flight?.abort();
+  }
+  function close() {
+    closed = true;
+    clearTimeout(timer);
+    end();
+    for (const sub of incoming.values()) sub.close();
+    incoming.clear();
+  }
+  function sync(peers, intent, show, remove, cancel) {
+    if (closed) return;
+    stopVideo = cancel;
+    const viewers = [];
+    for (const sub of incoming.values()) {
+      const p = sub.peer;
+      if (peers.get(p.id)!==p || !p.route || p.serverMuted || sub.kind!==p.videoKind) drop(p);
+    }
+    for (const p of peers.values()) {
+      if (!p.v6 || !p.route?.videoKey || p.failed || p.retryAt) continue;
+      if (intent?.live && intent.room.has(p.session)) viewers.push(p);
+      if (!p.videoKind || p.serverMuted) {failed.delete(p);continue;}
+      if (incoming.has(p.session) || failed.has(p)) continue;
+      const sub = subscriber(p,show,remove,()=>{
+        if (incoming.get(p.session)!==sub) return;
+        failed.add(p);
+        drop(p);
+        notify('Не удалось воспроизвести трансляцию. Проверьте обновления WebView2.');
+      });
+      incoming.set(p.session,sub);
+    }
+    if (sender && (sender.intent !== intent || !viewers.length)) end();
+    if (viewers.length) {
+      if (!sender) {
+        const fail = () => {
+          if (!closed && sender?.intent===intent) cancel('Не удалось закодировать видео. Попробуйте выбрать другое окно.');
+        };
+        try { sender = publisher(intent, () => queueMicrotask(fail)); }
+        catch {return cancel('В этой версии WebView2 недоступна передача видео.');}
+      } else if (viewers.some(p=>!targets.includes(p))) sender.restart();
+      targets = viewers;
+    }
+    pulse();
+  }
+  async function receive(frame, signal) {
+    const sub = incoming.get(frame?.from), seq = frame?.seq;
+    if (!sub || !Number.isSafeInteger(seq) || seq <= (seen.get(sub.peer)||0)) return;
+    const {peer} = sub;
+    const tag = label(frame.from,seq);
+    try {
+      const secret = await decrypt(peer.route.videoKey, raw(frame.key,80,80), tag+':'+session);
+      const bytes = await decrypt(await aes(secret), raw(frame.data,40,60000), tag);
+      if (signal.aborted || incoming.get(frame.from)!==sub) return;
+      seen.set(peer,seq);
+      sub.push(bytes);
+    } catch { if (incoming.get(frame.from)===sub) sub.reset(); }
+  }
+  // The audio clock also wakes this loop while the window is in the tray.
+  // No concurrent video POSTs. Their latency cannot stall voice or chat.
+  function pulse() {
+    if (closed || flight || (!sender && !incoming.size)) return;
+    const now = performance.now();
+    if (now < next) return;
+    clearTimeout(timer);
+    next = now + 102;
+    for (const sub of incoming.values()) sub.expire(now);
+    const request = flight = new AbortController();
+    tick(request.signal,now).finally(()=>{
+      flight = null;
+      if (!closed && (sender || incoming.size)) timer = setTimeout(pulse, Math.max(1,Math.ceil(next-performance.now())));
+    });
+  }
+  async function tick(signal, now) {
+    const source = sender, audience = targets;
+    const seq = ++sequence;
+    try {
+      // 220 kB/s including base64, with a small allowance for keyframes.
+      credit = Math.min(80000, credit + (now-updated)*220);
+      updated = now;
+      const bytes = source?.take(Math.min(CAP, Math.floor(credit*.74)), now);
+      const [to,data] = bytes ? await seal(bytes,audience,label(session,seq)) : ['',''];
+      if (signal.aborted) return;
+      if (bytes && audience.some(p=>!targets.includes(p) || !p.route)) return source.restart();
+      credit -= data.length;
+      const result = await exchange(channel,session,seq,to,data,signal);
+      if (signal.aborted) return;
+      if (!Array.isArray(result?.frames) || result.frames.length>8) throw Error();
+      failures = 0;
+      if (source) source.adapt(credit<10000 || performance.now()-now>215);
+      for (const frame of result.frames) {
+        if (signal.aborted) return;
+        await receive(frame,signal);
+      }
+    } catch (error) {
+      if (signal.aborted) return;
+      source?.restart();
+      next = performance.now() + Math.min(1500, 150 * 2**Math.min(failures,4));
+      if (error?.status===403 || error?.status===401) {
+        close();
+        if (source) stopVideo('Сервер остановил показ. Проверьте доступ к звонку.');
+        else notify('Видео недоступно. Для повторного подключения перезайдите в звонок.');
+      } else if (++failures >= 5 && source) {
+        stopVideo('Не удалось передать видео. Попробуйте снова, когда связь улучшится.');
+      }
+    }
+  }
+  return {sync, end, drop, close, pulse, get ready() {return !closed;}};
+}

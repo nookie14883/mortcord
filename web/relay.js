@@ -83,7 +83,7 @@ function clearQueue(route) {
 
 // Один кодер на звонок. Каждые 100 мс отправляем разные шифротексты только
 // нужным адресатам. Даже с закрытым микрофоном забираем звук собеседников.
-export function createRelay({session, channel, privateKey, context, stream, exchange, onStatus, epoch = () => 0}) {
+export function createRelay({session, channel, privateKey, context, stream, exchange, onStatus, onPulse, epoch = () => 0}) {
   const routes = new Map();
   const track = stream.getAudioTracks()[0];
   let encoder, controller, sequence = 0, pending = 0, failures = 0, resume = 0;
@@ -142,6 +142,7 @@ export function createRelay({session, channel, privateKey, context, stream, exch
 
   async function tick(data) {
     const now = performance.now();
+    onPulse?.();
     for (const route of routes.values()) if (route.queue.size) drain(route);
     // Не копим старую речь при плохом соединении или после сна компьютера.
     if (!controller || rejected || now < resume || now < nextTick || pending >= 3) return;
@@ -236,7 +237,7 @@ export function createRelay({session, channel, privateKey, context, stream, exch
         }, epoch);
       }
       return {
-        node:decoder.node, close:remove,
+        node:decoder.node, close:remove, videoKey:key,
         mute(value) {
           if (route.silent === value) return;
           route.silent = value;

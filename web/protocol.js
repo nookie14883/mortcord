@@ -76,11 +76,12 @@ export function checkState(data) {
   unique(voice?.members,64)
   if(data.magicRequests!==undefined && (!list(data.magicRequests,4)||data.magicRequests.some(r=>
     !id(r?.user)||!id(r.server)||!id(r.channel)||!string(r.key,130)||!/^04[0-9a-f]{128}$/.test(r.key)))) throw invalid()
-  if([voice.relay,voice.magic,voice.status,voice.video].some(v=>v!==undefined && typeof v!=='boolean')
+  if([voice.relay,voice.magic,voice.status,voice.video,voice.videoRelay].some(v=>v!==undefined && typeof v!=='boolean')
      || voice.members.some(m=>!rooms.get(m.channel)?.has(m.id) || !id(m.session) || typeof m.muted!=='boolean'
        || (m.status!==undefined && !['mic','deaf','on'].includes(m.status))
        || (m.v4!==undefined && typeof m.v4!=='boolean')
        || (m.v5!==undefined && typeof m.v5!=='boolean')
+       || (m.v6!==undefined && (typeof m.v6!=='boolean'||(m.v6 && (!m.v5 || !voice.videoRelay))))
        || (m.video!==undefined && (!m.v5 || !['screen','camera'].includes(m.video)))
        || (m.key!==undefined && (!string(m.key,130) || !/^04[0-9a-f]{128}$/.test(m.key)))
        || (m.relay!==undefined && (typeof m.relay!=='boolean' || !m.key)))

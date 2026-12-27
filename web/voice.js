@@ -2,6 +2,7 @@ import {createMic, SPEECH_POWER} from './mic.js';
 import {createSounds} from './sounds.js';
 import {voiceKeys, createRelay, temporary} from './relay.js';
 import {createVideo, videoCodecs} from './video.js';
+import {createScreenRelay, screenCodecAvailable} from './screenrelay.js';
 
 const MAX_SDP = 16 * 1024;
 const MAX_ROOM = 8;
@@ -99,7 +100,7 @@ function preferOpus(sdp) {
 }
 
 // Optional config object or async provider, evaluated once per explicit join.
-export function createVoice(api, onChange, onError, config = {}, storagePrefix = 'mortcord.', exchange) {
+export function createVoice(api, onChange, onError, config = {}, storagePrefix = 'mortcord.', exchange, exchangeVideo) {
   const peers = new Map();
   const volumes = new Map();
   const volumeKey = id => storagePrefix + 'listen.' + id;
@@ -136,7 +137,7 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
   const samples = new Float32Array(2048);
   const speechEnergy = samples.length * SPEECH_POWER;
   let stream, session, timeout, options, selfId, meterTimer, generation = 0;
-  let relay, report, codecs;
+  let relay, report, codecs, videoRelay;
   let lastPeerCue = -Infinity;
   const sounds = createSounds(storagePrefix);
   const capture = createMic(storagePrefix, () => voice.connecting || voice.channelId !== null, message => {
@@ -145,7 +146,7 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
   }, localSpeech);
   const voice = {
     sounds,
-    video: createVideo(peers, () => ({selfId, enabled:!!codecs && !!report, muted:voice.serverMuted}),
+    video: createVideo(peers, () => ({selfId, enabled:!!codecs && !!report, muted:voice.serverMuted, videoRelay}),
       () => { publishStatus(); onChange(); }, onError, storagePrefix),
     mic: capture.mic,
     channelId: null, connecting: false, muted: false, deafened: false, serverMuted: false,
@@ -382,6 +383,8 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
     clearTimeout(timeout);
     codecs = null;
     voice.video.clear();
+    videoRelay?.close();
+    videoRelay = null;
     for (const id of peers.keys()) closePeer(id);
     relay?.close();
     relay = null;
@@ -408,7 +411,7 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
     return endSession(previous);
   }
 
-  async function join(channelId, supported = false, magicEnabled = false, videoEnabled = false) {
+  async function join(channelId, supported = false, magicEnabled = false, videoEnabled = false, screenEnabled = false) {
     if (!validId(channelId)) return onError('Неверный голосовой канал.');
     if (voice.connecting) return;
     if (voice.channelId === channelId) {
@@ -440,14 +443,17 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
       stream = processed;
       watchdog();
       codecs = keys && videoEnabled === true ? videoCodecs() : null;
-      const version = codecs ? 'v5' : magicEnabled === true ? 'v4' : 'v3';
+      const backup = codecs && screenEnabled && exchangeVideo && screenCodecAvailable();
+      const version = backup ? 'v6' : codecs ? 'v5' : magicEnabled === true ? 'v4' : 'v3';
       const joined = await api('voice_join', channelId, ...(keys ? [version, keys.publicKey] : ['v2']));
       if (!validId(joined?.session)) throw new Error('Сервер не подтвердил голосовую сессию.');
       if (attempt !== generation) return endSession(joined.session);
       session = joined.session;
+      if (backup) videoRelay = createScreenRelay({session, channel:channelId, exchange:exchangeVideo, notify:onError});
       capture.context.addEventListener('statechange', resumeAudio);
       if (keys) relay = createRelay({session, channel:channelId, privateKey:keys.privateKey,
-        context:capture.context, stream, exchange, onStatus:onChange, epoch:() => capture.epoch});
+        context:capture.context, stream, exchange, onStatus:onChange,
+        onPulse:() => videoRelay?.pulse(), epoch:() => capture.epoch});
       voice.serverMuted = joined.muted !== false;
       // Joining as a listener never consents to opening the mic later.
       if (voice.serverMuted) voice.muted = true;
@@ -572,6 +578,7 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
     // Replace the object as well as closing the PC. A late answer, timer or
     // rejected play() from the previous route must not touch the new one.
     const peer = {id, key, session:remote, serverMuted, relay:true, v4:previous.v4, confirmed,
+      v5:previous.v5, v6:previous.v6, videoKind:previous.videoKind,
       retries:previous.retries || 0,
       connected:!previous.failed && previous.connected};
     peers.set(id, peer);
@@ -592,6 +599,7 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
       syncPeer(peer);
       watchAudio(peer, route.node);
       connected(peer);
+      voice.video.sync();
       onChange();
     } catch (error) {
       recover(peer, temporary(error), unavailable);
@@ -600,7 +608,7 @@ export function createVoice(api, onChange, onError, config = {}, storagePrefix =
 
   function connect(member, video = !!codecs && member.v5 === true) {
     const peer = {id:member.id, session:member.session, serverMuted:member.muted !== false,
-      key:relay && member.key, v4:member.v4 === true, v5:video, videoKind:member.video};
+      key:relay && member.key, v4:member.v4 === true, v5:video, v6:member.v6 === true, videoKind:member.video};
     peers.set(peer.id, peer);
     if (peer.key && member.relay) return fallback(peer, true);
     try { peer.pc = new RTCPeerConnection(video ? {...options, bundlePolicy:'max-bundle'} : options); }

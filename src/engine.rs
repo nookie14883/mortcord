@@ -359,6 +359,8 @@ fn check_fields(op: &str, args: &[&str]) -> Result<(), String> {
             ("channel_save", 4) => 1024,
             ("file_put", 4) => 44 * 1024,
             ("voice_signal", 2) | ("voice_media", 3) => 16 * 1024,
+            ("voice_video", 3) => 7 * (16 + 2 + 80),
+            ("voice_video", 4) => 60_000,
             _ => 256,
         };
         if arg.len() > max {
@@ -789,16 +791,11 @@ impl Engine {
             }
             ("magic_join", [key]) => self.join_magic(me, key, time),
             ("magic_admit" | "magic_grant" | "magic_seek" | "magic_join", _) => Err(INVALID.into()),
-            ("voice_join", [channel, "v4" | "v5", key]) => {
+            ("voice_join", [channel, "v4" | "v5" | "v6", key]) => {
                 let channel = id(channel)?;
                 let (i, _) = self.allowed(me, channel, ChannelAccess::JoinVoice)?;
-                self.voice.join_modern(
-                    me,
-                    channel,
-                    self.servers[i].muted(me).voice,
-                    key,
-                    args[1] == "v5",
-                )
+                self.voice
+                    .join_modern(me, channel, self.servers[i].muted(me).voice, key, args[1])
             }
             ("voice_join", [channel] | [channel, "v2"] | [channel, "v3", _]) => {
                 let (i, _) = self.allowed(me, id(channel)?, ChannelAccess::JoinVoice)?;
@@ -815,16 +812,21 @@ impl Engine {
                 self.allowed(id(to)?, channel, ChannelAccess::JoinVoice)?;
                 self.voice.execute(me, op, args)
             }
-            ("voice_media", [channel, _, _, _]) => {
+            ("voice_media", [channel, _, _, _]) | ("voice_video", [channel, _, _, _, _]) => {
                 let (i, j) = self.allowed(me, id(channel)?, ChannelAccess::JoinVoice)?;
                 let server = &self.servers[i];
-                self.voice.media(me, args, |uid| {
+                let mute_status = |uid| {
                     server
                         .can_use(uid, &server.channels[j])
                         .then(|| server.muted(uid).voice)
-                })
+                };
+                if op == "voice_video" {
+                    self.voice.video(me, args, mute_status)
+                } else {
+                    self.voice.media(me, args, mute_status)
+                }
             }
-            ("voice_media" | "voice_fallback", _) => Err(INVALID.into()),
+            ("voice_media" | "voice_video" | "voice_fallback", _) => Err(INVALID.into()),
             ("disconnect", [server, target]) => {
                 if let Some(beta) = &mut self.beta {
                     beta.admit(me, op)?;
@@ -3008,6 +3010,68 @@ mod tests {
             e.execute(A, "voice_media", &["9", "1", "4", &incoming])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn video_relay_is_ephemeral_and_stops_with_channel_permissions() {
+        let path = temp_journal("video");
+        let mut e = Engine::open_beta(&path, A).unwrap();
+        e.voice = Voice::default();
+        e.execute(A, "start", &["Лина"]).unwrap();
+        e.execute(A, "create_server", &["Команда"]).unwrap();
+        e.execute(A, "invite", &["2", CODE]).unwrap();
+        e.execute(B, "start", &["Тим", CODE]).unwrap();
+        e.execute(A, "create_channel", &["2", "voice", "Закрытый", "1"])
+            .unwrap();
+        let key = format!("04{}", "ab".repeat(64));
+        assert!(e.execute(B, "voice_join", &["10", "v6", &key]).is_err());
+        e.execute(A, "role", &["2", "8", "admin"]).unwrap();
+        let remaining = e.journal.remaining;
+        for token in [A, B] {
+            e.execute(token, "voice_join", &["10", "v6", &key]).unwrap();
+        }
+        e.execute(A, "voice_status", &["1", "on", "screen"])
+            .unwrap();
+        let target = format!("2:{}", "a".repeat(80));
+        let data = "T".repeat(60_000);
+        let send = ["10", "1", "1", &target, &data];
+        assert!(e.execute(A, "voice_video", &send).is_err());
+        e.execute(A, "voice_fallback", &["10", "1", "8", "2"])
+            .unwrap();
+        let seen = e.users[&7].seen;
+        e.execute(A, "voice_video", &send).unwrap();
+        assert_eq!(e.users[&7].seen, seen);
+        assert!(
+            e.execute(B, "voice_video", &["10", "2", "1", "", ""])
+                .unwrap()
+                .contains(&data)
+        );
+        assert!(
+            e.execute(
+                A,
+                "voice_video",
+                &["10", "1", "2", &target, &"T".repeat(60_004)]
+            )
+            .is_err()
+        );
+        assert!(e.execute(A, "voice_video", &["10", "1", "2", ""]).is_err());
+        e.execute(A, "voice_video", &["10", "1", "2", &target, &data])
+            .unwrap();
+        assert_eq!(e.journal.remaining, remaining);
+        e.execute(A, "role", &["2", "8", "member"]).unwrap();
+        assert!(
+            e.execute(B, "voice_video", &["10", "2", "2", "", ""])
+                .is_err()
+        );
+        assert!(
+            e.execute(A, "voice_video", &["10", "1", "3", &target, &data])
+                .is_err()
+        );
+        drop(e);
+        let log = std::fs::read_to_string(path).unwrap();
+        for value in ["voice_video", key.as_str(), &target, &data] {
+            assert!(!log.contains(value));
+        }
     }
 
     #[test]

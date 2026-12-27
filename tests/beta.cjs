@@ -16,13 +16,13 @@ assert.equal(path.dirname(target), root)
 assert.equal(path.dirname(exe), path.join(target, 'debug'))
 const host = 'http://127.0.0.1:4141'
 const api = 'http://127.0.0.1:47831/mortcord/v1'
-const version = '0.13.0'
+const version = '0.14.0'
 const hash = text => createHash('sha256').update(text, 'ascii').digest('hex')
 const random = size => randomBytes(size).toString('hex')
 const assets = new Set(['index.html', 'app.js', 'profile.js', 'protocol.js', 'icons.js', 'voice.js', 'sounds.js', 'sealed.js','mic.js','audio.js','settings.css','updates.js','manage.js','manage.css','invitations.js',
   'style.css', 'setup.css', 'roles.js', 'roles.css', 'mark.svg', 'files.js', 'horizon.svg','timeline.js','relay.js','codec.js',
   'audio.css','video.js','video.css','mentions.js','mentions.css','replies.js','chat.css','cards.js','cards.css','banner.js','peek.js',
-  'drafts.js','switcher.js','switcher.css'])
+  'drafts.js','switcher.js','switcher.css','screenrelay.js','screencodec.js'])
 const errors = []
 const requests = []
 let stage = 'Запуск тестового API'
@@ -285,7 +285,7 @@ async function magic(browser,admin,participant,server,history,key) {
   assert.deepEqual(state.servers.map(s=>s.id),[server.id])
   assert.equal(state.servers[0].members.find(m=>m.id===state.me)?.role,'member')
   assert.equal(state.voice.members.length,2)
-  assert.ok(state.voice.video && state.voice.members.every(m=>m.channel===room && m.v4 && m.v5))
+  assert.ok(state.voice.video && state.voice.videoRelay && state.voice.members.every(m=>m.channel===room && m.v4 && m.v5 && m.v6))
   const source=state.voice.members.find(m=>m.id!==state.me)
   const flow=requests.slice(start).map(body=>body.split('\0'))
   const seek=flow.find(r=>r[0]==='magic_seek')
@@ -500,6 +500,24 @@ async function scenario(browser, owner, member) {
   await poll(member,400,boris,4)
   await call(owner,200,'mute',joined.id,state.me,'voice','0')
   await call(owner,200,'voice_leave',alice)
+
+  stage = 'Передача видео через сетевой API и сброс очереди при остановке'
+  const {session:cast}=await call(owner,200,'voice_join',voiceId,'v6',pubA)
+  const {session:watch}=await call(member,200,'voice_join',voiceId,'v6',pubB)
+  await call(owner,200,'voice_fallback',voiceId,cast,state.me,watch)
+  await call(owner,200,'voice_status',cast,'on','screen')
+  const wrap=randomBytes(60).toString('base64')
+  const block=randomBytes(45000).toString('base64')
+  const transmit=n=>call(owner,200,'voice_video',voiceId,cast,n,watch+':'+wrap,block)
+  const fetchVideo=n=>call(member,200,'voice_video',voiceId,watch,n,'','')
+  await transmit(1)
+  const frames=(await fetchVideo(1)).frames
+  assert.ok(frames.length===1 && frames[0].key===wrap && frames[0].from===cast && frames[0].data===block)
+  await transmit(2)
+  await call(owner,200,'voice_status',cast,'on','off')
+  assert.deepEqual((await fetchVideo(2)).frames,[])
+  await call(owner,200,'voice_leave',cast)
+  await call(member,200,'voice_leave',watch)
 
   stage = 'Свой сервер второго профиля и разграничение видимости'
   await click(b,'create')

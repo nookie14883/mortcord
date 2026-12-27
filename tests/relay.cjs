@@ -77,13 +77,18 @@ function simulate(hz) {
     value.length%4===0 && /^[a-zA-Z0-9+/]+={0,2}$/.test(value)
   window.fetch = async (url,options) => {
     const body = options?.body
-    if (typeof body!=='string' || !body.startsWith('voice_')) return send(url,options)
+    if (!stats.videoRelay && (body==='state' || body?.startsWith?.('state\0'))) {
+      const response=await send(url,options)
+      if (response.ok) stats.videoRelay=(await response.clone().json()).voice?.videoRelay===true
+      return response
+    }
+    if (typeof body!=='string' || !body.startsWith('voice_') || body.startsWith('voice_video\0')) return send(url,options)
     const [op,channel,session,seq,packets] = body.split('\0')
     if (op==='voice_status') stats.status.push(session)
     if (op==='voice_fallback') {
       stats.fallback.push({channel,session,to:packets})
-      if (!stats.hang && stats.fallback.length===1) throw new TypeError('Имитация потери запроса на резерв')
-      if (!stats.hang && stats.fallback.length===2) return Response.json({error:'Занят'},{status:503})
+      if (!stats.cleanStart && !stats.hang && stats.fallback.length===1) throw new TypeError('Имитация потери запроса на резерв')
+      if (!stats.cleanStart && !stats.hang && stats.fallback.length===2) return Response.json({error:'Занят'},{status:503})
     }
     if (op==='voice_media') {
       const targets = packets==='' ? [] : packets.split(',').map(part=>{
@@ -105,7 +110,7 @@ function simulate(hz) {
     const response = await send(url,options)
     if (response.ok && op==='voice_join') {
       const data = await response.clone().json()
-      stats.joins.push({channel,session:String(data.session),v4:['v4','v5'].includes(session) && /^04[0-9a-f]{128}$/.test(seq)})
+      stats.joins.push({channel,session:String(data.session),v6:session==='v6' && /^04[0-9a-f]{128}$/.test(seq)})
     }
     if (response.ok && op==='voice_media') {
       const data = await response.clone().json()
@@ -204,7 +209,7 @@ async function main() {
     for (const [i,s] of initial.entries()) {
       const self = s.joins[0], remote = initial[1-i].joins[0]
       assert.equal(s.joins.length,1)
-      assert.ok(self.v4 && self.channel===remote.channel && self.session!==remote.session)
+      assert.ok(s.videoRelay && self.v6 && self.channel===remote.channel && self.session!==remote.session)
       assert.ok(s.fallback.every(f=>f.channel===self.channel && f.session===self.session && f.to===remote.session))
       assert.ok(s.posts.every(p=>p.channel===self.channel && p.session===self.session &&
         Number.isSafeInteger(p.seq) && p.targets.every(id=>id===remote.session)))
@@ -345,7 +350,7 @@ async function main() {
       console.error(await p.evaluate(()=>({
         status:document.querySelector('#call')?.textContent?.trim(),
         notice:document.querySelector('#notice')?.textContent,
-        v4:window.relayTest?.joins.map(j=>j.v4), blocked:window.relayTest?.blocked,
+        v6:window.relayTest?.joins.map(j=>j.v6), blocked:window.relayTest?.blocked,
         changes:window.relayTest?.fallback.length,posts:window.relayTest?.posts.length,
         frames:window.relayTest?.frames.length
       })).catch(()=>null))
@@ -354,4 +359,5 @@ async function main() {
     throw error
   } finally {await browser.close()}
 }
-main().catch(e=>{console.error(stage,e.message.split('\n')[0]);process.exitCode=1})
+module.exports={simulate,output,join,call,enter}
+if(require.main===module)main().catch(e=>{console.error(stage,e.message.split('\n')[0]);process.exitCode=1})

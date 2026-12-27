@@ -26,7 +26,7 @@ const params = new URLSearchParams(location.search)
 const storage = 'mortcord.1.'
 let profile,client,ring
 const voice = createVoice(api, renderCall, notify, ()=>ring?
-  {iceServers:[{urls:'stun:stun.l.google.com:19302'}],iceTransportPolicy:'all'}:{iceServers:[]},storage,exchangeVoice)
+  {iceServers:[{urls:'stun:stun.l.google.com:19302'}],iceTransportPolicy:'all'}:{iceServers:[]},storage,exchangeVoice,exchangeVideo)
 voice.video.name=id=>users?.get(id)?.name??'Участник'
 voice.video.modal=modal
 const dialog = $('#dialog')
@@ -91,18 +91,24 @@ applyTheme()
 
 // Audio batches have independent deadlines. They never invalidate the chat
 // snapshot or wait behind an attachment upload. The destination is fixed.
-async function exchangeVoice(channel,session,seq,packets,signal) {
+function exchangeVoice(channel,session,seq,packets,signal) {
+  return exchangeMedia(['voice_media',channel,session,seq,packets],signal,100*1024)
+}
+function exchangeVideo(channel,session,seq,targets,data,signal) {
+  return exchangeMedia(['voice_video',channel,session,seq,targets,data],signal,480*1024)
+}
+async function exchangeMedia(args,signal,limit) {
   const response=await fetch(client.api,{
     redirect:'error', credentials:'omit', referrerPolicy:'no-referrer',
     method:'POST', headers:{'X-Mortcord':profile.token},
-    body:['voice_media',channel,session,seq,packets].join('\0'),
+    body:args.join('\0'),
     signal:AbortSignal.any([signal,AbortSignal.timeout(1600)])
   })
   if(!response.ok) {
     await response.body?.cancel()
     throw Object.assign(new Error(),{status:response.status})
   }
-  return JSON.parse(await readPayload(response,100*1024))
+  return JSON.parse(await readPayload(response,limit))
 }
 
 // Serialize requests so a state snapshot cannot overtake the client's own mutation.
@@ -607,7 +613,7 @@ async function findConversation(button) {
     await refresh()
     if(server?.id!==result.id || !server.channels.some(c=>c.id===result.channel && c.kind==='voice' && c.canUse))
       throw new Error('Вступление завершено. Проверьте доступ к голосовому каналу.')
-    await voice.join(result.channel,state.voice.relay===true,state.voice.magic===true,state.voice.video===true)
+    await voice.join(result.channel,state.voice.relay===true,state.voice.magic===true,state.voice.video===true,state.voice.videoRelay===true)
     await refresh()
   } catch(error) {
     if(dialog.open) dialog.close()
@@ -854,7 +860,7 @@ async function action(button) {
       break
     case 'voice':
       if(!rights.allowed('voice') || server.channels.find(c=>c.id===n)?.canUse===false) return notify('Канал недоступен для вашей роли')
-      await voice.join(n,state.voice.relay===true,state.voice.magic===true,state.voice.video===true)
+      await voice.join(n,state.voice.relay===true,state.voice.magic===true,state.voice.video===true,state.voice.videoRelay===true)
       await refresh()
       break
     case 'retryVoice':

@@ -40,6 +40,7 @@ struct Window {
     registrations: u32,
     chunks: u32,
     media: u32,
+    video: u32,
 }
 
 impl Window {
@@ -52,6 +53,7 @@ impl Window {
             registrations: 0,
             chunks: 0,
             media: 0,
+            video: 0,
         }
     }
 }
@@ -125,6 +127,10 @@ impl Limits {
         if matches!(op, "voice_media" | "voice_fallback") {
             row.media = row.media.saturating_add(1);
             return row.media <= 600;
+        }
+        if op == "voice_video" {
+            row.video = row.video.saturating_add(1);
+            return row.video <= 450;
         }
         // 5 МиБ — 160 фрагментов. Передача не должна прерывать голос и опрос чата.
         if matches!(op, "file_put" | "file_get") {
@@ -468,6 +474,24 @@ mod tests {
         assert_eq!(limits.signup_delay(ip, now + HOUR), Some(1));
         assert_eq!(limits.signup_delay(ip, now + HOUR + HOUR), None);
         assert!(limits.signups.is_empty());
+    }
+
+    #[test]
+    fn video_does_not_charge_audio_or_normal_requests() {
+        let mut limits = Limits::default();
+        let ip = "192.0.2.10".parse().unwrap();
+        let now = Instant::now();
+        for _ in 0..450 {
+            assert!(limits.allow(ip, "voice_video", now));
+        }
+        assert!(!limits.allow("::ffff:192.0.2.10".parse().unwrap(), "voice_video", now));
+        for _ in 0..600 {
+            assert!(limits.allow(ip, "voice_media", now));
+        }
+        for _ in 0..180 {
+            assert!(limits.allow(ip, "state", now));
+        }
+        assert!(limits.allow(ip, "voice_video", now + Duration::from_secs(10)));
     }
 
     #[test]

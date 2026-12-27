@@ -10,6 +10,7 @@ function syntheticDevices() {
   const media = navigator.mediaDevices
   window.sources = []
   window.signalCount = 0
+  window.videoRequests = 0
   window.prompts = []
   window.RTCPeerConnection = class extends window.RTCPeerConnection {
     constructor(options) {
@@ -29,7 +30,10 @@ function syntheticDevices() {
   }
   const request = window.fetch
   window.fetch = (...args) => {
-    if (args[1]?.body?.startsWith?.('voice_signal\0')) window.signalCount++
+    const body = args[1]?.body
+    if (body?.startsWith?.('voice_signal\0')) window.signalCount++
+    if (body?.startsWith?.('voice_join\0')) window.voiceVersion = body.split('\0')[2]
+    if (body?.startsWith?.('voice_video\0')) window.videoRequests++
     return request(...args)
   }
   async function microphone() {
@@ -177,6 +181,7 @@ async function main() {
     await lobby(b)
     await Promise.all([liveAudio(a),liveAudio(b)])
     for (const p of [a,b]) {
+      assert.equal(await p.evaluate(() => window.voiceVersion),'v6')
       assert.equal(await p.evaluate(() => prompts.length),0)
       assert.equal(await p.evaluate(() => window.videoTestPc.getTransceivers().filter(
         t => t.receiver.track.kind === 'video' && t.currentDirection === 'sendrecv' && !t.sender.track).length),1)
@@ -253,6 +258,7 @@ async function main() {
     await b.waitForFunction(() => sources.length === 3 && sources.every(t => t.readyState === 'ended'))
     await noVideo(b)
     await click(a,'leave')
+    for (const p of [a,b]) assert.equal(await p.evaluate(() => videoRequests),0,'Прямая трансляция не использует реле')
     assert.deepEqual(errors,[])
     console.log('OK: передача видео в обе стороны, смена источника, звук, приватность и завершение захвата')
   } finally { await browser.close() }

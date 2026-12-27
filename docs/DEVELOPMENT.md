@@ -30,6 +30,7 @@ cargo run --locked
 | Профиль, шифрование и вложения | [src/privacy.rs](../src/privacy.rs), [web/sealed.js](../web/sealed.js), [web/files.js](../web/files.js), [src/files.rs](../src/files.rs) |
 | Звонки и микрофон | [src/voice.rs](../src/voice.rs), [web/voice.js](../web/voice.js), [web/mic.js](../web/mic.js). [Звуки звонка](../web/sounds.js) синтезируются на устройстве |
 | Аудио и видео | [web/audio.js](../web/audio.js) управляет настройками. Фильтр и калибровка работают в AudioWorklet. [web/video.js](../web/video.js) переключает источник в согласованной видеодорожке WebRTC |
+| Видео через сервер | [web/screencodec.js](../web/screencodec.js) кодирует VP8 один раз для всех зрителей на резервном маршруте. [web/screenrelay.js](../web/screenrelay.js) шифрует пакеты и ключи для каждого адресата, восстанавливает темп кадров. [src/voice/video.rs](../src/voice/video.rs) проверяет голосовые сессии, маршруты и права |
 | Резервный голос | [web/codec.js](../web/codec.js) обрабатывает Opus, [web/relay.js](../web/relay.js) шифрует пакеты для каждой пары. [src/voice/relay.rs](../src/voice/relay.rs) проверяет сессии и хранит короткие очереди в памяти |
 | Обновления из GitHub | [web/updates.js](../web/updates.js), [загрузка](../src/desktop/github.rs), [проверка SHA-256](../src/desktop/update.rs), [замена EXE](../src/desktop/install.rs) |
 
@@ -53,6 +54,7 @@ cargo build --locked
 node tests/drafts.cjs
 node tests/sealed.cjs
 node tests/mic.cjs
+node tests/screencodec.cjs
 node tests/sounds.cjs
 node tests/updates.cjs
 node tests/beta.cjs
@@ -61,6 +63,6 @@ node tests/check.cjs
 
 Флаги `node tests/check.cjs` позволяют проверить отдельно `--switcher` (переходы между серверами и смена прав), `--magic` (поиск, вступление и голос), `--manage` (контекстные меню и права), `--relay` (потери пакетов и восстановление связи), `--voice` (WebRTC с тестовыми микрофонами) и `--motion` (движение, клавиатура и узкое окно). С `--preview` обновляются снимки в `designs/` и `target/`. Для локального замера формирования ответа Rust используйте `cargo test --release --locked state_benchmark -- --ignored --nocapture`.
 
-Команда `node tests/check.cjs --video` проверяет захват на синтетических источниках, декодирование кадров и остановку трансляции, `--voice` проверяет громкость на выходе, `--mentions` — подсказки и отметки, `--cards` — профили и роли, `--replies` — ответы, реакции и лимиты. Команда `node tests/sounds.cjs --preview` сохраняет восемь сигналов в одном WAV в `dist/`. Для прослушивания громкость в файле увеличена в 3,5 раза.
+Команда `node tests/check.cjs --video` проверяет прямую передачу и остановку захвата, `--screen` — показ через сервер с потерей пакета и сменой источника, `--voice` — громкость на выходе, `--mentions` — подсказки и отметки, `--cards` — профили и роли, `--replies` — ответы, реакции и лимиты. Команда `node tests/sounds.cjs --preview` сохраняет восемь сигналов в одном WAV в `dist/`. Для прослушивания громкость в файле увеличена в 3,5 раза.
 
 </details>

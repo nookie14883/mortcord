@@ -63,6 +63,10 @@ pub(super) struct Relay {
 }
 
 impl Relay {
+    pub(super) fn remote(&self, session: u64) -> Option<u64> {
+        self.routes.get(&session).copied()
+    }
+
     pub(super) fn member_fields(&self, viewer_session: u64) -> String {
         let active = if self.routes.contains_key(&viewer_session) {
             r#","relay":true"#
@@ -132,7 +136,11 @@ impl Relay {
 }
 
 fn valid_data(data: &str) -> bool {
-    if !(40..=MAX_PACKET).contains(&data.len()) || !data.len().is_multiple_of(4) {
+    (40..=MAX_PACKET).contains(&data.len()) && valid_base64(data)
+}
+
+pub(super) fn valid_base64(data: &str) -> bool {
+    if data.is_empty() || !data.len().is_multiple_of(4) {
         return false;
     }
     let raw = data.trim_end_matches('=');

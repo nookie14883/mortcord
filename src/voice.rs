@@ -1,5 +1,6 @@
 //! Ephemeral WebRTC signalling. The engine checks membership and channel permissions.
 mod relay;
+mod video;
 
 use crate::quote;
 use relay::{MediaLimits, Relay};
@@ -171,6 +172,7 @@ pub struct Voice {
     peers: BTreeMap<u64, Peer>,
     joins: BTreeMap<u64, (Instant, u8)>,
     media_limits: MediaLimits,
+    video_relay: video::VideoRelay,
     next_session: u64,
 }
 
@@ -185,6 +187,8 @@ struct Peer {
     v4: bool,
     v5: bool,
     video: Option<&'static str>,
+    // У v6 отдельный счётчик видео на всю сессию, включая паузы и смену источника.
+    video_seq: Option<u64>,
     last_seen: Instant,
     inbox: Vec<Signal>,
     // At most one offer and one answer per pair, even after draining the inbox.
@@ -227,6 +231,7 @@ impl Voice {
     pub fn expire(&mut self) {
         let now = Instant::now();
         self.media_limits.expire(now);
+        self.video_relay.expire(now);
         self.joins.retain(|_, (start, _)| start.elapsed() < WINDOW);
         let expired: Vec<_> = self
             .peers
@@ -249,6 +254,7 @@ impl Voice {
 
     pub fn leave(&mut self, user: u64) {
         if let Some(left) = self.peers.remove(&user) {
+            self.video_relay.forget(left.session);
             for peer in self.peers.values_mut() {
                 peer.forget(user);
                 if let Some(relay) = &mut peer.relay {
@@ -272,6 +278,7 @@ impl Voice {
         peer.muted = muted;
         if muted {
             peer.video = None;
+            self.video_relay.discard(peer.session);
             // Отзываем старые сигналы в обе стороны. После снятия мута такая
             // пара сможет заново обменяться SDP с теми же номерами сессий.
             let channel = peer.channel;
@@ -345,6 +352,7 @@ impl Voice {
                 v4: false,
                 v5: false,
                 video: None,
+                video_seq: None,
                 last_seen: Instant::now(),
                 inbox: Vec::new(),
                 received: BTreeSet::new(),
@@ -386,7 +394,10 @@ impl Voice {
                     "deaf" => "deaf",
                     _ => return Err(INVALID.into()),
                 };
-                peer.video = video;
+                if peer.video != video {
+                    self.video_relay.discard(session);
+                    peer.video = video;
+                }
                 Ok("{}".into())
             }
             ("voice_fallback", [channel, session, to, target]) => {
@@ -436,12 +447,13 @@ impl Voice {
         channel: u64,
         muted: bool,
         key: &str,
-        video: bool,
+        version: &str,
     ) -> Result<String, String> {
         let reply = self.join_v3(user, &channel.to_string(), muted, key)?;
         let peer = self.peers.get_mut(&user).unwrap();
         peer.v4 = true;
-        peer.v5 = video;
+        peer.v5 = matches!(version, "v5" | "v6");
+        peer.video_seq = (version == "v6").then_some(0);
         Ok(reply)
     }
 
@@ -483,6 +495,9 @@ impl Voice {
                 }
                 if p.v5 {
                     extra.push_str(r#","v5":true"#);
+                    if p.video_seq.is_some() {
+                        extra.push_str(r#","v6":true"#);
+                    }
                     if let Some(video) = p.video
                         && viewer.is_some_and(|v| {
                             v.v5 && v.channel == p.channel && session == Some(v.session)
@@ -522,7 +537,7 @@ impl Voice {
         }
         let requested = session.map_or_else(|| "null".into(), |id| id.to_string());
         format!(
-            r#"{{"members":[{members}],"signals":[{}],"requested":{requested},"relay":true,"status":true,"magic":true,"video":true}}"#,
+            r#"{{"members":[{members}],"signals":[{}],"requested":{requested},"relay":true,"status":true,"magic":true,"video":true,"videoRelay":true}}"#,
             signals.join(",")
         )
     }
@@ -586,8 +601,10 @@ mod tests {
         for enabled in [false, true] {
             let mut voice = Voice::default();
             let key = format!("04{}", "a".repeat(128));
-            voice.join_modern(10, 5, false, &key, true).unwrap();
-            voice.join_modern(20, 5, false, &key, enabled).unwrap();
+            voice.join_modern(10, 5, false, &key, "v5").unwrap();
+            voice
+                .join_modern(20, 5, false, &key, if enabled { "v5" } else { "v4" })
+                .unwrap();
             let send = voice.execute(10, "voice_signal", &["5", "20", &audio_video]);
             assert_eq!(send.is_ok(), enabled);
             assert_eq!(voice.state(20, &[5], Some(2)).contains("m=video"), enabled);
@@ -599,7 +616,8 @@ mod tests {
         let mut v = Voice::default();
         let key = format!("04{}", "a".repeat(128));
         for (user, room, enabled) in [(10, 5, true), (20, 5, true), (30, 6, true), (40, 5, false)] {
-            v.join_modern(user, room, false, &key, enabled).unwrap();
+            v.join_modern(user, room, false, &key, if enabled { "v5" } else { "v4" })
+                .unwrap();
         }
         let screen = r#""video":"screen""#;
         for (user, id) in [(10, "2"), (40, "4")] {
@@ -712,7 +730,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             v.state(30, &[6], None),
-            r#"{"members":[],"signals":[],"requested":null,"relay":true,"status":true,"magic":true,"video":true}"#
+            r#"{"members":[],"signals":[],"requested":null,"relay":true,"status":true,"magic":true,"video":true,"videoRelay":true}"#
         );
         assert!(!v.state(10, &[5], Some(1)).contains("offer"));
         assert!(!v.state(30, &[5], Some(2)).contains("offer"));
