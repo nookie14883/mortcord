@@ -301,6 +301,122 @@ if (typeof registerProcessor === 'function') {
   ];
 
   const ratio = (x, y) => Math.min(2, Math.max(-2, .5 * Math.log10((x+1e-10)/(y+1e-10))));
+  // tools/train-impulses.py. Short-window energy and slope allow detection
+  // even when a headset has already removed the top octave of a click.
+  const impactWeights = [
+    [0.03122,0.0546,0.14969,0.09238,2.77759,0.1623,0.52545,0.26347,-0.30741,-0.20185,-0.17558,-0.07047,0.11647,0.15059,0.4293,-0.11521,1.15368,-0.90553,0.587],
+    [-0.2839,-0.11856,-0.15218,-0.18306,-0.23157,0.04295,-0.23304,0.00805,-0.12306,-0.4802,-0.60345,-0.74596,-0.25042,1.14063,-0.41079,-0.34528,0.52109,1.24241,0.22321],
+    [-0.30353,-0.22478,-0.47942,-0.27258,-0.17403,-0.17116,0.18404,-0.16097,-0.3736,-0.31991,-0.41878,-0.41505,0.25217,-1.4052,0.22173,0.11306,0.42177,0.81459,-0.17259],
+    [-0.12584,0.05788,-0.26248,-0.05359,-0.45892,0.38803,-0.09332,0.1104,-0.48582,-0.44115,-0.2723,-0.25191,-0.88197,1.53183,-0.82269,-0.33794,-0.44684,1.06104,0.14419],
+    [-0.05638,0.03153,-0.24634,0.02341,-0.61698,0.42665,0.16968,-0.02895,-0.55602,-0.57348,-0.51234,-0.23952,-0.89311,1.28306,-0.7225,-0.26949,-0.57537,1.26718,0.07995],
+    [-0.18,-0.17652,-0.14014,-0.16594,-0.40783,-0.74556,-0.06842,-0.12958,-0.17552,-0.34287,-0.50879,0.08289,-0.4338,-1.86265,0.85697,0.80446,0.16405,0.82023,-0.42945],
+    [-0.05201,-0.12848,-0.22585,-0.1022,0.59527,-0.41699,1.07299,1.79197,-0.10321,-0.3139,-0.17535,0.1609,0.82192,-1.03455,-0.03516,0.11045,0.02327,0.20882,0.34381],
+    [-0.27518,-0.01015,-0.13003,-0.7186,-1.10188,-0.39155,-0.17534,-0.33617,-0.0488,0.23994,0.2121,-0.31225,-0.80839,-1.48805,0.8945,0.91313,-0.24118,0.71729,1.16679],
+    [-0.08815,0.1781,-0.15412,-0.26419,-1.17515,-0.15873,-0.20286,-0.25896,0.12368,0.13246,0.06238,-0.12063,-0.71869,-0.68555,0.00978,0.21759,-0.94225,-0.00509,1.06296],
+    [0.09476,0.21314,0.1461,-0.23551,-0.07185,0.11548,0.73687,0.47402,0.13794,-0.1111,0.00199,-0.63214,0.99104,-2.55907,-0.73985,-0.25806,-0.33574,0.2002,-0.25958],
+    [-0.66688,-0.64809,-0.71134,-0.25607,0.70622,0.45388,-0.0072,-0.0738,-0.48357,-0.40481,-0.7289,-0.3143,1.49415,0.918,-0.17629,-1.06778,0.53158,-1.10598,-0.00868],
+    [0.06881,0.28105,0.33036,0.19404,-0.82848,0.54006,1.75161,1.80452,-0.08052,-0.44022,-0.16,-0.12388,0.26684,-0.01095,-0.67768,-0.46326,0.29976,-0.00437,0.74492],
+    [-0.52449,0.20436,0.49181,0.18771,0.42473,1.06415,0.27037,0.22549,-0.58088,1.224,-1.34735,-0.64245,-0.13805],
+    [-0.40273,-0.01071,-0.12751,-0.03057,-0.02417,0.14742,-0.06945,-0.28257,-0.26971,-0.58447,0.0499,-0.55955,-0.1223],
+    [0.62738,-0.32816,-0.13348,-0.37228,-0.59595,-0.36382,0.35066,0.78399,0.91156,-1.01962,0.8423,0.17853,0.3451],
+    [-0.55528,0.54156,0.49841,0.63471,0.95459,0.65844,-0.56791,0.05087,-0.40587,0.97499,-0.99858,-0.47999,-0.0828],
+    [0.77346,-0.2649,0.03567,-0.738,-0.64598,-0.29063,0.52029,1.00662,1.02022,-0.97269,0.71402,0.2529,0.60125],
+    [0.28634,1.07527,0.78937,0.18472,0.05357,0.50844,-1.12932,0.15077,-0.81024,-0.24487,-1.21406,-1.78552,0.69997],
+    [1.381,0.19441,-0.98483,1.03087,-1.14882,2.64024,0.18933],
+  ];
+
+  class ImpactNet {
+    constructor() {
+      this.hop = Math.round(sampleRate / 375);
+      this.scale = (sampleRate / 48000) ** 2;
+      this.power = new Float32Array(8);
+      this.high = new Float32Array(8);
+      this.crest = new Float32Array(8);
+      this.features = new Float32Array(18);
+      this.hidden = new Float32Array(12);
+      this.output = new Float32Array(6);
+      this.reset();
+    }
+
+    reset() {
+      this.power.fill(0);
+      this.high.fill(0);
+      this.crest.fill(0);
+      this.sum = this.diff = this.peak = this.last = this.count = this.pending = 0;
+      this.features.fill(0);
+      this.hidden.fill(0);
+      this.output.fill(0);
+      this.strike = this.burst = this.before = 0;
+      this.rest = 7; // Fill the history before judging the first waveform edge.
+    }
+
+    layer(offset, input, output) {
+      for (let i=0; i<output.length; i++) {
+        const row = impactWeights[offset+i];
+        let value = row[input.length];
+        for (let j=0; j<input.length; j++) value += input[j]*row[j];
+        output[i] = Math.max(0, value);
+      }
+    }
+
+    classify() {
+      const {power, high, crest, features, hidden, output} = this;
+      const p = Math.max(power[3], power[4]), h = Math.max(high[3], high[4]);
+      // A sharp rise, then decay. Wait one more hop for a late attack.
+      if (high[3] < .2*h || h < Math.max(1e-8, .004*p) || h < 2.4*Math.max(high[1], high[2], high[7])) return false;
+      for (let j=0; j<8; j++) {
+        features[j] = ratio(power[j], p);
+        features[j+8] = ratio(high[j], h);
+      }
+      features[16] = ratio(h, p);
+      features[17] = ratio(Math.max(crest[3], crest[4]), h);
+      this.layer(0, features, hidden);
+      this.layer(12, hidden, output);
+      const row = impactWeights[18];
+      let score = row[6];
+      for (let i=0; i<6; i++) score += row[i]*output[i];
+      return score > 2.59; // sigmoid > .93
+    }
+
+    // Independent of the render quantum. Return the onset relative to the
+    // write head in the existing delay line, before the current block.
+    observe(input, n) {
+      let onset = this.pending;
+      this.pending = 0;
+      const {hop, scale, power, high, crest} = this;
+      for (let i=0; i<n; i++) {
+        const x = input[i], d = (x-this.last)**2;
+        this.last = x;
+        this.sum += x*x;
+        this.diff += d;
+        this.peak = Math.max(this.peak, d);
+        if (++this.count < hop) continue;
+        power.copyWithin(0, 1);
+        high.copyWithin(0, 1);
+        crest.copyWithin(0, 1);
+        power[7] = this.sum/hop;
+        high[7] = this.diff/hop*scale;
+        crest[7] = this.peak*scale;
+        this.count = this.sum = this.diff = this.peak = 0;
+        if (this.rest) this.rest--;
+        else if (this.classify()) {
+          onset = 5*hop - i - 1;
+          // On low-rate devices a single quantum can span the whole
+          // transient. Repair it as soon as it reaches the delay line.
+          if (onset < 2*hop) {
+            this.pending = n + onset;
+            onset = 0;
+          }
+          this.strike = Math.max(power[3], power[4]);
+          this.burst = Math.max(high[3], high[4]);
+          this.before = high[2];
+          this.rest = 5;
+        }
+      }
+      return onset;
+    }
+  }
+
   class SpeechMask {
     constructor(size) {
       this.size = size;
@@ -797,11 +913,18 @@ if (typeof registerProcessor === 'function') {
       this.frame = new Float32Array(128);
       this.count = 0;
       const configure = data => {
+        // A delayed native PTT heartbeat can arrive after local expiry.
+        // Never replay the old input ring when reopening the microphone.
+        if (data.enabled && this.params?.enabled === false) data.reset = true;
         if (data.reset || !data.noise) this.ringLeft = this.ringNow = this.ringPrev = 0;
         if (data.neural && data.noise) {
           this.filter.neural ??= new SpeechMask(this.filter.size);
-          if (data.reset) this.filter.neural.reset();
-        } else this.filter.neural = null;
+          this.impulses ??= new ImpactNet();
+          if (data.reset) {
+            this.filter.neural.reset();
+            this.impulses.reset();
+          }
+        } else this.filter.neural = this.impulses = null;
         if (data.reset || data.tone !== this.params?.tone) this.tone.reset(data.tone);
         this.colour = this.tone.active;
         if (data.reset) {
@@ -810,7 +933,7 @@ if (typeof registerProcessor === 'function') {
           this.filter.reset();
           this.roomTone.reset();
           this.calibration.reset();
-          this.keyUntil = this.air = 0;
+          this.keyUntil = this.air = this.refractory = 0;
           this.lastDiff = this.firstPower = this.secondPower = 0;
           this.frame.fill(0);
           this.mains.reset();
@@ -861,7 +984,10 @@ if (typeof registerProcessor === 'function') {
       const size = delay.length, end = position + size - before;
       const begin = end - Math.round(sampleRate * (before ? .010 : .016));
       if (begin < sampleRate * .013) return 0;
-      let dip = false, best = before ? .9 : .65, period = 0;
+      // Reconstruct only very stable vowels. A less exact match is still
+      // useful for gating, but repeating it would distort a changing syllable.
+      const minimum = this.impulses ? .97 : .9;
+      let dip = false, best = before ? minimum : .65, period = 0;
       for (let lag = step; lag <= sampleRate * .013; lag += step) {
         const score = this.correlation(begin, end, step, lag);
         if (score === null) continue;
@@ -885,8 +1011,22 @@ if (typeof registerProcessor === 'function') {
 
     // Look ahead inside the existing pre-roll. Only soften a sharp treble
     // attack if it has also decayed within 12–15 ms. Leave sustained sounds alone.
-    suppressClick(n, high, bright, power) {
+    suppressClick(input, n, high, bright, power) {
       if (this.ringLeft) this.removeRing(this.position + this.delay.length - n, n);
+      const onset = this.impulses?.observe(input, n);
+      // The wideband detector has a more precise onset for bright keys.
+      // Use the short-window model for softer or band-limited impacts.
+      const wide = this.burst && this.burst > this.strike*.15 && high < this.burst*.12;
+      if (onset > 0 && !wide && currentTime >= this.refractory && high < this.impulses.burst*.4) {
+        this.duration = onset;
+        this.burst = this.impulses.burst;
+        this.strike = this.impulses.strike;
+        this.beforeClick = this.impulses.before;
+        this.soften(power < this.strike*.42, high);
+        this.burst = 0;
+        this.refractory = currentTime+.012;
+        return;
+      }
       if (!this.burst && bright && high > Math.max(1e-6, this.high * 9)) {
         this.beforeClick = this.high;
         this.burst = high;
@@ -901,8 +1041,11 @@ if (typeof registerProcessor === 'function') {
         if (high < this.burst * .12) {
           // A resonant first keystroke can still carry substantial bass
           // after the treble attack. Check its decay before accepting pitch.
-          if (!this.hold && power < this.strike*.5 && this.burst > 1e-5) this.keyUntil = currentTime+.075;
           this.soften(power < this.strike * .2, high);
+          if (!this.hold && power < this.strike*.5 && this.burst > 1e-5) {
+            this.keyUntil = Math.max(this.keyUntil, currentTime+.075);
+          }
+          this.refractory = currentTime+.012;
         }
         this.burst = 0;
       }
@@ -974,7 +1117,11 @@ if (typeof registerProcessor === 'function') {
       previous /= 5 * fade;
       // The faint, periodic decay of a previous key can still correlate
       // strongly below −70 dBFS. Don't reconstruct a vowel from that tail.
-      const period = previous > 1e-7 || this.hold ? this.period(duration + fade) : 0;
+      // A key-up can follow a weak, periodic key-down resonance. Replaying
+      // it as pitch would allow the gate to open between two keystrokes.
+      const release = this.impulses && decaying && !this.hold && this.hiss < sampleRate*.006 &&
+        previous < this.strike*.03 && currentTime < this.keyUntil;
+      const period = !release && (previous > 1e-7 || this.hold) ? this.period(duration + fade) : 0;
       // The slope detector is scaled to 48 kHz. Above that rate, undo
       // its boost before comparing a broadband attack with waveform power.
       const attack = this.burst / Math.max(1, (sampleRate/48000)**2);
@@ -1036,15 +1183,21 @@ if (typeof registerProcessor === 'function') {
         this.tail = Math.round(sampleRate * .018);
         this.candidate = 0;
       }
+      // Limit time-domain smoothing on top of changing speech. Let the
+      // spectral model separate the remaining click from the consonant.
+      const overlap = this.impulses && !period && !isolated && (this.hold || this.hiss) &&
+        previous > .05*this.strike;
+      const stable = period && this.impulses;
+      const restore = fade * (stable ? 3 : 6);
       for (let i = 0; i < length; i++) {
         const k = (start + i) % size;
-        const weight = Math.min(1, i / fade, isolated ? 1 : (length - i) / (fade * 6));
+        const weight = Math.min(1, i / fade, isolated ? 1 : (length - i) / restore);
         if (period) {
-          const mix = .9 * Math.min(1, (length - i) / (5 * fade));
+          const mix = stable ? Math.min(1, (length-i)/restore) : .9 * Math.min(1, (length-i)/(5*fade));
           smoothed[i] += (delay[(start + i % period - period) % size] - smoothed[i]) * mix;
         }
         if (isolated) smoothed[i] *= .12;
-        delay[k] += (smoothed[i] - delay[k]) * weight;
+        delay[k] += (smoothed[i] - delay[k]) * weight * (overlap ? .34 : 1);
       }
       if (isolated) for (let i=1; i<=radius; i++) delay[(position + size - i) % size] *= .12;
     }
@@ -1128,7 +1281,7 @@ if (typeof registerProcessor === 'function') {
         this.fricative = sampleRate * .085;
         this.quiet = false;
       }
-      if (p.noise) this.suppressClick(n, high, bright, power);
+      if (p.noise) this.suppressClick(input, n, high, bright, power);
       this.ringing = Math.max(0, this.ringing - n);
       this.fricative = this.ringing ? 0 : Math.max(0,this.fricative - n);
       const smoothing = Math.exp(-n / (sampleRate * (power > this.power ? 0.006 : 0.025)));
@@ -1385,7 +1538,7 @@ export function checkLevel(clip, rate, hot, settings) {
 
 const defaults = {
   mode:'voice', threshold:-45, gain:100, noise:true, echo:true, agc:false,
-  neural:false, tone:'natural',
+  tone:'natural',
   deviceId:'', key:'F8', global:false, calibrate:false,
 };
 const hardware = ['deviceId','noise','echo','agc'];
@@ -1403,7 +1556,7 @@ function normalize(current, patch) {
   for (const [k,min,max] of [['threshold',-70,-15], ['gain',0,200]]) {
     if (Number.isFinite(patch?.[k])) next[k] = Math.min(max, Math.max(min, Math.round(patch[k])));
   }
-  for (const k of ['noise','neural','echo','agc','global','calibrate']) {
+  for (const k of ['noise','echo','agc','global','calibrate']) {
     if (typeof patch?.[k] === 'boolean') next[k] = patch[k];
   }
   if (typeof patch?.deviceId === 'string' && patch.deviceId.length <= 512) next.deviceId = patch.deviceId;
@@ -1493,7 +1646,7 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
       enabled, reset, epoch:c.epoch, testing, clip, automatic:settings.mode === 'voice',
       native:held && settings.global && !document.hasFocus(),
       gain, gainDb:20 * Math.log10(gain || 1), threshold:settings.threshold,
-      noise:settings.noise, neural:settings.noise && settings.neural,
+      noise:settings.noise, neural:settings.noise,
       tone:settings.tone, calibrate:settings.calibrate,
     }, clip ? [clip.buffer] : []);
   }

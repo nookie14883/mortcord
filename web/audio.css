@@ -40,8 +40,7 @@ button[data-wheel-level]::after {content:attr(data-wheel-level);font:700 11px/1 
 #micPanel .mic-levels {margin:10px 0 4px}
 #micPanel .mic-filters {margin:8px 0;padding:8px 0;row-gap:8px}
 #micPanel .mic-filters .mic-toggle {font-size:13px}
-#micPanel .mic-toggle:has(#micNeural[disabled]) {color:var(--muted);cursor:default}
-#micPanel #micNeural[disabled] {opacity:.55;cursor:default}
+#micPanel .mic-noise {grid-column:1/-1}
 #micPanel .mic-tone {display:flex;align-items:center;gap:10px;font-size:13px;font-weight:500}
 #micPanel #micTone {flex:1;margin:0;height:32px;padding:4px 8px;cursor:pointer}
 #micPanel footer {border-top:1px solid var(--line);padding-top:12px}

@@ -329,10 +329,6 @@ export function audioControls(voice,dialog,modal,notify) {
     byId('pttOptions').hidden=s.mode!=='ptt'
     drawKey()
     for(const id of ['Noise','Agc','Echo','Global','Calibrate']) byId('mic'+id).checked=s[id.toLowerCase()]
-    const neural=byId('micNeural')
-    neural.disabled=!s.noise
-    neural.checked=s.noise && s.neural
-    byId('neuralHint').textContent=s.noise?'На этом ПК':'Включите подавление шума'
     byId('micTone').value=s.tone
     byId('micBalance').checked=voice.balance!==false
     for(const id of ['Threshold','Gain']) {
@@ -491,8 +487,10 @@ export function audioControls(voice,dialog,modal,notify) {
         ${toggle('Agc','Автогромкость устройства')}
       </div>
       <div class="mic-filters">
-        ${toggle('Noise','Подавление шума<small>Гул, фон и клавиатура</small>')}
-        ${toggle('Neural','Нейрофильтр<small id="neuralHint">На этом ПК</small>')}
+        <label class="mic-toggle mic-noise">
+          <span>Подавление шума<small id="noiseHint">Нейросеть на ПК приглушает стук клавиш и щелчки мыши</small></span>
+          <input id="micNoise" type="checkbox" role="switch" aria-label="Подавление шума" aria-describedby="noiseHint">
+        </label>
         ${toggle('Echo','Подавление эха')}
         <label class="mic-tone">Звучание
           <select id="micTone">
@@ -539,7 +537,7 @@ export function audioControls(voice,dialog,modal,notify) {
         voice.setVolume(0,100,true)
         voice.sounds.setVolume()
         if(mic.outputId) await outputDevice('')
-        await apply({mode:'voice',gain:100,threshold:-45,key:'F8',noise:true,neural:false,tone:'natural',
+        await apply({mode:'voice',gain:100,threshold:-45,key:'F8',noise:true,tone:'natural',
           echo:true,agc:false,calibrate:false,deviceId:'',global:false})
       }
       if(button.id==='micTest' || button.id==='micReplay') {

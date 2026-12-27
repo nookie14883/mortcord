@@ -188,6 +188,7 @@ for(const rate of [16000,44100,48000,96000,192000]) {
   const options={...settings,noise:true,neural:true,tone:'clear'}
   const enhanced=new Mic({processorOptions:{...options}})
   assert.ok(enhanced.filter.neural)
+  assert.ok(enhanced.impulses)
   let seed=127
   const fan=quiet.map(()=>.005*((seed=Math.imul(seed,1664525)+1013904223>>>0)/2147483648-1))
   for(let i=0;i<5;i++) render(enhanced,fan)
@@ -207,7 +208,10 @@ for(const rate of [16000,44100,48000,96000,192000]) {
   assert.ok(expected.some(x=>x>1))
   render(enhanced,ramp.subarray(5*size,5*size+hop))
   assert.deepEqual(neural.previous,expected,'Спектр следующего окна не совпадает с прогнозом')
+  assert.ok(enhanced.impulses.high.some(x=>x>0))
   enhanced.port.onmessage({data:{...options,enabled:false}})
+  assert.ok(enhanced.impulses.high.every(x=>x===0) && enhanced.impulses.power.every(x=>x===0))
+  assert.equal(enhanced.impulses.last,0)
   assert.ok(enhanced.filter.neural.previous.every(x=>x===0))
   assert.ok(neural.future.every(x=>x===0) && neural.ahead.every(x=>x===0))
   assert.ok(neural.beforeTap.every(x=>x===0) && !neural.tap && !neural.remaining)
@@ -218,6 +222,15 @@ for(const rate of [16000,44100,48000,96000,192000]) {
   assert.ok(render(enhanced,speech.map(x=>x*.1)).every(x=>x===0))
   enhanced.port.onmessage({data:{...options,reset:false,neural:false}})
   assert.equal(enhanced.filter.neural,null)
+  assert.equal(enhanced.impulses,null)
+  const radio=new Mic({processorOptions:{...options,native:true}})
+  render(radio,speech.subarray(0,Math.round(.09*rate)))
+  assert.ok(radio.delay.some(x=>x!==0))
+  globalThis.currentTime+=.7
+  render(radio,quiet.subarray(0,128))
+  assert.equal(radio.params.enabled,false)
+  radio.port.onmessage({data:{...options,native:true,reset:false}})
+  assert.ok(render(radio,quiet).every(x=>x===0),'После тайм-аута рации прозвучал старый звук')
   console.log(rate+' Гц, дБ: тёплый',bass(200).toFixed(2),bass(3800).toFixed(2),
     'чёткий',presence(300).toFixed(2),presence(2800).toFixed(2))
 }

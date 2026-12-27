@@ -34,7 +34,7 @@ async function checkMeter(browser) {
     window.counts={level:0,status:0,writes:0}
     window.db=-100
     const mic={
-      settings:{mode:'voice',key:'F8',gain:100,threshold:-45,noise:true,neural:false,tone:'natural'},
+      settings:{mode:'voice',key:'F8',gain:100,threshold:-45,noise:true,tone:'natural'},
       speaking:false,devices:async()=>[],press(){},
       async configure(patch) {this.dismissReport();Object.assign(this.settings,patch)},
       dismissReport(){this.testReport=null;this.canReplay=false},
@@ -75,21 +75,21 @@ async function checkMeter(browser) {
     await page.selectOption('#micTone',tone)
     assert.equal(await page.evaluate(()=>voice.mic.settings.tone),tone)
   }
-  assert.equal(await page.textContent('#neuralHint'),'На этом ПК')
-  await click('#micNeural')
-  assert.ok(await page.isChecked('#micNeural'))
+  assert.equal(await page.locator('#micNeural').count(),0)
+  assert.ok(await page.getByRole('switch',{name:'Подавление шума',exact:true}).isChecked())
+  assert.match(await page.textContent('#noiseHint'),/Нейросеть на ПК.*клавиш.*мыши/)
   await click('#micNoise')
-  assert.ok(await page.isDisabled('#micNeural'))
-  assert.equal(await page.isChecked('#micNeural'),false)
-  assert.ok(await page.evaluate(()=>voice.mic.settings.neural))
+  assert.equal(await page.evaluate(()=>voice.mic.settings.noise),false)
   await page.selectOption('#micTone','studio')
   assert.equal(await page.evaluate(()=>voice.mic.settings.tone),'studio')
   await page.selectOption('#micTone','warm')
   assert.equal(await page.evaluate(()=>voice.mic.settings.tone),'warm')
   await click('#micNoise')
-  assert.ok(await page.isChecked('#micNeural'))
+  assert.ok(await page.evaluate(()=>voice.mic.settings.noise))
+  await click('#micNoise')
   await click('#micReset')
-  assert.equal(await page.isChecked('#micNeural'),false)
+  assert.ok(await page.isChecked('#micNoise'))
+  assert.equal(await page.evaluate(()=>'neural' in voice.mic.settings),false)
   assert.equal(await page.inputValue('#micTone'),'natural')
   await click('[data-mode=ptt]')
   assert.ok(await fits(),'Настройки рации не помещаются на экране 1280 × 720')
@@ -185,7 +185,7 @@ async function checkMeter(browser) {
   assert.equal(await page.locator('#micMeter.sending').count(),0)
   assert.deepEqual(await measure(),idle)
   await page.evaluate(()=>{document.querySelector('#micTest').click();window.db=-27})
-  for (const id of ['#micNeural','#micTone']) assert.ok(await page.isDisabled(id))
+  for (const id of ['#micNoise','#micTone']) assert.ok(await page.isDisabled(id))
   await page.evaluate(()=>{voice.mic.switching=true;ui.sync()})
   assert.ok(await page.isEnabled('#micTest'),'Во время подключения должна работать отмена пробы')
   await page.evaluate(()=>{voice.mic.switching=false;ui.sync()})
@@ -804,7 +804,7 @@ async function main() {
         }
         return post.call(this,data,...args)
       }
-      localStorage.setItem('test.mic',JSON.stringify({mode:'open',neural:'yes',tone:'unknown'}))
+      localStorage.setItem('test.mic',JSON.stringify({mode:'open',neural:false,tone:'unknown'}))
       const ctl = create()
       Object.assign(window,{ctl, mic:ctl.mic, context, create, gain})
       await ctl.mic.test(true,true)
@@ -813,7 +813,7 @@ async function main() {
       throw new Error(predicate.toString()+' — '+error.message)
     })
     assert.equal(await page.evaluate(()=>mic.settings.mode),'voice')
-    assert.deepEqual(await page.evaluate(()=>micConfig),{neural:false,tone:'natural',testing:true,reset:true})
+    assert.deepEqual(await page.evaluate(()=>micConfig),{neural:true,tone:'natural',testing:true,reset:true})
     await wait(() => mic.testing && mic.level > -30 && !mic.transmitting && !mic.speaking)
     await wait(() => mic.testPhase==='playing' && raw.readyState==='ended')
     assert.ok(await page.evaluate(() => playbacks[0].duration===3 && playbacks[0].peak>0.05 && playbacks[0].peak<0.06))
@@ -846,18 +846,18 @@ async function main() {
     }
     const changed=await page.evaluate(async()=>{
       const original=raw
-      await mic.configure({neural:true,tone:'warm'})
+      await mic.configure({tone:'warm'})
       const live=micConfig, saved=create().mic.settings
       await mic.test(true)
       const preview=micConfig, privateTest=!sent.enabled
       await mic.test(false)
       await mic.configure({neural:false,tone:'natural'})
-      return {live,preview,privateTest,same:raw===original,neural:saved.neural,tone:saved.tone}
+      return {live,preview,privateTest,same:raw===original,neural:Object.hasOwn(saved,'neural'),tone:saved.tone}
     })
     assert.deepEqual(changed,{
       live:{neural:true,tone:'warm',testing:false,reset:false},
       preview:{neural:true,tone:'warm',testing:true,reset:true},
-      privateTest:true,same:true,neural:true,tone:'warm'
+      privateTest:true,same:true,neural:false,tone:'warm'
     })
     await page.evaluate(() => mic.configure({threshold:-15}))
     await wait(() => !mic.transmitting && !mic.speaking && amplitude() < 0.001)
@@ -966,7 +966,7 @@ async function main() {
       gain.gain.value=1.6
       await mic.test(true,true)
     })
-    assert.ok(await page.evaluate(()=>mic.settings.neural && !micConfig.neural && micConfig.tone==='clear'))
+    assert.ok(await page.evaluate(()=>!Object.hasOwn(mic.settings,'neural') && !micConfig.neural && micConfig.tone==='clear'))
     await wait(()=>mic.testPhase==='playing' && !raw.enabled && !sent.enabled)
     await wait(()=>!mic.testing)
     assert.ok(await page.evaluate(()=>!mic.testReport && mic.testWarning.includes('Windows') &&
