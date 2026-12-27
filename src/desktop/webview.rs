@@ -1,4 +1,4 @@
-//! Minimal Win32 WebView2 ABI. Only the original (non-versioned) interfaces are used.
+//! Minimal Win32 WebView2 ABI. Extensions use QueryInterface before use.
 //! Each repr(C) table follows WebView2.h; skipped entries retain their pointer slots.
 use super::{WEBVIEW_ERROR, install, options, wide, window};
 use std::cell::Cell;
@@ -52,7 +52,9 @@ struct View {
     navigate: unsafe extern "system" fn(Raw, PCWSTR) -> HRESULT,
     _navigate_string: usize,
     on_navigation: Attach,
-    _events_and_script: [usize; 25],
+    _events: [usize; 15],
+    on_permission: Attach,
+    _events_and_script: [usize; 9],
     post_string: unsafe extern "system" fn(Raw, PCWSTR) -> HRESULT,
     on_message: Attach,
     _other_events: [usize; 9],
@@ -153,6 +155,16 @@ macro_rules! handler {
         }
     };
 }
+mod buffer;
+mod permissions;
+#[cfg(test)]
+mod smoke;
+pub(super) use buffer::Shared;
+
+pub(super) fn permission_timeout() {
+    permissions::timeout();
+}
+
 static READY: Handler<Completion> = handler!(
     Completion,
     0x4e8a3389_c9d8_4bd2_b6b5_124fee6cc14d,
@@ -328,6 +340,7 @@ unsafe fn configure(view: Raw, api: &View) -> Result<(), HRESULT> {
         check((api.on_navigation)(view, NAVIGATING.raw(), &mut token))?;
         check((api.on_new_window)(view, NEW_WINDOW.raw(), &mut token))?;
         check((api.on_message)(view, PROFILE.raw(), &mut token))?;
+        permissions::attach(view, api)?;
         check((api.navigate)(view, URL))
     }
 }
@@ -489,6 +502,16 @@ unsafe extern "system" fn profile_message(_: Raw, view: Raw, args: Raw) -> HRESU
         if len > 128 || !value.is_ascii() {
             return S_OK;
         }
+        if value.starts_with("access:") || value.starts_with("screen:") {
+            if intact_message(args, event, limit) {
+                if value.starts_with("access:") {
+                    permissions::command(&value);
+                } else {
+                    super::screen::command(&value);
+                }
+            }
+            return S_OK;
+        }
         if let Some(key) = value.strip_prefix("ptt:") {
             super::ptt::configure(key);
             return S_OK;
@@ -592,6 +615,8 @@ unsafe extern "system" fn navigating(_: Raw, _: Raw, args: Raw) -> HRESULT {
             return (methods.cancel)(args, 1);
         }
         super::tray::update("tray:idle");
+        permissions::clear();
+        super::set_call(false);
         super::invites::navigating();
     }
     S_OK
@@ -665,7 +690,13 @@ fn post(text: PCWSTR) -> bool {
     });
     sent
 }
+pub(super) fn post_screen(command: &str) -> bool {
+    let message = wide(command.as_ref());
+    post(message.as_ptr())
+}
 pub(super) fn close() {
+    super::screen::clear();
+    permissions::clear();
     let ptr = ACTIVE.replace(null_mut());
     if !ptr.is_null() {
         unsafe {
@@ -692,6 +723,7 @@ fn webview2_vtable_offsets_match_sdk() {
     assert_eq!(offset_of!(Controller, view), 25 * slot);
     assert_eq!(offset_of!(View, source), 4 * slot);
     assert_eq!(offset_of!(View, on_navigation), 7 * slot);
+    assert_eq!(offset_of!(View, on_permission), 23 * slot);
     assert_eq!(offset_of!(View, on_new_window), 44 * slot);
     assert_eq!(offset_of!(View, on_message), 34 * slot);
     assert_eq!(offset_of!(View, post_string), 33 * slot);

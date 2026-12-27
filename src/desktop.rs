@@ -1,4 +1,5 @@
 //! Win32 shell. Window handles and WebView2 objects live on the UI apartment only.
+mod capture;
 pub(crate) mod drafts;
 mod github;
 mod install;
@@ -6,6 +7,7 @@ mod invites;
 mod mini;
 mod options;
 mod ptt;
+mod screen;
 mod tray;
 mod update;
 mod webview;
@@ -22,7 +24,7 @@ use windows_sys::{
     Win32::{
         Foundation::*,
         Graphics::{Dwm::*, Gdi::*},
-        System::{Com::*, LibraryLoader::GetModuleHandleW},
+        System::LibraryLoader::GetModuleHandleW,
         UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::*},
     },
     core::{PCWSTR, w},
@@ -31,6 +33,7 @@ use windows_sys::{
 const CLASS: PCWSTR = w!("Mortcord.Desktop.Window");
 const WEBVIEW_ERROR: u32 = WM_APP + 2;
 const CONFIRM_UPDATE: u32 = WM_APP + 3;
+const ACCESS_TIMER: usize = 0x4d44;
 thread_local! {
     static WINDOW: Cell<HWND> = const { Cell::new(null_mut()) };
     static IN_CALL: Cell<bool> = const { Cell::new(false) };
@@ -94,6 +97,9 @@ fn call_active() -> bool {
 }
 
 fn set_call(active: bool) {
+    if !active {
+        screen::clear();
+    }
     if !active && mini::active() {
         mini::request(false);
     }
@@ -219,6 +225,10 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             invites::DELIVER => invites::deliver(),
             _ if tray::restarted(msg) => tray::recover(hwnd),
             WM_TIMER if wp == ptt::TIMER => ptt::poll(),
+            WM_TIMER if wp == ACCESS_TIMER => webview::permission_timeout(),
+            WM_TIMER if wp == screen::TIMER => screen::expire(),
+            screen::PICK => screen::pick(wp as u32),
+            screen::FRAME => screen::deliver(wp as u32),
             WM_MOVE => webview::moved(),
             WM_SETFOCUS => webview::focus(),
             CONFIRM_UPDATE => update::confirm(),
@@ -321,14 +331,15 @@ pub fn run() -> io::Result<()> {
         }
     })?;
     unsafe {
-        let hr = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
-        if hr < 0 {
-            return Err(io::Error::other(format!(
-                "Не удалось запустить COM (0x{hr:08X})"
-            )));
-        }
+        use windows::Win32::System::WinRT::{RO_INIT_SINGLETHREADED, RoInitialize, RoUninitialize};
+        RoInitialize(RO_INIT_SINGLETHREADED).map_err(|e| {
+            io::Error::other(format!(
+                "Не удалось запустить интерфейс Windows ({})",
+                e.code()
+            ))
+        })?;
         let result = event_loop(&data);
-        CoUninitialize();
+        RoUninitialize();
         // Wait for any journal write started by the closing window.
         if let Some(engine) = engine {
             drop(engine.lock());

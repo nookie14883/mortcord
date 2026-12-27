@@ -1,0 +1,445 @@
+//! Native screen sharing. COM and the shared WebView2 buffer stay on the
+//! window thread. The capture thread has one bounded, reusable frame slot.
+use super::{call_active, capture, webview, window};
+use std::{
+    cell::RefCell,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, IsIconic, IsWindowVisible, KillTimer, PostMessageW, SetTimer, WM_APP,
+};
+
+pub(super) const PICK: u32 = WM_APP + 6;
+pub(super) const FRAME: u32 = WM_APP + 7;
+pub(super) const TIMER: usize = 0x4d45;
+type Profile = (u32, u32, u32);
+const MAX_PIXELS: usize = 2560 * 1440;
+
+struct Frame {
+    profile: Profile,
+    paused: bool,
+    queued: bool,
+    size: (u32, u32),
+    bytes: Vec<u8>,
+    ended: Option<&'static str>,
+}
+
+pub(super) struct Target {
+    id: u32,
+    hwnd: usize,
+    live: AtomicBool,
+    frame: Mutex<Frame>,
+}
+
+impl Target {
+    fn new(id: u32, profile: Profile) -> Self {
+        Self {
+            id,
+            hwnd: window() as usize,
+            live: AtomicBool::new(true),
+            frame: Mutex::new(Frame {
+                profile,
+                paused: false,
+                queued: false,
+                size: (0, 0),
+                bytes: Vec::new(),
+                ended: None,
+            }),
+        }
+    }
+
+    pub(super) fn active(&self) -> bool {
+        self.live.load(Ordering::Acquire)
+    }
+
+    pub(super) fn paused(&self) -> bool {
+        self.frame.lock().is_ok_and(|f| f.paused)
+    }
+
+    pub(super) fn request(&self) -> Option<Profile> {
+        let frame = self.frame.try_lock().ok()?;
+        (self.active() && !frame.paused && !frame.queued).then_some(frame.profile)
+    }
+
+    fn wake(&self, message: u32) -> bool {
+        unsafe { PostMessageW(self.hwnd as _, message, self.id as usize, 0) != 0 }
+    }
+
+    pub(super) fn frame(&self, width: u32, height: u32, bytes: &[u8], stride: usize) {
+        let Ok(mut frame) = self.frame.try_lock() else {
+            return;
+        };
+        if !self.active() || frame.paused || frame.queued {
+            return;
+        }
+        let profile = frame.profile;
+        let Some(size) = scale(&mut frame.bytes, (width, height), bytes, stride, profile) else {
+            return;
+        };
+        frame.size = size;
+        frame.queued = true;
+        drop(frame);
+        if !self.wake(FRAME) {
+            self.ended("error");
+        }
+    }
+
+    pub(super) fn ended(&self, reason: &'static str) {
+        if let Ok(mut frame) = self.frame.lock()
+            && self.live.swap(false, Ordering::AcqRel)
+        {
+            frame.ended = Some(reason);
+            drop(frame);
+            self.wake(FRAME);
+        }
+    }
+}
+
+// Respect the row pitch of the mapped D3D texture. Never include padding
+// or pixels outside ContentSize, including while a window is shrinking.
+fn scale(
+    out: &mut Vec<u8>,
+    (w, h): (u32, u32),
+    src: &[u8],
+    pitch: usize,
+    (mw, mh, _): Profile,
+) -> Option<(u32, u32)> {
+    if !(2..=16384).contains(&w) || !(2..=16384).contains(&h) {
+        return None;
+    }
+    let row = w as usize * 4;
+    if pitch < row || pitch.checked_mul(h as usize - 1)?.checked_add(row)? > src.len() {
+        return None;
+    }
+    let width = w.min(mw).min(mh * w / h) & !1;
+    let height = h.min(mh).min(mw * h / w) & !1;
+    let pixels = width as usize * height as usize;
+    if pixels == 0 || pixels > MAX_PIXELS {
+        return None;
+    }
+    out.resize(pixels * 4, 0);
+    if (w, h) == (width, height) && pitch == row {
+        out.copy_from_slice(&src[..pixels * 4]);
+    } else {
+        let step = (u64::from(w) << 20) / u64::from(width);
+        for (y, dest) in out.chunks_exact_mut(width as usize * 4).enumerate() {
+            let start = ((2 * y + 1) * h as usize / (2 * height as usize)) * pitch;
+            let line = &src[start..start + row];
+            if w == width {
+                dest.copy_from_slice(line);
+                continue;
+            }
+            let mut x = step / 2;
+            for pixel in dest.as_chunks_mut::<4>().0 {
+                let i = (x >> 20) as usize * 4;
+                pixel.copy_from_slice(&line[i..i + 4]);
+                x += step;
+            }
+        }
+    }
+    Some((width, height))
+}
+
+struct Slot {
+    target: Arc<Target>,
+    buffer: Option<webview::Shared>,
+    used: usize,
+    generation: u32,
+    sequence: u32,
+    waiting: Option<Instant>,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.target.live.store(false, Ordering::Release);
+    }
+}
+
+thread_local! {
+    static SLOTS: RefCell<Vec<Slot>> = const { RefCell::new(Vec::new()) };
+}
+
+fn notify(id: u32, why: &str) {
+    webview::post_screen(&format!("screen:end:{id}:{why}"));
+}
+
+fn remove(id: u32) {
+    SLOTS.with_borrow_mut(|slots| {
+        slots.retain(|slot| slot.target.id != id);
+        if slots.is_empty() {
+            unsafe {
+                KillTimer(window(), TIMER);
+            }
+        }
+    });
+}
+
+pub(super) fn clear() {
+    SLOTS.with_borrow_mut(Vec::clear);
+    if !window().is_null() {
+        unsafe {
+            KillTimer(window(), TIMER);
+        }
+    }
+}
+
+pub(super) fn expire() {
+    let stale = SLOTS.with_borrow(|slots| {
+        slots
+            .iter()
+            .filter_map(|s| {
+                let timeout = if s.sequence == 0 { 120 } else { 12 };
+                s.waiting
+                    .filter(|t| t.elapsed() > Duration::from_secs(timeout))
+                    .map(|_| s.target.id)
+            })
+            .collect::<Vec<_>>()
+    });
+    for id in stale {
+        remove(id);
+        notify(id, "error");
+    }
+}
+
+fn profile(w: &str, h: &str, fps: &str) -> Option<Profile> {
+    let p = (w.parse().ok()?, h.parse().ok()?, fps.parse().ok()?);
+    matches!(
+        p,
+        (854, 480, 30 | 60 | 120)
+            | (1280, 720, 20 | 30 | 60 | 120)
+            | (1920, 1080, 30 | 60 | 120)
+            | (2560, 1440, 30 | 60 | 120)
+            | (960, 540, 12)
+    )
+    .then_some(p)
+}
+
+fn visible() -> bool {
+    let hwnd = window();
+    call_active()
+        && !hwnd.is_null()
+        && unsafe {
+            IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 && GetForegroundWindow() == hwnd
+        }
+}
+
+pub(super) fn command(message: &str) {
+    let parts: Vec<_> = message.split(':').collect();
+    let ["screen", op, id, args @ ..] = parts.as_slice() else {
+        return;
+    };
+    let Ok(id) = id.parse::<u32>() else { return };
+    if id == 0 {
+        return;
+    }
+    if *op == "stop" && args.is_empty() {
+        remove(id);
+        return;
+    }
+    if let ("pick", [w, h, fps]) = (*op, args) {
+        let Some(profile) = profile(w, h, fps) else {
+            notify(id, "error");
+            return;
+        };
+        // A live stream may coexist with a pending source change. No
+        // second selection while a picker is already outstanding.
+        let allowed = visible()
+            && SLOTS.with_borrow(|slots| {
+                slots.len() < 2 && slots.iter().all(|s| s.target.id != id && s.sequence != 0)
+            });
+        if !allowed || unsafe { SetTimer(window(), TIMER, 1000, None) } == 0 {
+            notify(id, "cancel");
+            return;
+        }
+        let target = Arc::new(Target::new(id, profile));
+        if !target.wake(PICK) {
+            notify(id, "error");
+            remove(id);
+            return;
+        }
+        SLOTS.with_borrow_mut(|slots| {
+            slots.push(Slot {
+                target,
+                buffer: None,
+                used: 0,
+                generation: 0,
+                sequence: 0,
+                waiting: Some(Instant::now()),
+            })
+        });
+        return;
+    }
+    SLOTS.with_borrow_mut(|slots| {
+        let Some(slot) = slots.iter_mut().find(|s| s.target.id == id) else {
+            return;
+        };
+        let Ok(mut frame) = slot.target.frame.lock() else {
+            return;
+        };
+        match (*op, args) {
+            ("pause", ["1"]) => frame.paused = true,
+            ("pause", ["0"]) => frame.paused = false,
+            ("size", [w, h, fps]) => {
+                if let Some(p) = profile(w, h, fps) {
+                    frame.profile = p;
+                }
+            }
+            ("ack", [generation, sequence])
+                if slot.sequence != 0
+                    && slot.waiting.is_some()
+                    && generation.parse() == Ok(slot.generation)
+                    && sequence.parse() == Ok(slot.sequence) =>
+            {
+                frame.queued = false;
+                slot.waiting = None;
+            }
+            _ => {}
+        }
+    });
+}
+
+pub(super) fn pick(id: u32) {
+    let Some(target) = SLOTS.with_borrow(|slots| {
+        slots
+            .iter()
+            .find(|s| s.target.id == id)
+            .map(|s| Arc::clone(&s.target))
+    }) else {
+        return;
+    };
+    if !visible() {
+        target.ended("cancel");
+    } else if capture::pick(window(), Arc::clone(&target)).is_err() {
+        target.ended("error");
+    }
+}
+
+pub(super) fn deliver(id: u32) {
+    let result = SLOTS.with_borrow_mut(|slots| {
+        let Some(slot) = slots.iter_mut().find(|s| s.target.id == id) else {
+            return Ok(());
+        };
+        let mut frame = slot.target.frame.lock().map_err(|_| "error")?;
+        if let Some(reason) = frame.ended {
+            return Err(reason);
+        }
+        if !call_active() {
+            return Err("ended");
+        }
+        if !frame.queued || (slot.sequence != 0 && slot.waiting.is_some()) {
+            return Ok(());
+        }
+        if frame.paused {
+            frame.queued = false;
+            return Ok(());
+        }
+        let len = frame.bytes.len();
+        let resize = slot.buffer.as_mut().is_none_or(|b| b.bytes().len() < len);
+        if resize {
+            slot.generation += 1;
+            slot.buffer = Some(webview::Shared::new(len).map_err(|_| "error")?);
+        }
+        let shared = slot.buffer.as_mut().ok_or("error")?;
+        let pixels = shared.bytes();
+        pixels[..len].copy_from_slice(&frame.bytes);
+        if len < slot.used {
+            pixels[len..slot.used].fill(0);
+        }
+        slot.used = len;
+        let (w, h) = frame.size;
+        drop(frame);
+        if resize {
+            shared.send(id, slot.generation).map_err(|_| "error")?;
+        }
+        slot.sequence = slot.sequence.wrapping_add(1).max(1);
+        slot.waiting = Some(Instant::now());
+        if !webview::post_screen(&format!(
+            "screen:frame:{id}:{}:{}:{w}:{h}",
+            slot.generation, slot.sequence
+        )) {
+            return Err("error");
+        }
+        Ok(())
+    });
+    if let Err(why) = result {
+        remove(id);
+        notify(id, why);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn capture_never_copies_outside_source() {
+        let source = (0..96).collect::<Vec<u8>>();
+        let mut out = Vec::new();
+        assert_eq!(
+            scale(&mut out, (4, 4), &source, 24, (2, 2, 30)),
+            Some((2, 2))
+        );
+        assert_eq!(
+            out,
+            [
+                28, 29, 30, 31, 36, 37, 38, 39, 76, 77, 78, 79, 84, 85, 86, 87
+            ]
+        );
+        assert_eq!(
+            scale(&mut out, (4, 4), &source, 24, (4, 4, 30)),
+            Some((4, 4))
+        );
+        assert_eq!(&out[16..32], &source[24..40]);
+        assert!(scale(&mut out, (4, 4), &source[..87], 24, (4, 4, 30)).is_none());
+        assert!(scale(&mut out, (4, 4), &source, 12, (4, 4, 30)).is_none());
+        assert!(scale(&mut out, (4, 4), &source, usize::MAX, (4, 4, 30)).is_none());
+    }
+    #[test]
+    fn native_capture_is_bounded_and_stops() {
+        let p = profile("2560", "1440", "120").unwrap();
+        assert!(profile("3840", "2160", "30").is_none());
+        assert!(profile("1920", "1080", "0").is_none());
+        let target = Target::new(1, p);
+        assert_eq!(target.request(), Some(p));
+        target.frame.lock().unwrap().paused = true;
+        assert_eq!(target.request(), None);
+        target.frame.lock().unwrap().paused = false;
+        target.frame.lock().unwrap().queued = true;
+        assert_eq!(target.request(), None);
+        target.frame.lock().unwrap().queued = false;
+        target.live.store(false, Ordering::Release);
+        assert_eq!(target.request(), None);
+    }
+
+    #[test]
+    fn only_a_matching_ack_releases_the_frame() {
+        let initial = (1280, 720, 30);
+        let target = Arc::new(Target::new(4, initial));
+        target.frame.lock().unwrap().queued = true;
+        SLOTS.with_borrow_mut(|slots| {
+            slots.push(Slot {
+                target: Arc::clone(&target),
+                buffer: None,
+                used: 0,
+                sequence: 19,
+                generation: 2,
+                waiting: Some(Instant::now()),
+            })
+        });
+        for stale in ["3:2:19", "4:1:19", "4:2:18", "4:2:19:0"] {
+            command(&format!("screen:ack:{stale}"));
+            assert_eq!(target.request(), None);
+        }
+        command("screen:pause:4:1");
+        command("screen:ack:4:2:19");
+        assert_eq!(target.request(), None);
+        command("screen:size:4:1920:1080:60");
+        command("screen:pause:4:0");
+        assert_eq!(target.request(), Some((1920, 1080, 60)));
+        clear();
+        assert!(!target.active());
+    }
+}

@@ -16,7 +16,7 @@ assert.equal(path.dirname(target), root)
 assert.equal(path.dirname(exe), path.join(target, 'debug'))
 const host = 'http://127.0.0.1:4141'
 const api = 'http://127.0.0.1:47831/mortcord/v1'
-const version = '0.41.0'
+const version = '0.42.0'
 const hash = text => createHash('sha256').update(text, 'ascii').digest('hex')
 const random = size => randomBytes(size).toString('hex')
 // Тот же порядок, что у STYLES в src/http.rs.
@@ -24,7 +24,7 @@ const styles = ['style', 'setup', 'settings', 'roles', 'manage', 'audio', 'video
   .map(name => fs.readFileSync(path.join(root, 'web', name + '.css'), 'utf8')).join('\n')
 const assets = new Set(['index.html', 'boot.js', 'app.js', 'profile.js', 'protocol.js', 'icons.js', 'voice.js', 'sounds.js', 'sealed.js','mic.js','audio.js','updates.js','manage.js','invitations.js',
   'roles.js', 'mark.svg', 'files.js', 'horizon.svg','timeline.js','relay.js','codec.js',
-  'video.js','viewer.js','mentions.js','replies.js','cards.js','banner.js','peek.js',
+  'video.js','native-media.js','viewer.js','mentions.js','replies.js','cards.js','banner.js','peek.js',
   'drafts.js','bookmarks.js','switcher.js','search.js','screenrelay.js','screencodec.js','playback.js'])
 const errors = []
 const requests = []

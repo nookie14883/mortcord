@@ -1,0 +1,199 @@
+import {icon} from './icons.js';
+
+// The desktop host is installed before the page loads. The local browser
+// preview has no host and keeps its browser-managed device permissions.
+const host = window.chrome?.webview;
+export const desktopCapture = !!host;
+let prompt;
+
+function ask(id,device) {
+  const mic = device === 'mic';
+  const dialog = document.createElement('dialog');
+  dialog.className = 'device-access';
+  dialog.setAttribute('aria-labelledby','accessHeading');
+  dialog.setAttribute('aria-describedby','accessText');
+  dialog.innerHTML = `<div class="access-head">
+    <span class="access-device">${icon(device,26)}</span>
+    <div><small>Mortcord</small><h2 id="accessHeading">${mic?'Доступ к микрофону':'Доступ к камере'}</h2></div>
+    <button class="icon" aria-label="Закрыть" autofocus>${icon('close',18)}</button>
+  </div>
+  <p id="accessText">${mic?'Разрешить использовать микрофон для звонков и проверки звука?':'Включить камеру и показать видео участникам голосового канала?'}</p>
+  <div class="access-scope">${icon('shield',17)}Разрешение действует до выхода из Mortcord</div>
+  <div class="access-actions"><button class="secondary">Отмена</button>
+  <button class="primary">${mic?'Разрешить':'Включить камеру'}</button></div>`;
+  const finish = answer => {
+    if (prompt?.id !== id) return;
+    prompt = null;
+    dialog.close();
+    dialog.remove();
+    if (answer) host.postMessage('access:reply:'+id+':'+answer);
+  };
+  prompt = {id,finish};
+  dialog.addEventListener('keydown',e=>e.stopPropagation());
+  dialog.addEventListener('cancel',e=>{ e.preventDefault(); finish('deny'); });
+  dialog.addEventListener('close',()=>finish('deny'));
+  dialog.querySelector('.icon').onclick = dialog.querySelector('.secondary').onclick = ()=>finish('deny');
+  dialog.querySelector('.primary').onclick = e=>{
+    if (e.isTrusted && !document.hidden && dialog.open) finish('allow');
+  };
+  document.body.append(dialog);
+  try { dialog.showModal(); } catch { finish('deny'); }
+}
+
+const pending = new Map(), tracks = new WeakMap();
+let sequence = 0;
+const send = (...parts) => host.postMessage(['screen',...parts].join(':'));
+const release = buffer => { if (buffer) host.releaseBuffer(buffer); };
+
+// A frame consists of an opaque stream ID, buffer generation and a sequence
+// number. The native producer waits for the matching acknowledgement, so no
+// second frame can overwrite the mapped pixels while VideoFrame copies them.
+function shared(event) {
+  const data = event.additionalData;
+  if (data?.kind !== 'mortcord-screen') return;
+  const buffer = event.getBuffer();
+  const session = pending.get(data.id);
+  if (!session || data.generation !== session.generation+1) return release(buffer);
+  release(session.buffer);
+  session.buffer = buffer;
+  session.generation = data.generation;
+  if (session.notice) receive(session,session.notice);
+}
+
+function finish(s,reason) {
+  if (!pending.delete(s.id)) return;
+  clearTimeout(s.timer);
+  clearTimeout(s.repeat);
+  s.last?.close();
+  s.last = null;
+  release(s.buffer);
+  s.buffer = null;
+  tracks.delete(s.track);
+  s.track.stop();
+  s.writer.abort().catch(()=>{}).finally(()=>s.writer.releaseLock());
+  if (reason !== 'ended') send('stop',s.id);
+  if (!s.started) {
+    s.reject(new DOMException('Показ экрана',reason==='cancel'?'AbortError':'NotReadableError'));
+  } else if (reason !== 'stop') {
+    // Calling stop() ourselves does not dispatch the track's ended event.
+    s.track.dispatchEvent(new Event('ended'));
+  }
+}
+
+function timestamp(s) {
+  s.timestamp = Math.max(s.timestamp+1,Math.round(performance.now()*1000));
+  return s.timestamp;
+}
+
+function publish(s,frame) {
+  s.writing = true;
+  return s.writer.write(frame).finally(()=>{
+    frame.close();
+    s.writing = false;
+  });
+}
+
+function repeat(s) {
+  clearTimeout(s.repeat);
+  if (!s.last || s.paused) return;
+  s.repeat = setTimeout(()=>{
+    if (!s.last || s.paused) return;
+    // Static sources may emit no new frames when a first viewer arrives.
+    if (!s.writing && s.track.enabled) {
+      publish(s,new VideoFrame(s.last,{timestamp:timestamp(s)})).catch(()=>finish(s,'error'));
+    }
+    repeat(s);
+  },1000);
+}
+
+async function receive(s,notice) {
+  const [generation,serial,width,height] = notice;
+  if (generation === s.generation+1) { s.notice = notice; return; }
+  s.notice = null;
+  if (!s.buffer || generation !== s.generation || !serial || !width || !height ||
+      width>2560 || height>1440 || width*height*4>s.buffer.byteLength) return finish(s,'error');
+  try {
+    if (!s.paused && !s.writing) {
+      const pixels = new Uint8Array(s.buffer,0,width*height*4);
+      const frame = new VideoFrame(pixels,{format:'BGRA',codedWidth:width,codedHeight:height,timestamp:timestamp(s)});
+      s.last?.close();
+      s.last = frame.clone();
+      await publish(s,frame);
+      if (!pending.has(s.id)) return;
+      if (!s.started) {
+        s.started = true;
+        clearTimeout(s.timer);
+        s.resolve(new MediaStream([s.track]));
+      }
+      repeat(s);
+    }
+    send('ack',s.id,generation,serial);
+  } catch { finish(s,'error'); }
+}
+
+function message({data}) {
+  if (typeof data !== 'string') return;
+  const access = /^access:ask:([1-9]\d{0,9}):(mic|camera)$/.exec(data);
+  if (access) {
+    if (document.hidden || prompt) return host.postMessage('access:reply:'+access[1]+':deny');
+    return ask(access[1],access[2]);
+  }
+  if (prompt && data === 'access:close:'+prompt.id) return prompt.finish();
+  if (!data.startsWith('screen:')) return;
+  const [_,op,id,...fields] = data.split(':');
+  const s = pending.get(Number(id));
+  if (!s) return;
+  if (op==='end') finish(s,fields[0]);
+  else if (op==='frame' && fields.length===4 && fields.every(v=>/^\d{1,10}$/.test(v))) receive(s,fields.map(Number));
+}
+
+if (host) {
+  host.addEventListener('message',message);
+  host.addEventListener('sharedbufferreceived',shared);
+  window.addEventListener('pagehide',()=>{
+    prompt?.finish('deny');
+    for (const s of pending.values()) finish(s,'stop');
+  });
+}
+
+export function nativeScreen({width,height,fps}) {
+  if (!host?.releaseBuffer || typeof MediaStreamTrackGenerator!=='function' || typeof VideoFrame!=='function')
+    return Promise.reject(new DOMException('Обновите WebView2','NotSupportedError'));
+  return new Promise((resolve,reject)=>{
+    const track = new MediaStreamTrackGenerator({kind:'video'});
+    const s = {id:++sequence,track,writer:track.writable.getWriter(),resolve,reject,generation:0,timestamp:0};
+    tracks.set(track,s);
+    pending.set(s.id,s);
+    s.timer = setTimeout(()=>finish(s,'cancel'),120000);
+    try { send('pick',s.id,width,height,fps); } catch { finish(s,'error'); }
+  });
+}
+
+export function cancelPicker() {
+  for (const s of pending.values()) if (!s.started) finish(s,'cancel');
+}
+
+export function stopCapture(track) {
+  const s = tracks.get(track);
+  if (s) finish(s,'stop');
+  else track?.stop();
+}
+
+export function pauseCapture(track,paused) {
+  const s = tracks.get(track);
+  if (!s || s.paused===paused) return;
+  s.paused = paused;
+  if (paused) {
+    clearTimeout(s.repeat);
+    s.last?.close();
+    s.last = null;
+  }
+  send('pause',s.id,paused?1:0);
+}
+
+export function resizeCapture(track,{width,height,fps}) {
+  const s = tracks.get(track);
+  if (!s) return false;
+  send('size',s.id,width,height,fps);
+  return true;
+}

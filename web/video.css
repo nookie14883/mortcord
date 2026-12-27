@@ -259,3 +259,20 @@ dialog.video-focus {
   #screenOptions .relay-mode {margin-top:4px;padding:5px;font-size:12px}
   #screenOptions .relay-mode span {font-size:11px}
 }
+.device-access {width:min(410px,92vw);padding:22px}
+.device-access .access-head,.device-access .access-scope,.device-access .access-actions {display:flex;align-items:center;gap:12px}
+.device-access .access-device {flex:none;display:grid;place-items:center;width:48px;height:48px;border-radius:16px;background:var(--active);color:var(--accent)}
+.device-access small {font-size:12px;font-weight:650;color:var(--accent)}
+.device-access h2 {margin-top:2px;font-size:19px;line-height:1.25}
+.device-access .icon {margin-left:auto;align-self:flex-start}
+.device-access p {margin:20px 0 12px;line-height:1.5;color:var(--fg)}
+.device-access .access-scope {color:var(--soft);font-size:12px;line-height:1.45;gap:7px}
+.device-access .access-scope svg {color:var(--accent);flex:none}
+.device-access .access-actions {margin-top:23px;justify-content:flex-end;flex-wrap:wrap;gap:8px}
+.device-access .access-actions button {width:auto;padding:10px 18px;font-size:14px;min-height:40px}
+@media (max-width:380px) {
+  .device-access {padding:16px}
+  .device-access .access-head {gap:8px}
+  .device-access h2 {font-size:16px}
+  .device-access .access-actions button {padding:9px 11px}
+}

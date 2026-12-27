@@ -1,0 +1,145 @@
+// Exercise the desktop protocol with synthetic pixels. Never use real devices.
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const {chromium} = require('playwright-core');
+const root = path.resolve(__dirname,'..');
+const origin = 'http://127.0.0.1:45939/';
+
+(async()=>{
+  const browser = await chromium.launch({executablePath:process.env.MORTCORD_CHROMIUM || undefined,
+    chromiumSandbox:true,args:['--disable-background-networking','--disable-component-update',
+      '--disable-sync','--metrics-recording-only','--disable-breakpad','--no-default-browser-check']});
+  try {
+    const page = await browser.newPage({viewport:{width:550,height:340}});
+    const errors = [];
+    page.on('pageerror',e=>errors.push(String(e)));
+    await page.route('**/*',route=>{
+      const url = route.request().url();
+      if (url===origin) return route.fulfill({contentType:'text/html',
+        body:'<!doctype html><meta charset=utf-8><link href="style.css" rel="stylesheet"><link href="video.css" rel="stylesheet"><body>'});
+      const name = url.slice(origin.length);
+      const assets = ['native-media.js','icons.js','style.css','video.css','video.js','viewer.js','audio.js','screencodec.js'];
+      if (!url.startsWith(origin) || !assets.includes(name)) return route.abort();
+      return route.fulfill({path:path.join(root,'web',name)});
+    });
+    await page.goto(origin);
+    await page.evaluate(async()=>{
+      const bridge = new EventTarget();
+      window.chrome ??= {};
+      window.chrome.webview = bridge;
+      window.messages = [];
+      window.released = [];
+      bridge.postMessage = data=>messages.push(data);
+      bridge.releaseBuffer = b=>released.push(b.byteLength);
+      window.signal = data=>bridge.dispatchEvent(new MessageEvent('message',{data}));
+      window.buffer = (id,generation,size=16)=>{
+        const pixels = new Uint8Array(size*size*4);
+        for(let i=0;i<pixels.length;i+=4) pixels.set([40,90,200,255],i);
+        bridge.dispatchEvent(Object.assign(new Event('sharedbufferreceived'),{
+          additionalData:{kind:'mortcord-screen',id,generation},getBuffer:()=>pixels.buffer
+        }));
+      };
+      window.media = await import('./native-media.js');
+      signal('access:ask:1:mic');
+    });
+    const dialog = page.locator('dialog[open]');
+    assert.match(await dialog.innerText(),/Доступ к микрофону/);
+    assert.doesNotMatch(await dialog.innerText(),/127\.|localhost|http:/);
+    const preview = process.argv.includes('--preview') && fs.mkdtempSync(path.join(root,'target','media-preview-'));
+    if (preview) {
+      console.log(preview);
+      await page.screenshot({path:path.join(preview,'mic.png'),animations:'disabled'});
+    }
+    await page.evaluate(()=>{
+      signal('access:ask:2:camera');
+      signal('access:close:2');
+      document.querySelector('.device-access .primary').click();
+    });
+    assert.deepEqual(await page.evaluate(()=>messages),['access:reply:2:deny']);
+    await page.getByRole('button',{name:'Разрешить'}).click();
+    await page.setViewportSize({width:320,height:380});
+    await page.evaluate(()=>{
+      document.documentElement.dataset.theme='white';
+      signal('access:ask:3:camera');
+    });
+    assert.match(await dialog.innerText(),/Доступ к камере/);
+    assert.ok(await dialog.evaluate(el=>el.scrollWidth===el.clientWidth && el.scrollHeight===el.clientHeight));
+    if (preview) await page.screenshot({path:path.join(preview,'camera.png'),animations:'disabled'});
+    await page.keyboard.press('Escape');
+    await page.evaluate(()=>{signal('access:ask:4:camera');signal('access:close:4');});
+    assert.equal(await dialog.count(),0);
+    assert.deepEqual(await page.evaluate(()=>messages.splice(0)),['access:reply:2:deny','access:reply:1:allow','access:reply:3:deny']);
+    const result = await page.evaluate(async()=>{
+      const settings = {width:1280,height:720,fps:30};
+      const start = media.nativeScreen(settings);
+      signal('screen:frame:1:1:1:16:16');
+      buffer(1,1);
+      const track = (await start).getVideoTracks()[0];
+      const reader = new MediaStreamTrackProcessor({track}).readable.getReader();
+      signal('screen:frame:1:1:2:16:16');
+      const frame = (await reader.read()).value;
+      const canvas = new OffscreenCanvas(16,16).getContext('2d');
+      canvas.drawImage(frame,0,0);
+      frame.close();
+      await reader.cancel();
+      const pixel = [...canvas.getImageData(7,7,1,1).data];
+      media.pauseCapture(track,true);
+      signal('screen:frame:1:1:3:16:16');
+      media.pauseCapture(track,false);
+      media.resizeCapture(track,{width:1920,height:1080,fps:60});
+      const second = media.nativeScreen(settings).catch(e=>e.name);
+      media.cancelPicker();
+      const cancel = await second;
+      buffer(2,1);
+      buffer(1,2,32);
+      let ended = 0;
+      track.onended = ()=>ended++;
+      signal('screen:end:1:ended');
+      const third = media.nativeScreen(settings).catch(e=>e.name);
+      buffer(3,1);
+      signal('screen:frame:3:1:1:1280:720');
+      const bad = await third;
+      return {pixel,cancel,bad,ended,state:track.readyState,messages,released};
+    });
+    assert.equal(result.cancel,'AbortError');
+    assert.equal(result.bad,'NotReadableError');
+    assert.equal(result.ended,1);
+    assert.equal(result.state,'ended');
+    assert.ok(result.pixel.every((v,i)=>Math.abs(v-[200,90,40,255][i])<=3));
+    for (const msg of ['screen:pick:1:1280:720:30','screen:ack:1:1:1','screen:ack:1:1:2','screen:ack:1:1:3',
+      'screen:pause:1:1','screen:pause:1:0','screen:size:1:1920:1080:60','screen:stop:2','screen:stop:3'])
+      assert.ok(result.messages.includes(msg),msg);
+    assert.deepEqual(result.released,[1024,1024,4096,1024]);
+    // Exercise the real call controls, including cancelling a source change.
+    await page.evaluate(async()=>{
+      const {createVideo} = await import('./video.js');
+      window.fallback = false;
+      navigator.mediaDevices.getDisplayMedia = ()=>{window.fallback = true; throw Error('browser picker');};
+      document.body.innerHTML = '<div id="videos" hidden></div><dialog id="dialog"></dialog>';
+      window.notifications = [];
+      window.video = createVideo(new Map(),()=>({selfId:'me',enabled:true}),()=>{},text=>notifications.push(text));
+      video.modal = (title,html)=>{
+        const dialog = document.querySelector('dialog');
+        dialog.innerHTML = '<h2>'+title+'</h2>'+html;
+        dialog.showModal();
+      };
+      await video.toggle('screen');
+    });
+    await page.locator('#screenStart').click();
+    assert.equal(await page.evaluate(()=>messages.at(-1)),'screen:pick:4:1280:720:30');
+    await page.evaluate(()=>{buffer(4,1);signal('screen:frame:4:1:1:16:16');});
+    await page.waitForFunction(()=>window.video.active==='screen');
+    assert.match(await page.locator('.video-caption').innerText(),/Ждём зрителя/);
+    await page.locator('.video-switch').evaluate(b=>b.click());
+    await page.waitForFunction(()=>messages.at(-1)==='screen:pick:5:1280:720:30');
+    await page.evaluate(()=>signal('screen:end:5:cancel'));
+    await page.waitForFunction(()=>messages.at(-1)==='screen:pause:4:0');
+    await page.locator('.video-pause').evaluate(b=>b.click());
+    assert.equal(await page.evaluate(()=>messages.at(-1)),'screen:pause:4:1');
+    await page.locator('.video-stop').evaluate(b=>b.click());
+    assert.deepEqual(await page.evaluate(()=>[video.active,messages.at(-1),fallback,notifications]),[null,'screen:stop:4',false,[]]);
+    assert.deepEqual(errors,[]);
+    console.log('OK native media: device dialogs, pixels, ACK, pause, resize, cancel, close, solo, switch');
+  } finally { await browser.close(); }
+})().catch(err=>{console.error(err); process.exitCode=1;});

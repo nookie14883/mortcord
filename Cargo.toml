@@ -1,6 +1,6 @@
 [package]
 name = "mortcord"
-version = "0.41.0"
+version = "0.42.0"
 edition = "2024"
 publish = false
 license-file = "LICENSE.txt"
@@ -12,6 +12,17 @@ codegen-units = 1
 strip = "symbols"
 
 [target.'cfg(windows)'.dependencies]
+windows = { version = "=0.62.2", features = [
+    "Foundation",
+    "Graphics_Capture",
+    "Graphics_DirectX_Direct3D11",
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_System_WinRT_Direct3D11",
+    "Win32_UI_Shell",
+] }
 windows-sys = { version = "=0.61.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",

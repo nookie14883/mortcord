@@ -1,6 +1,7 @@
 import {icon} from './icons.js';
 import {viewerControls} from './viewer.js';
 import {SCREEN_FPS} from './screencodec.js';
+import {desktopCapture,nativeScreen,cancelPicker,pauseCapture,resizeCapture,stopCapture} from './native-media.js';
 
 // One negotiated video slot per direct connection. Relay viewers share an encoder.
 export function videoCodecs() {
@@ -53,6 +54,13 @@ function constrained(selected,count) {
 function constraints({width,height,fps}) {
   const target = value => ({ideal:value,max:value});
   return {width:target(width),height:target(height),frameRate:target(fps)};
+}
+function screenStream(settings) {
+  if (desktopCapture) return nativeScreen(settings);
+  return navigator.mediaDevices.getDisplayMedia({audio:false,video:constraints(settings)});
+}
+async function resizeScreen(track,settings) {
+  if (!resizeCapture(track,settings)) await track.applyConstraints(constraints(settings));
 }
 function remember(key, {height,fps}) {
   try { localStorage.setItem(key,JSON.stringify({height,fps})); } catch {}
@@ -251,6 +259,7 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
     }
     intent.paused = !intent.paused;
     intent.track.enabled = !intent.paused;
+    pauseCapture(intent.track,intent.paused);
     tile.root.classList.toggle('paused',intent.paused);
     updateFold(tile);
     button.title = intent.paused ? 'Продолжить показ' : 'Пауза';
@@ -375,7 +384,10 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
     if (!old) return;
     sharing = null;
     context().videoRelay?.end();
-    old.track?.stop();
+    cancelPicker();
+    if (desktopCapture && old.kind==='camera' && !old.track)
+      window.chrome.webview.postMessage('access:cancel:camera');
+    stopCapture(old.track);
     remove(old.id);
     for (const sender of old.senders.keys()) sender.replaceTrack(null).catch(() => {});
     if (!silent) changed();
@@ -523,7 +535,7 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
         intent.profile = relayModes[0];
         intent.track.contentHint = 'detail';
         if (intent.requested.height > intent.profile.height || intent.requested.fps > intent.profile.fps)
-          await intent.track.applyConstraints(constraints(intent.profile)).catch(() => {});
+          await resizeScreen(intent.track,intent.profile).catch(() => {});
       }
       if (sharing !== intent) return;
       if (peers.get(peer.id) === peer && available(peer)) {
@@ -570,6 +582,7 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
           // Leave capture untouched so the viewer can return to 720p even
           // on hosts that cannot raise a running desktop track's constraints.
           intent.requested = intent.profile = mode;
+          resizeCapture(intent.track,mode);
           context().videoRelay?.end();
           quality(intent);
           sync();
@@ -597,24 +610,26 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
     try {
       if (switching) {
         source.enabled = false;
+        pauseCapture(source,true);
         tile.root.classList.add('selecting');
         updateFold(tile);
         sync();
         if (sharing !== intent) return;
-        const stream = await navigator.mediaDevices.getDisplayMedia({audio:false,video:constraints(next)});
+        const stream = await screenStream(next);
         const track = stream.getVideoTracks()[0];
-        for (const extra of stream.getTracks()) if (extra !== track || sharing !== intent) extra.stop();
+        for (const extra of stream.getTracks()) if (extra !== track || sharing !== intent) stopCapture(extra);
         if (sharing !== intent) return;
         if (track?.readyState !== 'live') return notify('Окно недоступно. Сохранён прежний выбор.');
         committed = true;
         source.onended = null;
-        source.stop();
+        stopCapture(source);
         attach(intent,track);
+        if (intent.paused) pauseCapture(track,true);
         tile.track = track;
         if (!tile.folded) tile.video.srcObject = new MediaStream([track]);
         changed();
       } else {
-        await source.applyConstraints(constraints(next));
+        await resizeScreen(source,next);
         if (sharing !== intent) return;
         committed = true;
         intent.requested = settings;
@@ -643,6 +658,7 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
         intent.editing = null;
         if (switching) updateFold(tile);
         intent.track.enabled = !intent.paused;
+        if (switching) pauseCapture(intent.track,intent.paused);
         intent.nextCheck = performance.now()+1000;
         quality(intent);
         sync();
@@ -666,8 +682,8 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
       : room.some(p => !p.connected && !p.failed) ? 'Звонок подключается. Повторите через несколько секунд.'
       : 'Для показа обновите Mortcord у обоих участников до 0.14.0 и проверьте WebView2.');
     const devices = navigator.mediaDevices;
-    const capture = screen ? devices?.getDisplayMedia : devices?.getUserMedia;
-    if (!capture) return notify('Нет доступа к источнику видео. Обновите WebView2.');
+    if (screen ? !desktopCapture && !devices?.getDisplayMedia : !devices?.getUserMedia)
+      return notify('Нет доступа к источнику видео. Обновите WebView2.');
     if (screen && !waiting && !targets.length) selected = relayModes[0];
     if (screen && !selected) {
       if (!api.modal) return notify('Не удалось открыть настройки показа.');
@@ -681,9 +697,10 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
     changed();
     try {
       // This call stays in the user activation. Never request another audio track.
-      const stream = await capture.call(devices, {audio:false, video:constraints(applied)});
+      const stream = await (screen ? screenStream(applied) :
+        devices.getUserMedia({audio:false,video:constraints(applied)}));
       const track = stream.getVideoTracks()[0];
-      for (const extra of stream.getTracks()) if (extra !== track || sharing !== intent) extra.stop();
+      for (const extra of stream.getTracks()) if (extra !== track || sharing !== intent) stopCapture(extra);
       if (sharing !== intent) return;
       if (!track || track.readyState !== 'live') return cancel('Не удалось получить видео с выбранного устройства.');
       attach(intent,track);
@@ -700,9 +717,10 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
         notify('Часть участников ещё не может смотреть видео. Проверьте обновления Mortcord.');
     } catch (error) {
       if (sharing !== intent) return;
+      if (screen && error.name === 'AbortError') return stop();
       cancel(error.name === 'NotAllowedError' || error.name === 'AbortError'
         ? screen ? 'Показ экрана отменён или не разрешён.' : 'Нет разрешения на доступ к камере.'
-        : screen ? 'Не удалось запустить показ экрана.' : 'Камера недоступна или занята другим приложением.');
+        : screen ? 'Не удалось начать показ. Проверьте обновления Windows и повторите выбор окна.' : 'Камера недоступна или занята другим приложением.');
     }
   }
   return api;

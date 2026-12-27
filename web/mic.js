@@ -1534,6 +1534,7 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
     level = -100;
     speech(false);
     if (!c) return;
+    if (c.switching) window.chrome?.webview?.postMessage('access:cancel:mic');
     clearPreview(c);
     stopSilence(c);
     stopTracks(c.output?.stream);
@@ -1688,7 +1689,7 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
   async function start(testing = false, keep = false, listener = false) {
     stop();
     if (!listener && (!navigator.mediaDevices?.getUserMedia || !window.AudioWorkletNode)) {
-      throw new Error('Для микрофона нужны Web Audio и доступ через localhost или HTTPS.');
+      throw new Error('Не удалось запустить микрофон. Проверьте разрешения Windows и обновления WebView2.');
     }
     const context = new AudioContext({latencyHint:'interactive'});
     const c = active = {context, standalone:testing, phase:testing ? 'starting' : '', request:0, epoch:0};

@@ -613,7 +613,7 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
     onChange();
     try {
       if ((!listen && !navigator.mediaDevices?.getUserMedia) || (!window.RTCPeerConnection && !supported)) {
-        throw new Error('Для голосовых каналов нужен браузер с WebRTC и доступ через localhost или HTTPS.');
+        throw new Error('Не удалось запустить голосовую связь. Проверьте обновления Windows и Mortcord.');
       }
       let ice;
       try {
@@ -659,7 +659,7 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
       reset();
       onChange();
       onError(error instanceof DOMException
-        ? 'Нет доступа к микрофону. Проверьте устройство и разрешения браузера.'
+        ? 'Нет доступа к микрофону. Проверьте устройство и разрешения в параметрах Windows.'
         : error.message);
     }
   }
