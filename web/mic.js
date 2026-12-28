@@ -614,6 +614,21 @@ if (typeof registerProcessor === 'function') {
         low > .45*body && low < 5*body;
       const overlap = this.keys && learned && speech;
       const keyLevel = Math.min(1, middle/(this.level*.55+1e-10));
+      // Look for tone energy above the learned key profile in all three
+      // frames. Require more evidence outside an already recognised vowel.
+      let carried = 0;
+      if (this.keys && learned && !this.thump && !metal) {
+        for (let i=Math.ceil(140/step); i*step<950; i++) {
+          const peak = Math.min(current[i], previous[i], future[i]);
+          carried += Math.max(0, peak-1.5*profile[i]);
+        }
+        const threshold = this.voice ? 0 : 2.2e-5;
+        carried = Math.min(1, Math.max(0, carried*scale-threshold)/1e-5);
+        // Restore between strikes. At the peak of a learned key, leave
+        // the transient mask in control even if a vowel is still present.
+        const strike = Math.min(1, middle/(this.level+1e-10));
+        carried *= 1-.98*strike*strike;
+      }
       const lowWeight = sustained ? .14 : .9;
       const highWeight = matched ? 18 : 9;
       if (overlap) {
@@ -659,8 +674,8 @@ if (typeof registerProcessor === 'function') {
           if (overlap && !this.thump && hz >= 500 && hz < 8000) {
             // A key adds a narrow peak to an ongoing vowel. Give one-sided
             // syllable onsets partial support and spare sustained sibilants.
-            const flank = Math.min(previous[i],future[i]) + .16*Math.max(previous[i],future[i]);
-            const spike = Math.max(0, 1-1.1*flank/(current[i]+1e-10));
+            const flank = Math.min(previous[i],future[i]) + .10*Math.max(previous[i],future[i]);
+            const spike = Math.max(0, 1-flank/(1.1*current[i]+1e-10));
             const expected = 80*profile[i];
             const match = expected/(current[i]+expected+1e-10);
             const strength = hz > 4400 && net.sibilant ? .245 : .98;
@@ -679,6 +694,16 @@ if (typeof registerProcessor === 'function') {
         if (!speech && (!consonantBand || hz < 650)) keep *= this.thump ? .003 : .018;
         if (metal || metalOnset) {
           keep *= hz > 1000 ? .014 : (ringTail || body < 2*middle) ? .042 : .55;
+        }
+        // Two masks can both suppress the same quiet syllable. Limit the
+        // combined loss on continuous tones without opening the voice gate.
+        if (carried && hz >= 140 && hz < 950) {
+          const flank = Math.min(previous[i],future[i]);
+          const confidence = Math.min(1, (flank+current[i])/(profile[i]*6+1e-10),
+            2.2*flank/(current[i]+1e-10));
+          const restore = confidence*carried;
+          result[i] = Math.max(result[i], restore);
+          keep = Math.max(keep, restore);
         }
         if (isolatedKnock) keep *= .016;
         if (rub) keep *= .26;

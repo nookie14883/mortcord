@@ -188,6 +188,30 @@ function checkOnsets(rate) {
     return net.result[bin(210)]
   }
   assert.ok(harmonic(true)>.75 && harmonic(false)<.45,'Потеряна разница между голосом и пиком клавиши')
+
+  // Два фильтра последовательно ослабили тихий звук на фоне печати.
+  // Защищаем только устойчивую частоту выше выученного уровня клавиш.
+  function quietTone({before=true,after=true,level=.000058,key=.000002,knock=false,click=.0001}={}) {
+    const {net,desk,put,bin}=spectrum()
+    desk.count=5
+    desk.last=currentTime
+    desk.keys=.1
+    desk.level=.0003
+    if(knock) desk.thump=.1
+    put(desk.profile,440,key)
+    put(net.current,440,level)
+    if(before) put(net.previous,440,level)
+    if(after) put(net.future,440,level)
+    put(net.current,1700,click)
+    net.result[bin(440)]=.1
+    desk.apply(net)
+    return net.result[bin(440)]
+  }
+  assert.ok(quietTone()>.75,'Потеряна тихая гласная поверх нажатия')
+  assert.ok(quietTone({click:.00034})<.11,'Вместе с гласной усилился пик нажатия')
+  for(const opts of [{before:false},{after:false},{level:.000012},{key:.000055},{knock:true}]) {
+    assert.ok(quietTone(opts)<=.11,'Поднялся шум в паузе '+JSON.stringify(opts))
+  }
 }
 for(const rate of [32000,44100,48000]) checkOnsets(rate)
 const results=[]
