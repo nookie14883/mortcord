@@ -31,10 +31,12 @@ const CLAIM_RETRY: u64 = 10 * 60;
 const BAD_INVITE: &str = "Приглашение недействительно или истекло";
 const MAX_INVITES: usize = 10;
 const FIRST_USER: u64 = 7;
+// ID назначаются по порядку успешных записей в журнале и не переиспользуются.
+const FIRST_THOUSAND: std::ops::Range<u64> = FIRST_USER..FIRST_USER + 1000;
 const FIRST_MESSAGE: u64 = 6;
 const EMOJI: [&str; 4] = ["🔥", "💜", "👍", "👀"];
 
-pub(crate) const BETA_PROFILES: usize = 64;
+pub(crate) const BETA_PROFILES: usize = 1024;
 const BETA_SERVERS: usize = 24;
 const SERVERS_PER_PROFILE: usize = 2;
 const BETA_MEMBERS: usize = 32;
@@ -1473,8 +1475,8 @@ impl Engine {
         Ok("{}".into())
     }
 
-    // Считаем объём до сериализации. 128 КиБ покрывают голос, 76 КиБ — профили
-    // без аватаров и архив. Метаданные каналов, ролей и участников считаем отдельно.
+    // 128 КиБ покрывают голос, 76 КиБ — первые 64 профиля без аватаров и архив.
+    // Для остальных учитываем имя, описание, значок и поля JSON без аватара.
     // В строке mc1 нет экранирования. Из 320 байт на поля и 4 реакции
     // две кавычки уже учтены в text_json.
     fn beta_history(&self, me: u64) -> SnapshotBudget {
@@ -1502,6 +1504,8 @@ impl Engine {
                 }
             }
         }
+        members.insert(me);
+        budget = budget.saturating_sub(members.len().saturating_sub(64) * 1024);
         // Сначала учитываем обязательные метаданные всех серверов, включая
         // списки доступа. Картинки пропускаем, если они вытеснят историю.
         let mut server_avatars = BTreeSet::new();
@@ -1512,9 +1516,8 @@ impl Engine {
             }
         }
         // Свой аватар отдаём первым. В предельном состоянии оставляем место для сообщений.
-        members.remove(&me);
         let mut portraits = BTreeSet::new();
-        for id in std::iter::once(me).chain(members) {
+        for id in std::iter::once(me).chain(members.iter().copied().filter(|&id| id != me)) {
             if let Some(avatar) = &self.users[&id].avatar
                 && budget >= 128 * 1024 + avatar.len()
             {
@@ -1532,7 +1535,13 @@ impl Engine {
                     continue;
                 }
                 let next = &c.messages[c.messages.len() - depth - 1];
-                if let Some(left) = budget.checked_sub(next.text_json.len() + 318) {
+                let former = if members.contains(&next.author) {
+                    0
+                } else {
+                    160
+                };
+                if let Some(left) = budget.checked_sub(next.text_json.len() + 318 + former) {
+                    members.insert(next.author);
                     budget = left;
                     *kept += 1;
                     progress = true;
@@ -1675,8 +1684,13 @@ impl Engine {
                 let online = status != "offline";
                 let bio=if visible {user.bio.as_str()} else {""};
                 let banner=if visible {user.banner.version()} else {"null".into()};
+                let badge = if visible && FIRST_THOUSAND.contains(&id) {
+                    r#","pioneer":true"#
+                } else {
+                    ""
+                };
                 format!(
-                    r#"{{"id":{id},"name":{},"online":{online},"avatar":{avatar},"status":"{status}","bio":{},"banner":{banner}}}"#,
+                    r#"{{"id":{id},"name":{},"online":{online},"avatar":{avatar},"status":"{status}","bio":{},"banner":{banner}{badge}}}"#,
                     quote(name), quote(bio)
                 )
             })
@@ -1955,7 +1969,11 @@ mod tests {
         });
         for n in 1..BETA_PROFILES {
             let key = format!("{n:064x}");
-            e.execute(&key, "start", &["Друг"]).unwrap();
+            if n == 1000 {
+                assert!(e.execute(B, "start", &[" "]).is_err());
+            }
+            let state = e.execute(&key, "start", &["Друг"]).unwrap();
+            assert_eq!(state.contains(r#""pioneer":true"#), n <= 1000);
             if n < BETA_SERVERS {
                 e.execute(&key, "create_server", &["Сервер"]).unwrap();
             }
@@ -1964,7 +1982,8 @@ mod tests {
         assert!(e.execute(B, "start", &["Лишний"]).is_err());
         let first = format!("{:064x}", 1);
         assert!(e.execute(&first, "create_server", &["Ещё сервер"]).is_err());
-        e.execute(A, "start", &["Владелец"]).unwrap();
+        let owner = e.execute(A, "start", &["Владелец"]).unwrap();
+        assert!(!owner.contains(r#""pioneer":true"#));
         assert!(e.execute(&first, "create_server", &["Ещё сервер"]).is_err());
         e.execute(A, "create_server", &["Резерв"]).unwrap();
         assert_eq!(e.users.len(), BETA_PROFILES);
@@ -2328,6 +2347,23 @@ mod tests {
         let state = e.execute(A, "state", &[]).unwrap();
         assert!(state.len() + 128 * 1024 <= BETA_STATE_BYTES);
         assert!(state.contains("mc1.new."));
+        // Разные собеседники на каждом сервере, с максимальными описаниями.
+        for i in 1..BETA_SERVERS {
+            e.servers[i].members.retain(|id, _| *id == FIRST_USER);
+            for n in 0..BETA_MEMBERS - 1 {
+                let key = format!("{:064x}", i * BETA_MEMBERS + n);
+                e.execute(&key, "start", &[&"🦀".repeat(32)]).unwrap();
+                let id = e.profiles[&key];
+                e.users.get_mut(&id).unwrap().bio = "🦀".repeat(180);
+                e.servers[i].members.insert(id, Role::Custom(12));
+            }
+        }
+        let state = e.execute(A, "state", &[]).unwrap();
+        assert!(state.len() + 128 * 1024 <= BETA_STATE_BYTES);
+        assert_eq!(
+            state.matches(r#""pioneer":true"#).count(),
+            1 + BETA_SERVERS * (BETA_MEMBERS - 1)
+        );
     }
 
     #[test]
@@ -2406,6 +2442,23 @@ mod tests {
     }
 
     #[test]
+    fn pioneer_tracks_successful_profiles_across_restarts() {
+        let path = temp_journal("pioneer");
+        let badge = r#""pioneer":true"#;
+        {
+            let mut e = Engine::open_beta(&path, A).unwrap();
+            assert!(e.execute(B, "start", &["Друг"]).unwrap().contains(badge));
+            e.execute(B, "rename", &["Новый ник"]).unwrap();
+            assert!(e.execute(B, "start", &["Другое имя"]).is_err());
+        }
+        let mut e = Engine::open_beta(&path, A).unwrap();
+        let state = e.execute(B, "state", &[]).unwrap();
+        assert!(state.contains("Новый ник") && state.contains(badge));
+        drop(e);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn beta_caps_members_servers_and_profiles() {
         let mut e = beta();
         for n in 1..BETA_SERVERS {
@@ -2418,19 +2471,18 @@ mod tests {
         e.execute(A, "invite", &["3", &second]).unwrap();
         e.execute(A, "invite", &["4", &third]).unwrap();
         for n in 1..BETA_PROFILES {
-            let code = match (n - 1) / (BETA_MEMBERS - 1) {
-                0 => CODE,
-                1 => &second,
-                _ => &third,
-            };
-            e.execute(&format!("{n:064x}"), "start", &["Тим", code])
-                .unwrap();
+            let key = format!("{n:064x}");
+            if let Some(code) = [CODE, &second, &third].get((n - 1) / (BETA_MEMBERS - 1)) {
+                e.execute(&key, "start", &["Тим", code]).unwrap();
+            } else {
+                e.execute(&key, "start", &["Тим"]).unwrap();
+            }
             if n == BETA_MEMBERS - 1 {
                 assert!(e.execute(B, "start", &["Ася", CODE]).is_err());
                 assert!(!e.profiles.contains_key(B));
             }
         }
-        assert!(e.execute(C, "start", &["Ася", &third]).is_err());
+        assert!(e.execute(C, "start", &["Ася"]).is_err());
         let last = format!("{:064x}", BETA_PROFILES - 1);
         assert!(e.execute(&last, "join_server", &[CODE]).is_err());
         assert_eq!(e.users.len(), BETA_PROFILES);

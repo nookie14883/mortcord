@@ -81,6 +81,45 @@ function measure({voice,taps,starts,hiss},limited) {
     clean:+Math.sqrt(ref/signal).toFixed(3),retained:+(cross/ref).toFixed(3),hiss:+(kept/fric).toFixed(3)}
 }
 
+// The very first click lands on voiced speech, before any keyboard profile.
+function firstClick(hz) {
+  globalThis.sampleRate=hz
+  const dry=new Float32Array(128*Math.ceil(.95*hz/128))
+  const speech=scene(hz).voice.subarray(0,dry.length)
+  let seed=258
+  const click=dry.map((_,i)=>{
+    const t=i/hz-.425
+    if(t<0 || t>.045) return 0
+    const noise=(seed=Math.imul(seed,1664525)+1013904223>>>0)/2147483648-1
+    return .23*noise*Math.exp(-950*t)+.11*wave(4630*t)*Math.exp(-340*t)
+  })
+  const input=speech.map((v,i)=>v+click[i])
+  const neural=new Mic({processorOptions:{reset:true,enabled:true,noise:true,neural:true}}).filter.neural
+  const start=Math.floor(hz*.425-neural.size/2)
+  const desk=neural.desk
+  assert.equal(desk.detect(neural,speech,start),0,'Срабатывание на гласную')
+  desk.snap=desk.detect(neural,input,start)
+  assert.ok(desk.snap>.9,'Модель пропустила первый клик')
+  const bin=Math.round(4630/desk.step)
+  neural.result.fill(1)
+  neural.current[bin]=1
+  desk.apply(neural)
+  assert.ok(neural.result[bin]<.15,'Спектральная маска пропустила щелчок')
+  desk.reset()
+  assert.equal(desk.snap,0)
+  const ref=render(speech), current=render(input)
+  function projection(a,b) {
+    let sum=0
+    for(let i=Math.floor(.4*hz);i<.48*hz;i++) sum+=a[i]*b[i]
+    return sum
+  }
+  const residual=a=>Math.abs(projection(a,click)-projection(ref,click))
+  const kept=projection(ref,current)/projection(ref,ref)
+  const remaining=residual(current)/projection(click,click)
+  console.log('Первый клик',hz,remaining.toFixed(3),'голос',kept.toFixed(3))
+  assert.ok(remaining<.08 && kept>.96,'Первый клик на фоне речи')
+}
+
 function run(file) {
   require(file)
   const rows=[]
@@ -97,3 +136,4 @@ for(const row of run('../web/mic.js')) {
   assert.ok(row.tapDb < -12 && row.errorDb < -6,'Стук или искажения поверх речи')
   assert.ok(row.clean>.98 && row.retained>.96 && row.hiss>.82,'Потеря речи при печати')
 }
+for(const hz of [32000,44100,48000,96000]) firstClick(hz)

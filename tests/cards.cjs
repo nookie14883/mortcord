@@ -248,6 +248,7 @@ async function scenario(browser) {
   stage='Имя, статус, биография и перекодировка анимированной обложки'
   const name='Арина Ветрова', bio='Собираю звуки города. По вечерам записываю подкасты.'
   await profile(a)
+  await a.locator('#edit .pioneer').filter({hasText:'Первая тысяча'}).waitFor()
   await a.fill('#edit input[name=name]',name)
   await a.fill('#edit textarea[name=bio]',bio)
   await a.selectOption('#edit select[name=status]','dnd')
@@ -313,6 +314,7 @@ async function scenario(browser) {
 
   stage='Открытие профиля другим участником'
   await member(b,name).click()
+  assert.equal(await b.locator('#dialog .pioneer').innerText(),'Первая тысяча')
   await art(b,'#dialog .card-cover','gif')
   await b.locator('#dialog .member-card').getByText(name,{exact:true}).waitFor()
   await b.locator('#dialog .member-card').getByText(/Не беспокоить/).waitFor()
@@ -376,6 +378,7 @@ async function scenario(browser) {
   const author=a.locator('#messages .message:not(.own) .meta [data-action=member]').first()
   await author.click()
   await a.locator('#peek [data-assign]').focus()
+  await a.locator('#peek .pioneer').waitFor()
   await profile(b)
   await b.fill('#edit input[name=name]','Марк Серов')
   await b.fill('#edit textarea[name=bio]','Редактор вечернего эфира. '.repeat(6))

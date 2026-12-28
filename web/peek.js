@@ -71,7 +71,7 @@ export function memberPreview({context,cards,avatar,paintAvatars,escape,api,refr
     const r=m&&role(server,m.role)
     const tag=r?`<span class="peek-tag" data-tone="${r.id}">${dot}<span class="cut">${escape(r.name)}</span></span>`:''
     return `<div class="peek-content"><div class="card-cover">
-      ${panel.group?'<button data-back aria-label="К участникам роли">'+icon('back',17)+'</button>':''}${dismiss}</div>
+      ${panel.group?'<button data-back aria-label="К участникам роли">'+icon('back',17)+'</button>':''}${dismiss}${cards.badge(u)}</div>
       <div class="peek-body">
         <div class="peek-intro">${avatar(u.id,true)}${tag}</div>
         <strong class="peek-name" data-tone="${r?.id||''}" dir="auto">${escape(u.name)}</strong>

@@ -16,7 +16,7 @@ assert.equal(path.dirname(target), root)
 assert.equal(path.dirname(exe), path.join(target, 'debug'))
 const host = 'http://127.0.0.1:4141'
 const api = 'http://127.0.0.1:47831/mortcord/v1'
-const version = '0.57.0'
+const version = '0.58.0'
 const hash = text => createHash('sha256').update(text, 'ascii').digest('hex')
 const random = size => randomBytes(size).toString('hex')
 // Тот же порядок, что у STYLES в src/http.rs.
@@ -312,6 +312,7 @@ async function magic(browser,admin,participant,server,history,key) {
   const state=await call(master,200,'state')
   assert.deepEqual(state.servers.map(s=>s.id),[server.id])
   assert.equal(state.servers[0].members.find(m=>m.id===state.me)?.role,'member')
+  assert.equal(state.users.find(u=>u.id===state.me)?.pioneer,true)
   assert.equal(state.voice.members.length,2)
   assert.ok(state.voice.video && state.voice.videoRelay && state.voice.members.every(m=>m.channel===room && m.v4 && m.v5 && m.v6))
   const source=state.voice.members.find(m=>m.id!==state.me)

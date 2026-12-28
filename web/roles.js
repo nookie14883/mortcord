@@ -180,7 +180,7 @@ export function roleControls({context,dialog,modal,avatar,escape,api,refresh,not
     const muted=m?[inVoice&&connected&&m.voiceMuted?'Голос отключён':'',m.textMuted?'Чат отключён':''].filter(Boolean).join(' · '):''
     const tag=m?roleName(server,m.role):'Покинул сервер'
     const user=users.get(id)
-    const profile=`<div class="card-cover"></div><section class="member-card" data-server="${server.id}" data-user="${id}" data-voice="${inVoice}">
+    const profile=`<div class="card-cover">${cards.badge(user)}</div><section class="member-card" data-server="${server.id}" data-user="${id}" data-voice="${inVoice}">
       ${avatar(id,true)}<div><strong>${escape(user.name)}</strong>
       <small>${cards.statusLabel(user)} · ${escape(tag)}</small>${muted?`<small class="danger">${muted}</small>`:''}</div></section>
       ${user.bio?`<p class="about">${escape(user.bio)}</p>`:''}`

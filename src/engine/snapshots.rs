@@ -100,6 +100,7 @@ mod tests {
         let former = e.state(7, None, 11);
         assert!(former.contains(r#""author":8,"text":"До встречи""#));
         assert!(former.contains(r#""id":8,"name":"Бывший участник""#));
+        assert_eq!(former.matches(r#""pioneer":true"#).count(), 1);
         assert!(!former.contains("Тим"));
         assert_eq!(e.state(7, None, 12), former);
         assert_eq!(e.snapshots[&7].created, 11);

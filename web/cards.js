@@ -18,6 +18,20 @@ const labels={online:'В сети',away:'Нет на месте',dnd:'Не бе�
 export const statusOf=u=>!u.online?'offline':u.status==='away'||u.status==='dnd'?u.status:'online'
 export const statusLabel=u=>labels[statusOf(u)]
 const statuses=['online','away','dnd']
+// Only the service can award this. Older snapshots have no pioneer field.
+function badge(user) {
+  if(user?.pioneer!==true) return ''
+  const title='В числе первых 1 000 участников Mortcord'
+  return `<span class="pioneer" role="img" aria-label="Первая тысяча. ${title}" title="${title}">
+    <svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true">
+      <path fill="#9777f6" d="M12 0 22 6v12l-10 6-10-6V6z"/>
+      <path fill="#d4c4ff" d="M12 0 22 6 12 12 2 6z"/>
+      <path fill="#6943c7" d="M12 12 22 6v12l-10 6z"/>
+      <path fill="#352265" d="m12 3 7.5 4.5v9L12 21l-7.5-4.5v-9z"/>
+      <path fill="#ffd484" d="m12 2 2.1 7.7L21 12l-6.9 2.3L12 22l-2.1-7.7L3 12l6.9-2.3z"/>
+      <path fill="#fff7da" d="M12 2v10l-9 0 6.9-2.3zm0 20V12h9l-6.9 2.3z"/>
+    </svg>Первая тысяча</span>`
+}
 const safeData=/^data:image\/(?:jpeg|gif);base64,[A-Za-z0-9+/]+={0,2}$/
 const picker=`<div class="art-picker">
   <button type="button" class="erase" title="Сбросить обложку" hidden>${icon('restore',16)}</button>
@@ -181,6 +195,7 @@ export function profileCards({context,dialog,modal,escape,avatar,api,notify,reso
       <label>Статус<select name="status">${statuses.map(s=>`<option value="${s}" ${s===status?'selected':''}>${labels[s]}</option>`).join('')}</select></label></div>
       <label>О себе<textarea rows="2" name="bio" maxlength="180" placeholder="Чем увлекаетесь?">${escape(u.bio||'')}</textarea></label>`,'profile')
     bind('user',u)
+    dialog.querySelector('.art-picker').insertAdjacentHTML('beforeend',badge(u))
     const form=dialog.querySelector('form')
     bindAvatar(form,u)
     form.elements.status.onchange=()=>{
@@ -250,5 +265,5 @@ export function profileCards({context,dialog,modal,escape,avatar,api,notify,reso
       }
     })
   }
-  return {edit,serverBanner,mount,save,saveCover,presence,decorate,statusLabel}
+  return {edit,serverBanner,mount,save,saveCover,presence,decorate,statusLabel,badge}
 }
