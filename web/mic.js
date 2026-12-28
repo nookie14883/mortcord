@@ -504,12 +504,12 @@ if (typeof registerProcessor === 'function') {
       const {current, previous, future, result} = net;
       let bass = 0, nextBass = 0, prevBass = 0, low = 0, nextLow = 0, body = 0;
       let middle = 0, early = 0, late = 0, upper = 0, hiss = 0, air = 0;
-      let prevLow = 0, earlyHiss = 0, nextHiss = 0;
+      let prevLow = 0, earlyHiss = 0, nextHiss = 0, harmonic = 0;
       for (let i=1; i<current.length && i*step<16000; i++) {
         const hz = i*step, p = current[i]*scale;
         if (hz < 125) { bass += p; nextBass += future[i]*scale; prevBass += previous[i]*scale; }
         else if (hz < 340) { low += p; nextLow += future[i]*scale; prevLow += previous[i]*scale; }
-        else if (hz < 1050) body += p;
+        else if (hz < 1050) { body += p; harmonic = Math.max(harmonic,p); }
         else if (hz < 4500) {
           middle += p;
           if (hz > 2450) upper += p;
@@ -596,6 +596,10 @@ if (typeof registerProcessor === 'function') {
       else this.clang = Math.max(0,this.clang-hop);
       const metal = this.clang && hiss > Math.max(.06*body,3e-6) && air > .015*hiss &&
         middle > .12*hiss && middle > .00001;
+      // Follow the last low ring only while both upper bands decay.
+      // A returning vowel or a fresh attack cancels this cut.
+      const ringTail = metal && !net.body && body < .0002 && bass > body &&
+        middle < early && middle > late && hiss < earlyHiss && hiss > nextHiss;
       if (!this.keys && !this.thump && !metal && !fading) return;
       const consonant = fricative || hissBand || hiss > Math.max(.36*middle, 2e-6);
       const speech = consonant || (this.voice && (!this.thump || bass < 4*body));
@@ -603,7 +607,13 @@ if (typeof registerProcessor === 'function') {
       const consonantBand = this.thump && middle > .000035 && Math.min(early,late) > .00002;
       const isolatedKnock = this.thump && hiss < 1e-5 && middle < .0001 &&
         ((bass > 2*body && bass > 1.3*low) || this.thump > .14);
+      // Friction spreads energy across the low mids after a bump.
+      // Spare sustained pitch and strong harmonics, including in push-to-talk.
+      const rub = this.thump && !metal && !sustained && !net.body && !net.sibilant &&
+        bass > .25*body && body < .0004 && harmonic < .36*body && middle < .65*body &&
+        low > .45*body && low < 5*body;
       const overlap = this.keys && learned && speech;
+      const keyLevel = Math.min(1, middle/(this.level*.55+1e-10));
       const lowWeight = sustained ? .14 : .9;
       const highWeight = matched ? 18 : 9;
       if (overlap) {
@@ -646,6 +656,16 @@ if (typeof registerProcessor === 'function') {
             const restored = mask + (1-mask)*clean**8*.6;
             keep *= Math.max(minimum, restored*clean*clean*weight);
           } else keep *= Math.max(minimum,mask);
+          if (overlap && !this.thump && hz >= 500 && hz < 8000) {
+            // A key adds a narrow peak to an ongoing vowel. Give one-sided
+            // syllable onsets partial support and spare sustained sibilants.
+            const flank = Math.min(previous[i],future[i]) + .16*Math.max(previous[i],future[i]);
+            const spike = Math.max(0, 1-1.1*flank/(current[i]+1e-10));
+            const expected = 80*profile[i];
+            const match = expected/(current[i]+expected+1e-10);
+            const strength = hz > 4400 && net.sibilant ? .245 : .98;
+            keep *= 1-strength*keyLevel*spike*match;
+          }
           if (speech && !this.thump && hz < 1050) {
             // Below 1 kHz, keep harmonics that span both neighbours.
             // Attenuate isolated peaks only where the key profile agrees.
@@ -658,9 +678,10 @@ if (typeof registerProcessor === 'function') {
         }
         if (!speech && (!consonantBand || hz < 650)) keep *= this.thump ? .003 : .018;
         if (metal || metalOnset) {
-          keep *= hz > 1000 ? .014 : body < 2*middle ? .042 : .55;
+          keep *= hz > 1000 ? .014 : (ringTail || body < 2*middle) ? .042 : .55;
         }
         if (isolatedKnock) keep *= .016;
+        if (rub) keep *= .26;
         result[i] *= keep;
       }
     }
@@ -777,6 +798,12 @@ if (typeof registerProcessor === 'function') {
         const cut = ringing ? 1-keep**4 : Math.max(0, 1-5*keep);
         result[i] *= 1-strength*cut;
       }
+    }
+
+    canBridge(active) {
+      // Friction following a knock can light up several speech bins.
+      // Only demand extra evidence when opening a new phrase.
+      return this.support >= 3 && (active || !this.desk.thump || this.body > 0 || this.sibilant > 0);
     }
 
     hasSpeech(power) {
@@ -1748,7 +1775,8 @@ if (typeof registerProcessor === 'function') {
       const keyDecay = filterRoom && !this.hold && currentTime >= this.grace && !this.voiced && !this.hiss &&
         this.filter.hits >= 3 && this.filter.neural?.strikeAge < sampleRate*.115 && signal < this.floor+8;
       const overlap = filterRoom && !keyDecay && !air && !this.ringing && !this.burst && !this.filter.impact &&
-        currentTime >= this.keyUntil && this.filter.neural?.support >= 3 && signal >= this.floor+3;
+        currentTime >= this.keyUntil && signal >= this.floor+3 &&
+        this.filter.neural?.canBridge(this.hold > 0 || this.voiced);
       const drone = filterRoom && !overlap && this.roomTone.duration >= .32 && signal < this.roomTone.level+6 &&
         raw < this.roomTone.level+9 && !consonant && !this.burst;
       if (drone) {

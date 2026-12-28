@@ -109,6 +109,71 @@ function checkOnsets(rate) {
   assert.ok(onset.clang && onset.high<.05,'Слышен первый щелчок звона')
   assert.equal(ring(false).clang,0,'Ровный шипящий звук принят за звон')
 
+  function tail(rising) {
+    const {net,desk,put,bin}=spectrum()
+    desk.clang=.12
+    put(net.previous,80,.00032)
+    put(net.current,80,.0002)
+    put(net.current,550,.0001)
+    put(net.current,11000,.000003)
+    for(const hz of [1600,5600]) {
+      put(net.previous,hz,.00006)
+      put(net.current,hz,.00003)
+      put(net.future,hz,rising ? .00007 : .00001)
+    }
+    desk.apply(net)
+    return net.result[bin(550)]
+  }
+  assert.ok(tail(false)<.05 && tail(true)>.5,'Затухание звона не отделено от нового звука')
+
+  const {net}=spectrum()
+  net.support=3
+  assert.equal(net.canBridge(false),true)
+  net.desk.thump=.1
+  assert.equal(net.canBridge(false),false,'Трение после удара открывает микрофон')
+  assert.equal(net.canBridge(true),true,'Прервалась начатая фраза')
+  net.body=1
+  assert.equal(net.canBridge(false),true,'Пропала гласная после удара')
+  net.body=0
+  net.sibilant=1
+  assert.equal(net.canBridge(false),true,'Пропала шипящая после удара')
+  net.support=2
+  assert.equal(net.canBridge(true),false,'Недостаточно кадров для подтверждения речи')
+
+  function typing(steady,known) {
+    const {net,desk,put,bin}=spectrum()
+    desk.last=currentTime
+    desk.count=5
+    desk.level=.00008
+    desk.keys=.16
+    if(known) put(desk.profile,3300,.00004)
+    put(net.current,540,.0002)
+    put(net.current,3300,.0001)
+    put(net.current,5400,.00005)
+    if(steady) {
+      put(net.previous,3300,.0001)
+      put(net.future,3300,.0001)
+    }
+    desk.apply(net)
+    return net.result[bin(3300)]
+  }
+  assert.ok(typing(false,true)<.1,'Щелчок поверх гласной остался слышен')
+  assert.ok(typing(true,true)>.8,'Подавлена устойчивая частота голоса')
+  assert.ok(typing(false,false)>.8,'Фильтр применён вне профиля клавиш')
+
+  function friction(tonal) {
+    const {net,desk,put,bin}=spectrum()
+    desk.thump=.1
+    put(net.current,80,.00008)
+    put(net.current,210,.00015)
+    put(net.current,1600,.00004)
+    if(tonal) put(net.current,540,.0002)
+    else for(const hz of [420,540,710,880]) put(net.current,hz,.00005)
+    desk.apply(net)
+    return net.result[bin(540)]
+  }
+  assert.ok(friction(false)<.3 && friction(true)>.95,'Трение после удара не отделено от голоса')
+
   function harmonic(steady) {
     const {net,desk,put,bin}=spectrum()
     desk.count=4
