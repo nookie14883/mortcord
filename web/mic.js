@@ -448,6 +448,35 @@ if (typeof registerProcessor === 'function') {
 
   const around = (x,i) => x[i-2]+x[i-1]+x[i+1]+x[i+2];
 
+  // tools/train-clatter.py. Clean power fraction during repeated typing.
+  const clatterWeights = [
+    [0.32164,0.21892,0.57268,0.13974,0.01143,-0.29344,0.68969,-0.08241,-1.36347,-0.11275,0.87615,0.52213,0.47615,0.17055,1.01162],
+    [-0.67443,0.06121,0.07995,0.00404,0.50789,-0.54385,0.01587,0.27071,-0.32328,-0.40629,-0.17745,0.38526,1.09203,-0.62243,0.53205],
+    [0.12548,0.11402,0.60851,0.04848,0.49446,-0.01982,0.38153,-0.3694,-0.50062,-0.82634,-0.73402,1.03632,-0.76487,-0.04822,0.155],
+    [-0.01754,-0.2012,-0.10172,0.58445,-1.27147,0.43029,0.4214,-1.37992,-0.2447,0.00066,0.16619,-0.26957,0.70631,0.07988,-0.73216],
+    [-0.3452,-0.00096,0.10823,0.52012,-0.04905,-0.09384,0.17539,1.67704,-0.01863,0.1676,-0.07659,2.02057,0.14235,-0.06014,-0.17862],
+    [0.17143,0.16402,0.43248,-0.13101,0.83548,0.03726,-0.52331,-0.43901,-0.17041,-0.10629,-2.25258,0.4527,-0.675,0.18836,0.82532],
+    [-0.12395,0.59616,0.26937,0.14175,2.83248,-0.46646,-0.19589,-0.03272,-0.24253,0.0887,0.30905,-0.28748,0.73671,0.19849,-0.1593],
+    [0.20354,0.01602,-0.10981,0.15136,0.56805,0.84975,0.3325,-0.1173,0.15987,-0.88096,0.85511,-0.0373,0.32784,-0.04742,-0.50717],
+    [-0.16291,0.50711,0.17972,0.12191,0.09474,0.91037,0.49763,-0.13253,-0.23813,-0.12984,-0.80607,-0.15127,-0.00835,-0.38166,0.39422],
+    [0.33995,0.21718,-0.0821,-0.11526,0.33894,-0.11365,-0.09135,-0.27416,-0.10903,1.08394,1.03813,0.15756,-0.79372,0.02506,0.19919],
+    [0.12371,-0.32837,0.0148,0.11049,1.25573,0.22252,1.27443,1.36718,0.55185,-0.51857,-1.37709,-0.07377,-0.5665,-0.41711,0.18116],
+    [-0.24357,-0.35662,-0.76989,0.07964,-0.19684,-0.13554,-1.57358,0.13784,0.9507,0.01171,-1.21326,0.3918,-0.28814,-0.10157,-0.81144],
+    [0.79396,-0.31994,-0.00924,0.62462,-0.5844,-0.20747,-0.32271,0.52129,-0.28353,-0.36798,-0.10321,0.43755,-0.31715,0.11522,0.67425],
+    [0.79548,-0.24808,0.24799,0.57888,-0.11546,0.74783,-0.39328,1.04354,0.01245,-0.30105,0.00228,-0.00861,-0.00927,0.36172,-0.28841],
+    [-0.11445,-0.08401,-0.27202,-1.46197,-0.16767,0.29742,0.2859,1.17561,-0.08406,-0.14206,0.00288,0.13969,0.11013,-0.00527,0.02986],
+    [0.26273,-0.24947,0.10763,0.12833,0.28901,0.37949,0.18649,-0.20432,0.01526,-1.32529,-0.17334,0.45447,-0.67452,0.44862,-0.30808],
+    [-0.49216,0.32063,0.09565,-0.67152,-0.50886,0.09568,-0.21714,1.86158,0.74209,-0.53892,0.22833,-0.92687,0.31415,0.78181,0.28151,0.48451,-0.3523],
+    [-0.32158,0.69046,-0.7221,1.05322,-1.5051,1.12142,-0.59056,0.28047,0.73922,0.12324,0.05403,-0.9706,0.81031,-1.36705,-0.32495,0.07784,-0.27158],
+    [-0.60178,-0.22278,1.35902,-0.09079,0.37881,-1.03051,0.13944,0.07583,0.34123,0.76842,0.05324,-0.32776,-0.10598,-0.38827,0.14059,0.72542,-0.64369],
+    [0.88237,-0.77285,-1.05472,-2.02558,0.60482,-0.53412,-0.55129,0.19127,-0.06817,-0.7731,1.10297,0.68244,-0.56561,-0.46071,-1.73873,0.5585,0.29976],
+    [-2.00422,-0.01715,0.80977,-1.11039,0.32949,0.1924,-0.09102,-0.46735,-0.37095,-0.51053,0.01969,-0.31784,-0.22654,0.97803,0.39492,-0.26395,-1.12667],
+    [-0.1909,-0.14907,-0.24902,0.02511,-0.0149,-0.14836,-0.28765,0.07416,-0.25569,-0.27449,-0.08736,-0.0933,-0.11842,-0.01098,-0.27521,-0.14718,0.02507],
+    [-0.16759,0.49842,-0.23793,-0.08354,-0.84607,-0.3674,1.41244,-0.43422,0.04825,0.48626,0.13515,-1.28046,0.21697,0.844,0.6231,0.86436,0.10831],
+    [-0.58338,0.31363,-0.06946,-0.7508,-0.16847,0.94553,-1.93218,1.53486,0.28605,-0.52803,0.27586,-0.61888,0.04339,0.11313,-0.02793,0.20993,-0.41772],
+    [1.23636,1.09363,1.35995,-1.41261,1.47775,-0.17022,1.07647,0.83004,-0.81614],
+  ];
+
   // A key can ring for much longer than its initial click. Estimate the
   // spectrum of repeated, unvoiced impacts from the same lookahead as
   // the speech mask. All state belongs to this microphone session.
@@ -457,24 +486,28 @@ if (typeof registerProcessor === 'function') {
       this.hop = size / (2 * sampleRate);
       this.scale = 4 / (size * size);
       this.profile = new Float32Array(size/2+1);
+      this.x = new Float32Array(14);
       this.reset();
     }
 
     reset() {
       this.profile.fill(0);
-      this.level = this.count = this.keys = this.thump = this.voice = 0;
-      this.last = -Infinity;
+      this.level = this.low = this.mid = this.count = 0;
+      this.keys = this.thump = this.voice = this.stable = 0;
+      this.last = this.match = -Infinity;
     }
 
-    apply({current, previous, future, result}) {
+    apply(net) {
       if (sampleRate < 32000) return;
-      const {step, hop, scale, profile} = this;
+      const {step, hop, scale, profile, x} = this;
+      const {current, previous, future, result} = net;
       let bass = 0, nextBass = 0, prevBass = 0, low = 0, nextLow = 0, body = 0;
       let middle = 0, early = 0, late = 0, upper = 0, hiss = 0, air = 0;
+      let prevLow = 0;
       for (let i=1; i<current.length && i*step<16000; i++) {
         const hz = i*step, p = current[i]*scale;
         if (hz < 125) { bass += p; nextBass += future[i]*scale; prevBass += previous[i]*scale; }
-        else if (hz < 340) { low += p; nextLow += future[i]*scale; }
+        else if (hz < 340) { low += p; nextLow += future[i]*scale; prevLow += previous[i]*scale; }
         else if (hz < 1050) body += p;
         else if (hz < 4500) {
           middle += p;
@@ -484,12 +517,18 @@ if (typeof registerProcessor === 'function') {
         } else if (hz < 9000) hiss += p;
         else air += p;
       }
-      if (currentTime-this.last > 1.15) this.count = 0;
+      const age = currentTime-this.last;
+      if (age > 1.15 && (currentTime-this.match > .62 || age > 6)) this.count = 0;
       // Compare speech to the local keyboard level, not to the microphone gain.
       const floor = this.count ? Math.min(.00012, Math.max(2e-6,this.level*.31)) : 2e-5;
       const vowel = body > Math.max(floor, middle, .14*low, .26*bass) ||
         (low > Math.max(5*floor, 2.4*middle, 1.4*bass) && nextLow > 5*floor);
-      this.voice = vowel ? .044 : Math.max(0,this.voice-hop);
+      // A quiet fundamental can continue through several louder key strikes.
+      const audible = Math.min(low,prevLow,nextLow) > Math.max(1e-5, this.level*.022, bass*.28, 2.8*this.low);
+      const steady = audible && Math.max(prevLow,nextLow) < low*2.7 && Math.min(prevLow,nextLow) > low*.37;
+      this.stable = steady ? this.stable+hop : 0;
+      const sustained = this.stable >= .018;
+      this.voice = vowel || (this.count >= 3 && sustained) ? .044 : Math.max(0,this.voice-hop);
       const attack = middle > 1.8*early || middle > 1.8*late;
       const fricative = upper > .48*middle && low+body < .075*middle;
       const click = !fricative && attack && middle > Math.max(1e-5, 1.2*body, low*.55, 3.2*hiss) &&
@@ -498,16 +537,29 @@ if (typeof registerProcessor === 'function') {
       if (click && !this.voice && currentTime-this.last > .025) {
         const weight = 1/Math.min(14, ++this.count);
         this.last = currentTime;
+        this.match = -Infinity;
+        if (this.count === 1 || !this.stable) this.low += weight*(low-this.low);
         this.level += weight*(middle-this.level);
+        this.mid = 0;
         for (let i=1; i<profile.length-1; i++) {
           const p = .25*(current[i-1]+2*current[i]+current[i+1]);
           profile[i] += weight*(p-profile[i]);
+          if (step*i >= 1050 && step*i < 4500) this.mid += profile[i];
         }
       }
       const learned = this.count >= 3;
+      // During speech only renew the lifetime on a matching transient.
+      // No new speech energy is added to the keyboard profile here.
+      if (learned && this.voice && !fricative && attack && middle > this.level*.25 &&
+          middle > 2*hiss && currentTime-this.match > .04) {
+        let fit = 0;
+        for (let i=Math.ceil(1050/step); i*step<4500; i++) fit += Math.sqrt(profile[i]*current[i]);
+        if (fit*fit > .5*this.mid*middle/scale) this.match = currentTime;
+      }
       const resonance = learned && !fricative && middle > Math.max(3e-6,hiss*2,body*.2) &&
         (attack || middle > low*.4);
-      if (click || resonance) this.keys = learned ? .20 : .11;
+      const matched = currentTime-this.match < .036;
+      if (click || resonance || matched) this.keys = learned ? .20 : .11;
       else this.keys = Math.max(0,this.keys-hop);
 
       // A desk hit has a strong sub-bass onset. Avoid mistaking a clean
@@ -521,6 +573,16 @@ if (typeof registerProcessor === 'function') {
       if (!this.keys && !this.thump) return;
       const consonant = fricative || hiss > Math.max(.36*middle, 2e-6);
       const speech = consonant || (this.voice && (!this.thump || bass < 4*body));
+      const overlap = this.keys && learned && speech;
+      const lowWeight = sustained ? .14 : .9;
+      const highWeight = matched ? 18 : 9;
+      if (overlap) {
+        x[9] = ratio(middle/scale, this.mid);
+        x[10] = ratio(middle/scale, early/scale);
+        x[11] = ratio(middle/scale, late/scale);
+        x[12] = ratio((low+body)/scale, middle/scale);
+        x[13] = ratio(hiss/scale, middle/scale);
+      }
 
       for (let i=0; i<result.length; i++) {
         const hz = step*i;
@@ -531,11 +593,29 @@ if (typeof registerProcessor === 'function') {
         }
         if (this.keys && learned) {
           // Preserve the low harmonics and sustained treble on either side of the impact.
-          const noise = profile[i] * (hz < 1000 ? .9 : 9);
+          const noise = profile[i] * (hz < 1000 ? lowWeight : highWeight);
           const voiced = current[i] + .24*Math.min(previous[i],future[i]);
           const mask = voiced / (voiced + noise + 1e-12);
-          const minimum = hz < 1000 ? .64 : consonant && hz > 2800 ? .85 : .052;
-          keep *= Math.max(minimum,mask);
+          const minimum = hz < 400 ? .77 : hz < 1000 ? .45 : consonant && hz > 2800 ? .85 : .025;
+          if (overlap && hz >= 400 && hz < 8000) {
+            const local = around(current,i);
+            x[0] = net.pitch[i];
+            x[1] = ratio(current[i],profile[i]);
+            x[2] = ratio(current[i],previous[i]);
+            x[3] = ratio(current[i],future[i]);
+            x[4] = ratio(current[i],local*.25);
+            x[5] = ratio(local,around(profile,i));
+            x[6] = ratio(local,around(previous,i));
+            x[7] = ratio(local,around(future,i));
+            x[8] = ratio(current[i],middle/(scale*net.size));
+            const clean = net.predict(x, net.a, net.b, clatterWeights);
+            // A stronger new peak on a matched strike needs a deeper cut.
+            // Ease the static profile for bins with very clear speech.
+            const weight = matched && hz > 620 && hz < 4500 ?
+              Math.min(1, .14 + .6*previous[i]/(current[i]+1e-10)) : 1;
+            const restored = mask + (1-mask)*clean**8*.6;
+            keep *= Math.max(minimum, restored*clean*clean*weight);
+          } else keep *= Math.max(minimum,mask);
         }
         if (!speech) keep *= .018;
         result[i] *= keep;
@@ -584,7 +664,7 @@ if (typeof registerProcessor === 'function') {
       this.beforeTap.fill(0);
       // Some input devices insert exact zeros between key presses. Keep
       // only the short-lived estimate, never across mute or device reset.
-      if (silentFrame) this.desk.voice = this.desk.keys = this.desk.thump = 0;
+      if (silentFrame) this.desk.stable = this.desk.voice = this.desk.keys = this.desk.thump = 0;
       else this.desk.reset();
       this.tap = this.remaining = 0;
       this.ahead.fill(0);
