@@ -504,7 +504,7 @@ if (typeof registerProcessor === 'function') {
       const {current, previous, future, result} = net;
       let bass = 0, nextBass = 0, prevBass = 0, low = 0, nextLow = 0, body = 0;
       let middle = 0, early = 0, late = 0, upper = 0, hiss = 0, air = 0;
-      let prevLow = 0, earlyHiss = 0;
+      let prevLow = 0, earlyHiss = 0, nextHiss = 0;
       for (let i=1; i<current.length && i*step<16000; i++) {
         const hz = i*step, p = current[i]*scale;
         if (hz < 125) { bass += p; nextBass += future[i]*scale; prevBass += previous[i]*scale; }
@@ -515,7 +515,7 @@ if (typeof registerProcessor === 'function') {
           if (hz > 2450) upper += p;
           early += previous[i]*scale;
           late += future[i]*scale;
-        } else if (hz < 9000) { hiss += p; earlyHiss += previous[i]*scale; }
+        } else if (hz < 9000) { hiss += p; earlyHiss += previous[i]*scale; nextHiss += future[i]*scale; }
         else air += p;
       }
       const age = currentTime-this.last;
@@ -532,7 +532,10 @@ if (typeof registerProcessor === 'function') {
       this.voice = vowel || (this.count >= 3 && sustained) ? .044 : Math.max(0,this.voice-hop);
       const attack = middle > 1.8*early || middle > 1.8*late;
       const fricative = upper > .48*middle && low+body < .075*middle;
-      const click = !fricative && attack && middle > Math.max(1e-5, 1.2*body, low*.55, 3.2*hiss) &&
+      // Keep sustained consonants out of the learned key profile.
+      const hissBand = this.count >= 3 && Math.min(hiss,earlyHiss) > 4e-6 &&
+        hiss > .14*middle && net.support >= 3;
+      const click = !fricative && !hissBand && attack && middle > Math.max(1e-5, 1.2*body, low*.55, 3.2*hiss) &&
         air+hiss > .001*middle && air+hiss < middle*.42;
       // A falling edge and a rising edge can belong to the same click.
       if (click && !this.voice && currentTime-this.last > .025) {
@@ -569,25 +572,32 @@ if (typeof registerProcessor === 'function') {
       // vowel can spill into the bass bins before its pitch is visible.
       const risingBass = nextBass > 2*nextLow ? nextBass*.55 : 0;
       const knock = Math.max(bass,risingBass) > Math.max(.00012,2.4*low,5*body,4*prevBass);
-      if (knock && middle > 3e-7) {
+      // Catch the leading edge inside the existing lookahead, while
+      // sub-bass is still rising and speech energy is low.
+      const imminent = nextBass > Math.max(.0003, 9*bass, 2*nextLow, 3*body) && middle < 4e-5;
+      if ((knock || imminent) && middle > 3e-7) {
         this.thump = .18;
         this.lastKnock = currentTime;
       } else this.thump = Math.max(0,this.thump-hop);
       // Some desks resonate longer than the initial hit. Follow only a
       // near-pure bass decay, releasing as soon as speech bands return.
-      if (currentTime-this.lastKnock < .36 && bass > Math.max(1e-6,2*low,60*body,100*middle)) {
+      const fading = currentTime-this.lastKnock < .32 && !this.voice &&
+        body < 1e-5 && middle < 3e-6 && low < .00004 && hiss < 1e-6;
+      if (currentTime-this.lastKnock < .36 && !this.voice && bass > Math.max(1e-6,2*low,4*body,10*middle)) {
         this.thump = Math.max(this.thump,hop);
       }
       // A metallic strike starts across bass and treble together. A sustained
       // "s" by itself must not arm the filter or extend its lifetime.
       const brightHit = this.thump && hiss > Math.max(.00035,4*earlyHiss) && air > .000025 &&
         middle > .00025 && low+bass > .00024;
-      if (brightHit) this.clang = .38;
+      const metalOnset = this.thump && hiss > Math.max(1e-5, 6*earlyHiss) &&
+        nextHiss > 2.5*hiss && middle > 6e-5 && low+bass > .0008 && air > .06*hiss;
+      if (brightHit || metalOnset) this.clang = .38;
       else this.clang = Math.max(0,this.clang-hop);
-      const metal = this.clang && hiss > Math.max(.08*body,4e-6) && air > .04*hiss &&
+      const metal = this.clang && hiss > Math.max(.06*body,3e-6) && air > .015*hiss &&
         middle > .12*hiss && middle > .00001;
-      if (!this.keys && !this.thump && !metal) return;
-      const consonant = fricative || hiss > Math.max(.36*middle, 2e-6);
+      if (!this.keys && !this.thump && !metal && !fading) return;
+      const consonant = fricative || hissBand || hiss > Math.max(.36*middle, 2e-6);
       const speech = consonant || (this.voice && (!this.thump || bass < 4*body));
       // Keep speech above the rumble if it spans both neighbouring frames.
       const consonantBand = this.thump && middle > .000035 && Math.min(early,late) > .00002;
@@ -636,10 +646,19 @@ if (typeof registerProcessor === 'function') {
             const restored = mask + (1-mask)*clean**8*.6;
             keep *= Math.max(minimum, restored*clean*clean*weight);
           } else keep *= Math.max(minimum,mask);
+          if (speech && !this.thump && hz < 1050) {
+            // Below 1 kHz, keep harmonics that span both neighbours.
+            // Attenuate isolated peaks only where the key profile agrees.
+            const flank = Math.min(previous[i],future[i]);
+            const stable = Math.min(1, 2*flank/(current[i]+1e-10));
+            const support = current[i]/(current[i]+profile[i]*(matched ? 20 : 4)+1e-10);
+            const confidence = Math.max(stable, Math.min(1,support*1.45));
+            keep = Math.max(keep,stable*Math.min(1,support*1.6)) * (.14 + .86*confidence);
+          }
         }
         if (!speech && (!consonantBand || hz < 650)) keep *= this.thump ? .003 : .018;
-        if (metal) {
-          keep *= hz > 1000 ? .018 : body < 2*middle ? .075 : .55;
+        if (metal || metalOnset) {
+          keep *= hz > 1000 ? .014 : body < 2*middle ? .042 : .55;
         }
         if (isolatedKnock) keep *= .016;
         result[i] *= keep;
@@ -1847,6 +1866,11 @@ if (typeof registerProcessor === 'function') {
       // for a quiet next syllable. A recognised consonant takes precedence.
       const gap = filterRoom && currentTime < this.grace && !this.voiced &&
         this.air >= sampleRate*.048 && !this.filter.neural?.sibilant;
+      const neural = this.filter.neural;
+      // Extend an open gate once per sustained consonant during typing.
+      if (p.automatic && this.hold && neural?.desk.count >= 3 && neural.sibilant === 3 && signal >= threshold-3) {
+        this.hold = Math.max(this.hold, sampleRate * .105);
+      }
       const gate = !p.automatic || this.hold > 0;
       const open = !p.testing && gate;
       this.filter.ambient = this.filter.hits && !this.hold && !this.voiced && !this.protect

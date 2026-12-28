@@ -64,6 +64,67 @@ function measure(rate,pitch) {
     ringDb:+db(metal.audio,ring,.54,.69).toFixed(1),hiss:consonant.clang,
     hissDb:+db(consonant.audio,hiss,.54,.64).toFixed(1)}
 }
+// Соседние кадры уже лежат в буфере. Первый кадр должен пройти
+// через тот же фильтр, что и пик удара в следующем кадре.
+function checkOnsets(rate) {
+  globalThis.sampleRate=rate
+  globalThis.currentTime=1
+  function spectrum() {
+    const mic=new Mic({processorOptions:{reset:true,enabled:true,noise:true,neural:true,
+      automatic:true,calibrate:false,gain:1,gainDb:0,threshold:-45,tone:'natural'}})
+    const net=mic.filter.neural, desk=net.desk
+    net.result.fill(1)
+    const bin=hz=>Math.round(hz/desk.step)
+    const put=(frame,hz,power)=>{ frame[bin(hz)]=power/desk.scale }
+    return {net,desk,put,bin}
+  }
+  function knock(nextLow) {
+    const {net,desk,put,bin}=spectrum()
+    put(net.previous,80,.00004)
+    put(net.current,80,.00006)
+    put(net.current,210,.00005)
+    put(net.current,540,.00014)
+    put(net.current,1700,.00001)
+    put(net.future,80,.0008)
+    put(net.future,210,nextLow)
+    desk.apply(net)
+    return net.result[bin(80)]
+  }
+  assert.ok(knock(.0003)<.05,'Пропущено начало удара')
+  assert.ok(knock(.0006)>.95,'За удар принято начало гласной')
+
+  function ring(rising) {
+    const {net,desk,put,bin}=spectrum()
+    put(net.current,80,.0015)
+    put(net.current,210,.0001)
+    put(net.current,1500,.00015)
+    put(net.current,5600,.000025)
+    put(net.current,11000,.000005)
+    put(net.previous,5600,rising ? .000001 : .000025)
+    put(net.future,5600,rising ? .00011 : .000025)
+    desk.apply(net)
+    return {clang:desk.clang,high:net.result[bin(5600)]}
+  }
+  const onset=ring(true)
+  assert.ok(onset.clang && onset.high<.05,'Слышен первый щелчок звона')
+  assert.equal(ring(false).clang,0,'Ровный шипящий звук принят за звон')
+
+  function harmonic(steady) {
+    const {net,desk,put,bin}=spectrum()
+    desk.count=4
+    desk.last=currentTime
+    desk.keys=.1
+    put(desk.profile,210,.00006)
+    put(net.current,210,.00006)
+    put(net.current,540,.00014)
+    put(net.previous,210,.00006)
+    if(steady) put(net.future,210,.00006)
+    desk.apply(net)
+    return net.result[bin(210)]
+  }
+  assert.ok(harmonic(true)>.75 && harmonic(false)<.45,'Потеряна разница между голосом и пиком клавиши')
+}
+for(const rate of [32000,44100,48000]) checkOnsets(rate)
 const results=[]
 for (const rate of [32000,44100,48000]) for(const pitch of [107,194]) results.push(measure(rate,pitch))
 console.table(results)
