@@ -494,7 +494,8 @@ if (typeof registerProcessor === 'function') {
       this.profile.fill(0);
       this.level = this.low = this.mid = this.count = 0;
       this.keys = this.thump = this.voice = this.stable = 0;
-      this.last = this.match = -Infinity;
+      this.last = this.match = this.lastKnock = -Infinity;
+      this.clang = 0;
     }
 
     apply(net) {
@@ -503,7 +504,7 @@ if (typeof registerProcessor === 'function') {
       const {current, previous, future, result} = net;
       let bass = 0, nextBass = 0, prevBass = 0, low = 0, nextLow = 0, body = 0;
       let middle = 0, early = 0, late = 0, upper = 0, hiss = 0, air = 0;
-      let prevLow = 0;
+      let prevLow = 0, earlyHiss = 0;
       for (let i=1; i<current.length && i*step<16000; i++) {
         const hz = i*step, p = current[i]*scale;
         if (hz < 125) { bass += p; nextBass += future[i]*scale; prevBass += previous[i]*scale; }
@@ -514,7 +515,7 @@ if (typeof registerProcessor === 'function') {
           if (hz > 2450) upper += p;
           early += previous[i]*scale;
           late += future[i]*scale;
-        } else if (hz < 9000) hiss += p;
+        } else if (hz < 9000) { hiss += p; earlyHiss += previous[i]*scale; }
         else air += p;
       }
       const age = currentTime-this.last;
@@ -568,11 +569,30 @@ if (typeof registerProcessor === 'function') {
       // vowel can spill into the bass bins before its pitch is visible.
       const risingBass = nextBass > 2*nextLow ? nextBass*.55 : 0;
       const knock = Math.max(bass,risingBass) > Math.max(.00012,2.4*low,5*body,4*prevBass);
-      if (knock && middle > 3e-7) this.thump = .18;
-      else this.thump = Math.max(0,this.thump-hop);
-      if (!this.keys && !this.thump) return;
+      if (knock && middle > 3e-7) {
+        this.thump = .18;
+        this.lastKnock = currentTime;
+      } else this.thump = Math.max(0,this.thump-hop);
+      // Some desks resonate longer than the initial hit. Follow only a
+      // near-pure bass decay, releasing as soon as speech bands return.
+      if (currentTime-this.lastKnock < .36 && bass > Math.max(1e-6,2*low,60*body,100*middle)) {
+        this.thump = Math.max(this.thump,hop);
+      }
+      // A metallic strike starts across bass and treble together. A sustained
+      // "s" by itself must not arm the filter or extend its lifetime.
+      const brightHit = this.thump && hiss > Math.max(.00035,4*earlyHiss) && air > .000025 &&
+        middle > .00025 && low+bass > .00024;
+      if (brightHit) this.clang = .38;
+      else this.clang = Math.max(0,this.clang-hop);
+      const metal = this.clang && hiss > Math.max(.08*body,4e-6) && air > .04*hiss &&
+        middle > .12*hiss && middle > .00001;
+      if (!this.keys && !this.thump && !metal) return;
       const consonant = fricative || hiss > Math.max(.36*middle, 2e-6);
       const speech = consonant || (this.voice && (!this.thump || bass < 4*body));
+      // Keep speech above the rumble if it spans both neighbouring frames.
+      const consonantBand = this.thump && middle > .000035 && Math.min(early,late) > .00002;
+      const isolatedKnock = this.thump && hiss < 1e-5 && middle < .0001 &&
+        ((bass > 2*body && bass > 1.3*low) || this.thump > .14);
       const overlap = this.keys && learned && speech;
       const lowWeight = sustained ? .14 : .9;
       const highWeight = matched ? 18 : 9;
@@ -617,7 +637,11 @@ if (typeof registerProcessor === 'function') {
             keep *= Math.max(minimum, restored*clean*clean*weight);
           } else keep *= Math.max(minimum,mask);
         }
-        if (!speech) keep *= .018;
+        if (!speech && (!consonantBand || hz < 650)) keep *= this.thump ? .003 : .018;
+        if (metal) {
+          keep *= hz > 1000 ? .018 : body < 2*middle ? .075 : .55;
+        }
+        if (isolatedKnock) keep *= .016;
         result[i] *= keep;
       }
     }
@@ -664,7 +688,7 @@ if (typeof registerProcessor === 'function') {
       this.beforeTap.fill(0);
       // Some input devices insert exact zeros between key presses. Keep
       // only the short-lived estimate, never across mute or device reset.
-      if (silentFrame) this.desk.stable = this.desk.voice = this.desk.keys = this.desk.thump = 0;
+      if (silentFrame) this.desk.clang = this.desk.stable = this.desk.voice = this.desk.keys = this.desk.thump = 0;
       else this.desk.reset();
       this.tap = this.remaining = 0;
       this.ahead.fill(0);
@@ -1217,7 +1241,7 @@ if (typeof registerProcessor === 'function') {
           this.slopes.fill(0);
           this.motion = this.slopeIndex = 0;
           this.position = this.hold = this.volume = this.power = 0;
-          this.grace = 0;
+          this.grace = this.plosive = 0;
           this.count = this.energy = this.speakingUntil = 0;
           this.written = 0;
           this.last = this.high = this.candidate = this.burst = this.duration = 0;
@@ -1435,15 +1459,17 @@ if (typeof registerProcessor === 'function') {
       const fade = Math.round(sampleRate * .001), radius = Math.round(sampleRate * .0006);
       const length = duration + fade - radius, start = position + size - duration - fade;
       if (start < radius || length > size) return;
-      if (this.filter.neural) {
-        const fft = this.filter;
-        fft.neural.strikeAge = duration - size + fft.size - fft.position % (fft.size/2);
-      }
       // Protect ongoing speech. Only duck the resonating tail when there
       // was no comparable signal before the impact and it is already fading.
       let previous = 0;
       for (let i=1; i<=5*fade; i++) previous += delay[(start+size-i)%size] ** 2;
       previous /= 5 * fade;
+      // Do not replace an initial voiced plosive with the preceding silence.
+      if (currentTime < this.plosive && this.burst < .06*this.strike && previous > .025*this.strike) return;
+      if (this.filter.neural) {
+        const fft = this.filter;
+        fft.neural.strikeAge = duration - size + fft.size - fft.position % (fft.size/2);
+      }
       // The faint, periodic decay of a previous key can still correlate
       // strongly below −70 dBFS. Don't reconstruct a vowel from that tail.
       // A key-up can follow a weak, periodic key-down resonance. Replaying
@@ -1698,7 +1724,11 @@ if (typeof registerProcessor === 'function') {
         ? sampleRate * .08 : Math.max(0,this.freeze - n);
       // When speech starts on top of a fan, the pitch can briefly be
       // ambiguous. Require several matching spectra before bridging it.
-      const overlap = filterRoom && !air && !this.ringing && !this.burst && !this.filter.impact &&
+      // A key release can leave a few speech-like bins after the pitch has
+      // disappeared. Do not let spectral support alone reopen that pause.
+      const keyDecay = filterRoom && !this.hold && currentTime >= this.grace && !this.voiced && !this.hiss &&
+        this.filter.hits >= 3 && this.filter.neural?.strikeAge < sampleRate*.115 && signal < this.floor+8;
+      const overlap = filterRoom && !keyDecay && !air && !this.ringing && !this.burst && !this.filter.impact &&
         currentTime >= this.keyUntil && this.filter.neural?.support >= 3 && signal >= this.floor+3;
       const drone = filterRoom && !overlap && this.roomTone.duration >= .32 && signal < this.roomTone.level+6 &&
         raw < this.roomTone.level+9 && !consonant && !this.burst;
@@ -1719,7 +1749,11 @@ if (typeof registerProcessor === 'function') {
         const matched = this.voicedFrames >= 2 && this.confidence > .72;
         if (!voiceAuto && sustained) threshold = Math.max(-59, threshold - 3);
         if (!voiceAuto && matched) threshold = Math.max(-59, Math.min(threshold, signal - 3));
-        if (!drone && !keyTail && this.voiced && !this.burst &&
+        // A bass hit can look periodic before it reaches the delayed FFT.
+        // Keep it out of the slow voice peak and the next syllable's gain.
+        const bassAttack = this.voicedFrames < 3 && signal > -17 && this.motion < .006*this.power;
+        const knock = filterRoom && this.filter.neural && (this.filter.neural.desk.thump || bassAttack);
+        if (!knock && !drone && !keyTail && this.voiced && !this.burst &&
             (signal >= threshold || (voiceAuto && matched && signal >= quietSpeechDb))) {
           // Don't let a previous loud phrase attenuate the next quiet one.
           // Recover only on confirmed, sustained speech above the local floor,
@@ -1770,6 +1804,14 @@ if (typeof registerProcessor === 'function') {
       const aboveRoom = !voiceAuto || this.voiced || sustained || signal >= Math.min(-23,this.floor+8)-(this.hold ? 3 : 0);
       const confirmed = !p.noise || (this.motion > 0 && (pitched || sustained ||
         (this.candidate >= sampleRate * .026 && (this.voiced || signal >= this.floor + 8))));
+      // During recovery from a knock, a pitched onset can end before the
+      // click detector has seen the rest of the consonant.
+      const sinceKnock = currentTime - (this.filter.neural?.desk.lastKnock ?? -Infinity);
+      if (filterRoom && sinceKnock > .18 && sinceKnock < .65 && this.voiced && signal >= quietSpeechDb &&
+          this.confidence >= .76 && raw > this.floor+6 && this.motion > 0 && !bright && !this.ringing) {
+        this.plosive = currentTime + .026;
+        this.hold = Math.max(this.hold,sampleRate*.085);
+      }
       this.hold = Math.max(0, this.hold - n);
       if (drone || (keyTail && !this.filter.neural?.hasSpeech(this.power))) {
         this.candidate = 0;
@@ -1789,7 +1831,7 @@ if (typeof registerProcessor === 'function') {
         // A confirmed phrase gives the model a short window to bridge a
         // missed syllable. Outside it require both spectral and input evidence.
         if (this.voicedFrames >= 2 && p.calibrate) this.grace = currentTime + .45;
-      } else if (overlap || (p.calibrate && this.filter.hits >= 3 && this.motion > 0 && this.filter.neural?.hasSpeech(this.power))) {
+      } else if (overlap || (!keyDecay && p.calibrate && this.filter.hits >= 3 && this.motion > 0 && this.filter.neural?.hasSpeech(this.power))) {
         // A later click in the input ring can obscure the pitch detector
         // even while the delayed spectrum still carries a quiet word.
         this.hold = Math.max(this.hold, sampleRate * .105);
