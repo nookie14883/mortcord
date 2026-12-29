@@ -205,6 +205,8 @@ if(process.argv.includes('--stress')){
       seeds:[400212,5637,713001,144002,1231,642,20121,320018,5533912,13233801,7751,98152]},
     {rates,seconds:1.5,gains:[1,5.25],auto:1,seeds:series(14,12346578,19013)},
     {rates:rates.slice(0,3),seconds:1.8,gains:[1.25,5.8],auto:0,seeds:series(18,371503170,12139)},
+    {rates,seconds:1.6,gains:[.45,3.3,7.3],auto:0,seeds:series(9,7513809,970187)},
+    {rates:rates.slice(0,3),seconds:1.42,gains:[2.1,5],auto:2,seeds:series(8,501811,75173)},
   ]
   const kinds=['click','quiet','rapid','keys','desk','pad','cloth','paper','scrape','hum']
   let count=0
@@ -221,6 +223,6 @@ if(process.argv.includes('--stress')){
     }
   }
   console.log('Расширенная проверка',count,'ложных открытий',failed.length)
-  assert.equal(count,3160)
+  assert.equal(count,4720)
   assert.deepEqual(failed,[])
 }

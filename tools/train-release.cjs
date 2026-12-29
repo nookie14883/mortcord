@@ -146,6 +146,8 @@ function features(seed,rate,index) {
   return Buffer.from(new Float32Array(rows).buffer)
 }
 
+module.exports={mixture,Processor}
+
 if(require.main===module) {
   const rates=[48000,44100,48000,32000,48000,96000,44100]
   for(let i=0;i<1080;i++) {
