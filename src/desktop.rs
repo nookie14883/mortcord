@@ -158,6 +158,7 @@ fn open_window() -> io::Result<()> {
             return Err(io::Error::last_os_error());
         }
         WINDOW.set(hwnd);
+        tray::init(hwnd);
         caption_theme(false);
         ShowWindow(hwnd, SW_SHOW);
         webview::attach();
@@ -231,6 +232,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             WM_TIMER if wp == ptt::TIMER => ptt::poll(),
             WM_TIMER if wp == ACCESS_TIMER => webview::permission_timeout(),
             WM_TIMER if wp == screen::TIMER => screen::expire(),
+            WM_TIMER if wp == tray::RETRY_TIMER => tray::retry(hwnd),
             screen::PICK => screen::pick(wp as u32),
             screen::FRAME => screen::deliver(wp as u32),
             screen::SOUND => screen::audio(wp as u32),
@@ -273,7 +275,6 @@ fn event_loop(data: &Path) -> io::Result<()> {
         if RegisterClassW(&class) == 0 {
             return Err(io::Error::last_os_error());
         }
-        tray::init();
         webview::init(&data.join("webview"))?;
         open_window()?;
         let mut message = MSG::default();

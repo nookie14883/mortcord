@@ -1,4 +1,4 @@
-//! Значок виден во время звонка или пока окно скрыто. Все обращения идут из UI-потока.
+//! Один значок на всё время работы окна. Все обращения идут из UI-потока.
 use super::{activate, call_active, webview, window};
 use std::{
     cell::Cell,
@@ -15,10 +15,12 @@ use windows_sys::{
 };
 
 pub(super) const EVENT: u32 = WM_APP + 4;
+pub(super) const RETRY_TIMER: usize = 0x4d46;
 const KEY_SELECT: u32 = NIN_SELECT | NINF_KEY;
 thread_local! {
     static TASKBAR: Cell<u32> = const { Cell::new(0) };
     static PRESENT: Cell<bool> = const { Cell::new(false) };
+    static RETRYING: Cell<bool> = const { Cell::new(false) };
     static NOTIFIED: Cell<bool> = const { Cell::new(false) };
     static CALL: Cell<Option<Call>> = const { Cell::new(None) };
     static SPEAKING: Cell<bool> = const { Cell::new(false) };
@@ -145,10 +147,8 @@ fn invalidate_menu() {
     GENERATION.set(GENERATION.get().wrapping_add(1));
 }
 
-fn current_menu(generation: u64, visible: bool) -> bool {
-    PRESENT.get()
-        && (!visible || CALL.get().is_some() && call_active())
-        && generation == GENERATION.get()
+fn current_menu(generation: u64) -> bool {
+    PRESENT.get() && generation == GENERATION.get()
 }
 
 fn resource() -> usize {
@@ -183,15 +183,12 @@ fn image() -> HICON {
 }
 
 fn refresh(hwnd: HWND) {
-    if !PRESENT.get() || hwnd.is_null() {
+    if hwnd.is_null() || RETRYING.get() {
         return;
     }
-    let mut data = icon(hwnd);
-    data.uFlags = NIF_TIP | NIF_SHOWTIP | NIF_ICON;
-    data.hIcon = image();
-    data.szTip = label(&tooltip());
-    unsafe {
-        Shell_NotifyIconW(NIM_MODIFY, &data);
+    // Если Проводник недоступен, у скрытого окна должен остаться путь назад.
+    if !sync_icon(hwnd) && unsafe { IsWindowVisible(hwnd) == 0 } {
+        activate(hwnd);
     }
 }
 
@@ -224,26 +221,15 @@ pub(super) fn update(message: &str) {
     }
     invalidate_menu();
     let was_speaking = SPEAKING.replace(false);
-    let hwnd = window();
-    if hwnd.is_null() {
-        return;
-    }
-    if next.is_some() && !PRESENT.get() {
-        add(hwnd);
-        return;
-    }
-    if next.is_none() && unsafe { IsWindowVisible(hwnd) != 0 } {
-        remove(hwnd);
-        return;
-    }
     let status = |c: Call| (c.audio, c.video);
     if was_speaking || old.map(status) != next.map(status) {
-        refresh(hwnd);
+        refresh(window());
     }
 }
 
-pub(super) fn init() {
+pub(super) fn init(hwnd: HWND) {
     TASKBAR.set(unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) });
+    sync_icon(hwnd);
 }
 
 pub(super) fn restarted(message: u32) -> bool {
@@ -267,14 +253,22 @@ fn label<const N: usize>(text: &str) -> [u16; N] {
     buffer
 }
 
-fn add(hwnd: HWND) -> bool {
+fn publish(hwnd: HWND) -> bool {
     unsafe {
         let mut data = icon(hwnd);
         data.uCallbackMessage = EVENT;
         data.hIcon = image();
         data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
         data.szTip = label(&tooltip());
-        if data.hIcon.is_null() || Shell_NotifyIconW(NIM_ADD, &data) == 0 {
+        if data.hIcon.is_null() {
+            return false;
+        }
+        if PRESENT.get() && Shell_NotifyIconW(NIM_MODIFY, &data) != 0 {
+            return true;
+        }
+        // Проводник мог потерять значок или повторно прислать TaskbarCreated.
+        // В обоих случаях используем прежнюю пару (hwnd, uID).
+        if Shell_NotifyIconW(NIM_ADD, &data) == 0 && Shell_NotifyIconW(NIM_MODIFY, &data) == 0 {
             return false;
         }
         data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
@@ -283,19 +277,44 @@ fn add(hwnd: HWND) -> bool {
             return false;
         }
     }
-    PRESENT.set(true);
     true
 }
 
-pub(super) fn shown(hwnd: HWND) {
-    if CALL.get().is_none() {
-        remove(hwnd);
-    } else {
+fn cancel_retry(hwnd: HWND) {
+    if RETRYING.replace(false) {
+        unsafe { KillTimer(hwnd, RETRY_TIMER) };
+    }
+}
+
+fn sync_icon(hwnd: HWND) -> bool {
+    let present = publish(hwnd);
+    if PRESENT.replace(present) && !present {
         invalidate_menu();
+    }
+    if present {
+        cancel_retry(hwnd);
+    } else if !RETRYING.get() {
+        // При входе в Windows оболочка может запуститься позже клиента.
+        RETRYING.set(unsafe { SetTimer(hwnd, RETRY_TIMER, 2_000, None) != 0 });
+    }
+    present
+}
+
+pub(super) fn retry(hwnd: HWND) {
+    if RETRYING.get() {
+        sync_icon(hwnd);
+    }
+}
+
+pub(super) fn shown(hwnd: HWND) {
+    invalidate_menu();
+    if !PRESENT.get() && !RETRYING.get() && !hwnd.is_null() {
+        sync_icon(hwnd);
     }
 }
 
 pub(super) fn remove(hwnd: HWND) {
+    cancel_retry(hwnd);
     if PRESENT.replace(false) {
         invalidate_menu();
         unsafe {
@@ -306,13 +325,14 @@ pub(super) fn remove(hwnd: HWND) {
 
 pub(super) fn recover(hwnd: HWND) {
     invalidate_menu();
-    if PRESENT.replace(false) && !add(hwnd) {
-        activate(hwnd);
-    }
+    PRESENT.set(false);
+    cancel_retry(hwnd);
+    refresh(hwnd);
 }
 
 pub(super) fn hide(hwnd: HWND) {
-    if !PRESENT.get() && !add(hwnd) {
+    // Проверяем наличие перед скрытием даже при пропущенном TaskbarCreated.
+    if !sync_icon(hwnd) {
         return exit(hwnd, true);
     }
     invalidate_menu();
@@ -389,7 +409,7 @@ pub(super) fn event(hwnd: HWND, lp: LPARAM) {
         NIN_SELECT | KEY_SELECT | NIN_BALLOONUSERCLICK | WM_LBUTTONUP => activate(hwnd),
         WM_CONTEXTMENU => unsafe {
             let generation = GENERATION.get();
-            if !current_menu(generation, IsWindowVisible(hwnd) != 0) {
+            if !current_menu(generation) {
                 return;
             }
             let call = CALL.get().filter(|_| call_active());
@@ -414,7 +434,7 @@ pub(super) fn event(hwnd: HWND, lp: LPARAM) {
             );
             DestroyMenu(menu);
             PostMessageW(hwnd, WM_NULL, 0, 0);
-            if !current_menu(generation, IsWindowVisible(hwnd) != 0) {
+            if !current_menu(generation) {
                 return;
             }
             match selected {
@@ -591,6 +611,94 @@ fn speech_follows_the_active_microphone_without_replacing_the_menu() {
 }
 
 #[test]
+fn idle_icon_keeps_its_menu_when_window_opens_and_call_ends() {
+    PRESENT.set(true);
+    let menu = GENERATION.get();
+    assert!(current_menu(menu));
+    shown(window());
+    assert!(!current_menu(menu));
+    let idle = GENERATION.get();
+    assert!(current_menu(idle));
+    super::IN_CALL.set(true);
+    update("tray:0123456789abcdef:on:on");
+    assert!(!current_menu(idle));
+    let active = GENERATION.get();
+    update("tray:idle");
+    super::IN_CALL.set(false);
+    assert!(!current_menu(active));
+    assert!(current_menu(GENERATION.get()));
+    assert_eq!(resource(), 1);
+    assert_eq!(tooltip(), "Mortcord");
+    PRESENT.set(false);
+}
+
+#[test]
+#[ignore = "Требуется рабочий стол Windows с Проводником"]
+fn tray_shell_lifecycle() {
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::RECT;
+
+    // Отдельное тестовое окно. Удаляем только свой значок, не перезапуская Проводник.
+    unsafe {
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            w!("STATIC"),
+            null(),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            null_mut(),
+            null_mut(),
+            GetModuleHandleW(null()),
+            null(),
+        );
+        assert!(!hwnd.is_null());
+        super::WINDOW.set(hwnd);
+        let id = NOTIFYICONIDENTIFIER {
+            cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32,
+            hWnd: hwnd,
+            uID: 1,
+            ..Default::default()
+        };
+        let registered = || Shell_NotifyIconGetRect(&id, &mut RECT::default()) >= 0;
+        init(hwnd);
+        assert!(registered() && PRESENT.get());
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        shown(hwnd);
+        assert!(registered());
+        super::IN_CALL.set(true);
+        update("tray:0123456789abcdef:on:on");
+        update("tray:speech:0123456789abcdef:1");
+        assert_eq!(resource(), 3);
+        assert_ne!(Shell_NotifyIconW(NIM_DELETE, &icon(hwnd)), 0);
+        assert!(!registered());
+        recover(hwnd);
+        assert!(registered() && !RETRYING.get());
+        assert_eq!(resource(), 3);
+        // Потерю значка без TaskbarCreated обнаруживаем при смене статуса.
+        assert_ne!(Shell_NotifyIconW(NIM_DELETE, &icon(hwnd)), 0);
+        update("tray:fedcba9876543210:off:on");
+        assert!(registered());
+        assert_eq!(resource(), 4);
+        update("tray:idle");
+        super::IN_CALL.set(false);
+        assert!(registered() && current_menu(GENERATION.get()));
+        NOTIFIED.set(true);
+        hide(hwnd);
+        assert!(registered() && IsWindowVisible(hwnd) == 0);
+        recover(hwnd);
+        assert!(registered() && IsWindowVisible(hwnd) == 0);
+        remove(hwnd);
+        retry(hwnd);
+        assert!(!registered() && !PRESENT.get());
+        super::WINDOW.set(null_mut());
+        DestroyWindow(hwnd);
+    }
+}
+
+#[test]
 fn tray_ignores_stale_menus_and_updates_outside_calls() {
     let first = "tray:0123456789abcdef:off:on";
     update(first);
@@ -598,17 +706,16 @@ fn tray_ignores_stale_menus_and_updates_outside_calls() {
     super::IN_CALL.set(true);
     update(first);
     let generation = GENERATION.get();
-    assert!(!current_menu(generation, false));
+    assert!(!current_menu(generation));
     PRESENT.set(true);
-    assert!(current_menu(generation, false));
-    assert!(current_menu(generation, true));
+    assert!(current_menu(generation));
     shown(window());
-    assert!(!current_menu(generation, true));
+    assert!(!current_menu(generation));
     let generation = GENERATION.get();
     update(first);
-    assert!(current_menu(generation, false));
+    assert!(current_menu(generation));
     update("tray:fedcba9876543210:off:on");
-    assert!(!current_menu(generation, false));
+    assert!(!current_menu(generation));
     PRESENT.set(false);
     update("tray:idle");
     assert!(CALL.get().is_none());

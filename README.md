@@ -4,7 +4,7 @@
 
 [![Скачать Mortcord для Windows x64](designs/windows.svg)](https://github.com/nookie14883/mortcord/releases/latest/download/Mortcord-Windows-x64.zip)
 
-[Что нового в 0.64.0](https://github.com/nookie14883/mortcord/releases/tag/v0.64.0) · [Помощь](docs/GUIDE.md) · [Новости](https://t.me/VKUP_AUTO) · [Все версии](https://github.com/nookie14883/mortcord/releases)
+[Что нового в 0.65.0](https://github.com/nookie14883/mortcord/releases/tag/v0.65.0) · [Помощь](docs/GUIDE.md) · [Новости](https://t.me/VKUP_AUTO) · [Все версии](https://github.com/nookie14883/mortcord/releases)
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="designs/white.png">
@@ -30,7 +30,7 @@
 
 В окне звонка **Ctrl+Shift+M** переключает микрофон, **Ctrl+Shift+D** отключает и возвращает звук вместе с микрофоном. В режиме рации удерживайте **F8**. Прокрутите колёсико над наушниками, чтобы изменить громкость голосов. Для одного собеседника нажмите правой кнопкой на его имя под каналом.
 
-**В трее** зелёная точка появляется, когда вы говорите. В паузе видно пустое кольцо. Правый клик по значку Mortcord открывает [управление звонком](docs/GUIDE.md).
+**Значок в трее** остаётся там, пока Mortcord работает. Щелчок открывает окно, правый клик — меню. Во время звонка зелёная точка означает речь, пустое кольцо — паузу. [Управление звонком](docs/GUIDE.md)
 
 Правый клик по чату → **В избранное**. В **Ctrl+J** нажмите звезду, чтобы увидеть избранные чаты со всех серверов. Здесь же можно найти упоминания, непрочитанные сообщения и черновики. **Alt+←** и **Alt+→** возвращают к недавно открытым чатам. Черновики хранятся на этом компьютере под защитой Windows.
 
