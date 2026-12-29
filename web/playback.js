@@ -87,6 +87,24 @@ if (typeof registerProcessor === 'function') {
         const data = inputs[k][0], c = this.channels[k];
         if (!data || !c.volume) continue;
         active = true;
+        // The upstream GainNode already applied the volume slider. Keep
+        // active fades and gain ramps on the regular path until they finish.
+        if (!this.balance && c.gain === 1 && c.target === 1 && c.fade === 1) {
+          if (this.watch) {
+            let power = 0;
+            for (let i=0; i<data.length; i++) {
+              const x = data[i];
+              power += x*x;
+              mix[i] += x;
+            }
+            energy = Math.max(energy,power);
+          } else {
+            for (let i=0; i<data.length; i++) mix[i] += data[i];
+          }
+          c.last = data[data.length-1];
+          c.fresh = false;
+          continue;
+        }
         let sum = 0, gain = c.gain, target = c.target, cap = Infinity, drop = 0, fadeStart = -1;
         // The slow RMS estimate may still be boosting a whisper. Inspect the
         // current quantum and bring the gain down before its first loud sample.

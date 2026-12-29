@@ -24,11 +24,17 @@ if (typeof registerProcessor === 'function') {
     constructor() {
       super();
       this.pcm = new Float32Array(Math.round(sampleRate / 10));
+      this.spare = null;
       this.position = 0;
       this.ready = true;
       this.port.onmessage = ({data}) => {
-        if (data === 'stop') this.closed = true;
-        else this.ready = true;
+        if (data === 'stop') {
+          this.closed = true;
+          this.pcm = this.spare = null;
+        } else if (!this.closed) {
+          if (data instanceof Float32Array && data.length === this.pcm.length) this.spare = data;
+          this.ready = true;
+        }
       };
     }
 
@@ -44,7 +50,10 @@ if (typeof registerProcessor === 'function') {
           this.ready = false;
           const pcm = this.signal ? this.pcm : null;
           this.port.postMessage({pcm, time:currentTime}, pcm ? [pcm.buffer] : []);
-          if (pcm) this.pcm = new Float32Array(Math.round(sampleRate / 10));
+          if (pcm) {
+            this.pcm = this.spare ?? new Float32Array(Math.round(sampleRate / 10));
+            this.spare = null;
+          }
         }
         this.position = 0;
         this.signal = false;
@@ -61,6 +70,8 @@ function resampler(size) {
   const scale = Math.max(1, size / SAMPLES), radius = Math.ceil(12 * scale);
   const cutoff = .85 / scale, phases = [];
   const input = new Float32Array(size + 2 * radius);
+  // AudioData copies the converted block before convert runs again.
+  const result = new Float32Array(SAMPLES);
   function kernel(phase) {
     const weights = new Float32Array(2 * radius + 1);
     let sum = 0;
@@ -74,7 +85,6 @@ function resampler(size) {
   }
   function convert(pcm) {
     input.set(pcm, 2 * radius);
-    const result = new Float32Array(SAMPLES);
     for (let i = 0; i < SAMPLES; i++) {
       const pos = i * size / SAMPLES, start = Math.floor(pos);
       const phase = Math.round((pos - start) * 160);
@@ -88,7 +98,7 @@ function resampler(size) {
     return result;
   }
   // Keep the coefficient cache across pauses, never the preceding audio.
-  return {size, convert, clear:() => input.fill(0)};
+  return {size, convert, clear() { input.fill(0); result.fill(0); }};
 }
 
 // Opus TOC: single frame, mono, exactly 20 ms (SILK, hybrid or CELT).
@@ -145,9 +155,23 @@ export function encodeVoice(context, processedStream, onPacket, onError, epoch =
     }
   }
 
-  function tick({data:{pcm, time}}) {
+  function tick({data}) {
     if (closed) return;
-    worklet.port.postMessage('ready');
+    try {
+      encode(data);
+    } finally {
+      // AudioData has copied its input. Return one cleared block in the ACK
+      // so the audio thread can alternate buffers without allocating at 10 Hz.
+      if (!closed) {
+        if (data.pcm) {
+          data.pcm.fill(0);
+          worklet.port.postMessage(data.pcm,[data.pcm.buffer]);
+        } else worklet.port.postMessage('ready');
+      }
+    }
+  }
+
+  function encode({pcm, time}) {
     timestamp += COUNT * FRAME_US;
     // A rapid mute/unmute can fit inside a single worklet block. Discard its
     // pre-mute samples even if the track has already reopened by delivery.
@@ -206,8 +230,12 @@ export function encodeVoice(context, processedStream, onPacket, onError, epoch =
 // Correct drift inside a block, keeping playback at the original sample rate.
 // Find a nearby matching waveform, then overlap 5 ms to repeat or skip a few
 // milliseconds without changing pitch or cutting at an arbitrary sample.
-function adjustPlayout(samples, error, missed, pressure) {
-  if (Math.abs(error) < .008) return samples;
+function playoutBuffer(context, samples, error, missed, pressure) {
+  if (Math.abs(error) < .008) {
+    const buffer = context.createBuffer(1, SAMPLES, RATE);
+    buffer.copyToChannel(samples, 0);
+    return buffer;
+  }
   const width = 240, search = 144;
   // After one lost packet allow up to 4 ms more correction to refill the
   // buffer, avoiding a second underrun on the next slightly late packet.
@@ -241,20 +269,22 @@ function adjustPlayout(samples, error, missed, pressure) {
     const cost = diff / power + Math.abs(target - distance) * .00002;
     if (cost < best) { best = cost; shift = offset; }
   }
-  const result = new Float32Array(SAMPLES + shift);
+  // Splice directly into the final, independently scheduled audio buffer.
+  const buffer = context.createBuffer(1, SAMPLES + shift, RATE);
+  const result = buffer.getChannelData(0);
   result.set(samples.subarray(0, mid));
   for (let i = 0; i < width; i++) {
     const a = samples[mid + i], b = samples[mid + i - shift];
     result[mid + i] = a + (b - a) * (i / width);
   }
   result.set(samples.subarray(mid + width - shift), mid + width);
-  return result;
+  return buffer;
 }
 
 export function decodeVoice(context, onError, onPlayed) {
   const node = context.createGain();
   const playing = new Set(), pending = [];
-  let decoder, closed = false, timestamp = 0, end = 0;
+  let decoder, scratch, closed = false, timestamp = 0, end = 0;
   let lastPacket = 0, nominal = 0, jitter = 0, holdUntil = 0;
   let smooth = 0, extended = false, played = false, deadline;
 
@@ -264,7 +294,7 @@ export function decodeVoice(context, onError, onPlayed) {
     played = extended = false;
     smooth = 0;
     if (decoder && decoder.state !== 'closed') decoder.close();
-    decoder = null;
+    decoder = scratch = null;
     pending.length = 0;
     end = lastPacket = nominal = jitter = holdUntil = 0;
     node.gain.cancelScheduledValues(0);
@@ -295,7 +325,9 @@ export function decodeVoice(context, onError, onPlayed) {
       if (!block || data.timestamp < block.timestamp - 1) return;
       if (Math.abs(data.timestamp - block.timestamp - block.count * FRAME_US) > 1 || data.sampleRate !== RATE
         || data.numberOfFrames !== FRAME || data.numberOfChannels !== 1) return fail();
-      data.copyTo(block.samples.subarray(block.count * FRAME), {planeIndex:0, format:'f32-planar'});
+      // Only the validated head of the queue may write. All five frames
+      // must arrive in order before the scratch space can be played.
+      data.copyTo(scratch.subarray(block.count * FRAME), {planeIndex:0, format:'f32-planar'});
       if (++block.count !== COUNT) return;
       pending.shift();
       const now = context.currentTime;
@@ -307,9 +339,7 @@ export function decodeVoice(context, onError, onPlayed) {
       const pressure = (pending.length > 0 || start > now + .080) && offset > .260;
       let drift = block.target - offset;
       if (!pending.length && start < now + .055 && offset > .210) drift = Math.max(0, drift);
-      const samples = adjustPlayout(block.samples, drift, missed, pressure);
-      const buffer = context.createBuffer(1, samples.length, RATE);
-      buffer.copyToChannel(samples, 0);
+      const buffer = playoutBuffer(context, scratch, drift, missed, pressure);
       const source = context.createBufferSource();
       source.buffer = buffer;
       source.connect(node);
@@ -398,6 +428,7 @@ export function decodeVoice(context, onError, onPlayed) {
     lastPacket = seq;
     try {
       if (!decoder) {
+        scratch = new Float32Array(SAMPLES);
         const current = decoder = new AudioDecoder({
           output:data => decoder === current ? output(data) : data.close(),
           error:() => { if (decoder === current) fail(); },
@@ -407,7 +438,7 @@ export function decodeVoice(context, onError, onPlayed) {
         // packet arrives, a wedged decoder must not stay pending forever.
         if (onPlayed) deadline = setTimeout(fail, 2500);
       }
-      pending.push({timestamp, count:0, contiguous, resume, nominal, target, lead, samples:new Float32Array(SAMPLES)});
+      pending.push({timestamp, count:0, contiguous, resume, nominal, target, lead});
       for (const data of frames) {
         decoder.decode(new EncodedAudioChunk({type:'key', timestamp, duration:FRAME_US, data}));
         timestamp += FRAME_US;

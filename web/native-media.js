@@ -68,7 +68,7 @@ function finish(s,reason) {
   s.last?.close();
   s.last = null;
   release(s.buffer);
-  s.buffer = null;
+  s.buffer = s.audio = s.notice = null;
   tracks.delete(s.track);
   s.track.stop();
   s.writer.abort().catch(()=>{}).finally(()=>s.writer.releaseLock());
@@ -86,25 +86,29 @@ function timestamp(s) {
   return s.timestamp;
 }
 
-function publish(s,frame) {
+async function publish(s,frame) {
   s.writing = true;
-  return s.writer.write(frame).finally(()=>{
+  try {
+    await s.writer.write(frame);
+  } finally {
     frame.close();
     s.writing = false;
-  });
+  }
 }
 
 function repeat(s) {
-  clearTimeout(s.repeat);
-  if (!s.last || s.paused) return;
-  s.repeat = setTimeout(()=>{
+  // One watchdog per stream. Recheck the timestamp instead of creating
+  // and cancelling a timer on every frame of a moving source.
+  function tick() {
     if (!s.last || s.paused) return;
+    const remaining = s.timestamp/1000 + 1000 - performance.now();
     // Static sources may emit no new frames when a first viewer arrives.
-    if (!s.writing && s.track.enabled) {
+    if (remaining <= 0 && !s.writing && s.track.enabled) {
       publish(s,new VideoFrame(s.last,{timestamp:timestamp(s)})).catch(()=>finish(s,'error'));
     }
-    repeat(s);
-  },1000);
+    s.repeat = setTimeout(tick,remaining > 0 ? Math.ceil(remaining) : 1000);
+  }
+  s.repeat = setTimeout(tick,1000);
 }
 
 async function receive(s,notice) {
@@ -118,15 +122,15 @@ async function receive(s,notice) {
       const pixels = new Uint8Array(s.buffer,0,width*height*4);
       const frame = new VideoFrame(pixels,{format:'BGRA',codedWidth:width,codedHeight:height,timestamp:timestamp(s)});
       s.last?.close();
-      s.last = frame.clone();
-      await publish(s,frame);
+      s.last = frame;
+      await publish(s,frame.clone());
       if (!pending.has(s.id)) return;
       if (!s.started) {
         s.started = true;
         clearTimeout(s.timer);
         s.resolve(new MediaStream([s.track]));
       }
-      repeat(s);
+      if (s.repeat == null && s.last && !s.paused) repeat(s);
     }
     send('ack',s.id,generation,serial);
   } catch { finish(s,'error'); }
@@ -145,6 +149,14 @@ function message({data}) {
   const [_,op,id,...fields] = data.split(':');
   const s = pending.get(Number(id));
   if (!s) return;
+  if (op==='release') {
+    // A replacement mapping can arrive before the old release notification.
+    if (fields.length===1 && Number(fields[0])===s.generation) {
+      release(s.buffer);
+      s.buffer = null;
+    }
+    return;
+  }
   // A checkbox expresses intent. Only the native picker can bind a process.
   if (!s.started && s.wantSound && !fields.length) {
     if (op==='app-audio') s.track.audioApproved=true;
@@ -156,10 +168,19 @@ function message({data}) {
     if (op==='audio-error') return s.audio.fail();
     try {
       if (fields[1]?.length!==5120 || s.paused) return;
-      const binary = atob(fields[1].replaceAll('-','+').replaceAll('_','/'));
-      const bytes = new Uint8Array(3840);
-      for (let i=0;i<bytes.length;i++) bytes[i] = binary.charCodeAt(i);
-      s.audio.push(new Int16Array(bytes.buffer));
+      // Both the encoder and the stereo graph copy synchronously. Reuse
+      // this session's 20 ms frame only after both consumers return.
+      const {bytes,pcm,push} = s.audio;
+      try {
+        if (bytes.setFromBase64) {
+          if (bytes.setFromBase64(fields[1],{alphabet:'base64url'}).written!==bytes.length) return;
+        } else {
+          const binary = atob(fields[1].replaceAll('-','+').replaceAll('_','/'));
+          if (binary.length!==bytes.length) return;
+          for (let i=0;i<bytes.length;i++) bytes[i] = binary.charCodeAt(i);
+        }
+      } catch { return; }
+      push(pcm);
     } finally {send('heard',id,fields[0]);}
     return;
   }
@@ -194,7 +215,8 @@ export function connectSound(track,push,fail) {
   const s = tracks.get(track);
   if (!s?.started || !s.wantSound || !track.audioApproved || s.paused) return null;
   const epoch=++soundSequence;
-  s.audio={epoch,push,fail};
+  const bytes = new Uint8Array(3840);
+  s.audio={epoch,push,fail,bytes,pcm:new Int16Array(bytes.buffer)};
   send('sound',s.id,epoch);
   return ()=>{
     if (s.audio?.epoch!==epoch) return;
@@ -219,6 +241,7 @@ export function pauseCapture(track,paused) {
   s.paused = paused;
   if (paused) {
     clearTimeout(s.repeat);
+    s.repeat = null;
     s.last?.close();
     s.last = null;
   }

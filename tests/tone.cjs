@@ -236,14 +236,31 @@ for(const rate of [16000,44100,48000,96000,192000]) {
   assert.equal(enhanced.filter.position,0)
   const expected=neural.future.slice()
   assert.ok(expected.some(x=>x>1))
+  const filter=enhanced.filter, fft=filter.fft
+  let forwards=0
+  filter.fft=function(sign,...rest) {
+    if(sign===-1) forwards++
+    return fft.call(this,sign,...rest)
+  }
   render(enhanced,ramp.subarray(5*size,5*size+hop))
+  assert.equal(forwards,1,'Неизменённое окно требует только нового прогноза')
   assert.deepEqual(neural.previous,expected,'Спектр следующего окна не совпадает с прогнозом')
+  // Simulate click suppression editing the next sample after the preview.
+  const oldSpectrum=neural.future.slice()
+  enhanced.delay[(enhanced.position+size)%enhanced.delay.length]+=.25
+  forwards=0
+  render(enhanced,ramp.subarray(5*size+hop))
+  assert.equal(forwards,2,'После правки отсчётов нужен новый расчёт')
+  assert.notDeepEqual(neural.previous,oldSpectrum)
+  filter.fft=fft
   assert.ok(enhanced.impulses.high.some(x=>x>0))
   enhanced.port.onmessage({data:{...options,enabled:false}})
   assert.ok(enhanced.impulses.high.every(x=>x===0) && enhanced.impulses.power.every(x=>x===0))
   assert.equal(enhanced.impulses.last,0)
   assert.ok(enhanced.filter.neural.previous.every(x=>x===0))
   assert.ok(neural.future.every(x=>x===0) && neural.ahead.every(x=>x===0))
+  assert.ok(!neural.previewReady && neural.previewSamples.every(x=>x===0))
+  assert.ok(neural.nextRe.every(x=>x===0) && neural.nextIm.every(x=>x===0))
   assert.ok(neural.beforeTap.every(x=>x===0) && !neural.tap && !neural.remaining)
   assert.equal(neural.body,0)
   assert.ok(render(enhanced,speech).every(x=>x===0))

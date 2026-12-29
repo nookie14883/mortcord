@@ -20,6 +20,10 @@ pub(super) const TIMER: usize = 0x4d45;
 type Profile = (u32, u32, u32);
 const MAX_PIXELS: usize = 2560 * 1440;
 
+fn frame_limit((w, h, _): Profile) -> usize {
+    w as usize * h as usize * 4
+}
+
 struct Frame {
     profile: Profile,
     paused: bool,
@@ -27,6 +31,20 @@ struct Frame {
     size: (u32, u32),
     bytes: Vec<u8>,
     ended: Option<&'static str>,
+}
+
+impl Frame {
+    // The mapped buffer can outlive a pause until WebView confirms the
+    // frame. Don't resize or unmap either side during that handoff.
+    fn idle_limit(&self) -> Option<usize> {
+        if self.queued {
+            None
+        } else if self.paused {
+            Some(0)
+        } else {
+            Some(frame_limit(self.profile))
+        }
+    }
 }
 
 pub(super) struct Target {
@@ -136,7 +154,14 @@ fn scale_rows<'a>(
     if pixels == 0 || pixels > MAX_PIXELS {
         return None;
     }
-    out.resize(pixels * 4, 0);
+    let len = pixels * 4;
+    if len > out.capacity() {
+        // Retain geometric growth while dragging a window, capped at the
+        // selected resolution. Vec::resize alone can overshoot that limit.
+        let capacity = len.max((2 * out.capacity()).min(frame_limit((mw, mh, fps))));
+        out.reserve_exact(capacity - out.len());
+    }
+    out.resize(len, 0);
     if (w, h) == (width, height) {
         if let Some(src) = packed {
             out.copy_from_slice(&src[..pixels * 4]);
@@ -153,6 +178,14 @@ fn scale_rows<'a>(
             let start = ((2 * y + 1) * h as usize - height as usize) / (2 * height as usize);
             let top = row(start);
             let bottom = row(start + 1);
+            if w == width * 2 {
+                // A 1440p source at 720p reads consecutive, disjoint pairs.
+                let pairs = top.as_chunks::<8>().0.iter().zip(bottom.as_chunks::<8>().0);
+                for (pixel, (a, b)) in dest.as_chunks_mut::<4>().0.iter_mut().zip(pairs) {
+                    *pixel = box_pixel(a, b);
+                }
+                continue;
+            }
             let mut x = (step - (1 << 20)) / 2;
             for pixel in dest.as_chunks_mut::<4>().0 {
                 let i = (x >> 20) as usize * 4;
@@ -168,10 +201,21 @@ fn scale_rows<'a>(
                 dest.copy_from_slice(line);
                 continue;
             }
+            if w == width * 2 {
+                for (pixel, pair) in dest
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(line.as_chunks::<8>().0)
+                {
+                    pixel.copy_from_slice(&pair[4..]);
+                }
+                continue;
+            }
+            let source = line.as_chunks::<4>().0;
             let mut x = step / 2;
             for pixel in dest.as_chunks_mut::<4>().0 {
-                let i = (x >> 20) as usize * 4;
-                pixel.copy_from_slice(&line[i..i + 4]);
+                *pixel = source[(x >> 20) as usize];
                 x += step;
             }
         }
@@ -366,8 +410,17 @@ pub(super) fn command(message: &str) {
         }
         return;
     }
-    let parts: Vec<_> = message.split(':').collect();
-    let ["screen", op, id, args @ ..] = parts.as_slice() else {
+    // Frame and sound acknowledgements run up to 170 times a second.
+    let mut parts = [""; 6];
+    let mut count = 0;
+    for part in message.split(':') {
+        if count == parts.len() {
+            return;
+        }
+        parts[count] = part;
+        count += 1;
+    }
+    let ["screen", op, id, args @ ..] = &parts[..count] else {
         return;
     };
     let Ok(id) = id.parse::<u32>() else { return };
@@ -477,7 +530,23 @@ pub(super) fn command(message: &str) {
                 frame.queued = false;
                 slot.waiting = None;
             }
-            _ => {}
+            _ => return,
+        }
+        let Some(limit) = frame.idle_limit() else {
+            return;
+        };
+        if frame.bytes.capacity() > limit {
+            frame.bytes = Vec::new();
+        }
+        drop(frame);
+        if slot
+            .buffer
+            .as_mut()
+            .is_some_and(|b| b.bytes().len() > limit)
+        {
+            slot.buffer = None;
+            slot.used = 0;
+            webview::post_screen(&format!("screen:release:{id}:{}", slot.generation));
         }
     });
 }
@@ -563,6 +632,7 @@ pub(super) fn deliver(id: u32) {
         if resize {
             slot.generation += 1;
             slot.buffer = Some(webview::Shared::new(len).map_err(|_| "error")?);
+            slot.used = 0;
         }
         let shared = slot.buffer.as_mut().ok_or("error")?;
         let pixels = shared.bytes();
@@ -713,6 +783,20 @@ mod tests {
     }
 
     #[test]
+    fn frame_capacity_tracks_profile_without_doubling_past_it() {
+        let profile = (2560, 1440, 60);
+        let row = vec![25; 2560 * 4];
+        let mut out = Vec::new();
+        for (w, h) in [(1920, 1080), (1922, 1082), (2560, 1440), (1280, 720)] {
+            let size = scale_rows(&mut out, (w, h), None, |_| &row[..w as usize * 4], profile);
+            assert_eq!(size, Some((w, h)));
+            assert_eq!(out.len(), w as usize * h as usize * 4);
+            assert!(out.capacity() <= frame_limit(profile));
+            assert_eq!(out.last(), Some(&25));
+        }
+    }
+
+    #[test]
     fn capture_profiles_match_direct_and_relay_choices() {
         let relay = [(854, 480), (960, 540), (1280, 720)];
         let direct = [(854, 480), (1280, 720), (1920, 1080), (2560, 1440)];
@@ -764,7 +848,7 @@ mod tests {
                 waiting: Some(Instant::now()),
             })
         });
-        for stale in ["3:2:19", "4:1:19", "4:2:18", "4:2:19:0"] {
+        for stale in ["3:2:19", "4:1:19", "4:2:18", "4:2:19:0", "4:2:19:0:0"] {
             command(&format!("screen:ack:{stale}"));
             assert_eq!(target.request(), None);
         }
@@ -774,8 +858,12 @@ mod tests {
             let frame = target.frame.lock().unwrap();
             assert_eq!(frame.bytes.capacity(), 0);
             assert!(frame.queued);
+            assert_eq!(frame.idle_limit(), None);
         }
+        command("screen:ack:4:2:18");
+        assert_eq!(target.frame.lock().unwrap().idle_limit(), None);
         command("screen:ack:4:2:19");
+        assert_eq!(target.frame.lock().unwrap().idle_limit(), Some(0));
         assert_eq!(target.request(), None);
         command("screen:size:4:1920:1080:60");
         command("screen:pause:4:0");
@@ -792,7 +880,26 @@ mod tests {
             assert!(!frame.queued);
             assert_eq!(frame.bytes.capacity(), 0);
         }
+        // A smaller profile while a frame is in flight waits for its ACK.
+        {
+            let mut frame = target.frame.lock().unwrap();
+            frame.queued = true;
+            frame.bytes = vec![17; 1920 * 1080 * 4];
+        }
+        SLOTS.with_borrow_mut(|slots| {
+            slots[0].sequence = 20;
+            slots[0].waiting = Some(Instant::now());
+        });
         command("screen:size:4:854:480:12");
+        command("screen:ack:4:2:19");
+        assert_eq!(target.frame.lock().unwrap().bytes.len(), 1920 * 1080 * 4);
+        command("screen:ack:4:2:20");
+        {
+            let frame = target.frame.lock().unwrap();
+            assert_eq!(frame.bytes.capacity(), 0);
+            assert_eq!(frame.idle_limit(), Some(854 * 480 * 4));
+        }
+        command("screen:size:4:1280:720:30:extra");
         command("screen:size:4:960:540:120");
         assert_eq!(target.request(), Some((854, 480, 12)));
         command("screen:size:4:1280:720:20");

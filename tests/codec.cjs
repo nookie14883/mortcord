@@ -4,6 +4,36 @@ const assert = require('node:assert/strict')
 const path = require('node:path')
 const host = 'http://127.0.0.1:45939/'
 
+function worklet() {
+  let Processor, received
+  globalThis.sampleRate=48000
+  globalThis.currentTime=0
+  globalThis.AudioWorkletProcessor=class {
+    port={postMessage(data,transfer){received=structuredClone(data,{transfer})}}
+  }
+  globalThis.registerProcessor=(_,p)=>{Processor=p}
+  require('../web/codec.js')
+  const m=new Processor()
+  const send=value=>m.process([[new Float32Array(4800).fill(value)]])
+  send(.25)
+  assert.equal(received.pcm[0],.25)
+  const returned=received.pcm.fill(0)
+  received=null
+  send(.75)
+  assert.equal(received,null,'Не копить звук в ожидании подтверждения')
+  m.port.onmessage({data:returned})
+  send(0)
+  assert.equal(received.pcm,null)
+  m.port.onmessage({data:'ready'})
+  send(-.5)
+  assert.equal(m.pcm,returned)
+  assert.ok(received.pcm.every(v=>v===-.5))
+  m.port.onmessage({data:'stop'})
+  assert.equal(send(.75),false)
+  assert.equal(m.pcm,null)
+  assert.equal(m.spare,null)
+}
+
 async function exercise() {
   const {encodeVoice, decodeVoice, codecAvailable} = await import('/codec.js')
   if (!await codecAvailable()) throw Error('Нужны AudioWorklet и Opus WebCodecs')
@@ -21,7 +51,12 @@ async function exercise() {
       createMediaStreamSource:()=>({connect(){},disconnect(){}})}
     const original = window.AudioWorkletNode
     window.AudioWorkletNode = class {
-      constructor() { this.port = port = {postMessage(){},close(){}} }
+      constructor() { this.port = port = {postMessage(data,transfer){
+        if(typeof data==='string') return
+        check(data instanceof Float32Array && data.every(v=>v===0),'В подтверждении остался звук')
+        structuredClone(data,{transfer})
+        check(!data.byteLength,'Блок не вернулся в аудиопоток')
+      },close(){}} }
       disconnect() {}
     }
     const encoder = encodeVoice(ctx, {getAudioTracks:()=>[track]}, p=>next(p), e=>{error=e;next?.(null)}, ()=>epoch)
@@ -58,7 +93,7 @@ async function exercise() {
       async function send(pcm,steps=1) {
         const result=new Promise(resolve=>{next=resolve})
         ctx.currentTime+=steps/10
-        port.onmessage({data:{pcm,time:ctx.currentTime}})
+        port.onmessage({data:{pcm:pcm?.slice(),time:ctx.currentTime}})
         check(Boolean(await result)===Boolean(pcm),'Неверное число пакетов после паузы')
       }
       try {
@@ -257,16 +292,22 @@ async function exercise() {
     let error
     const player = decodeVoice(ctx,e=>{error=e;done()})
     player.node.connect(ctx.destination)
+    const writes=new Set(), copy=AudioData.prototype.copyTo
+    AudioData.prototype.copyTo=function(view,options) {
+      writes.add(view.buffer)
+      return copy.call(this,view,options)
+    }
     try {
       const accepted = packets.slice(0,12).filter((bytes,i)=>player.push(bytes,i+1))
       check(accepted.length===3,'Неограниченная очередь декодера')
       await ready
       if (error) throw error
+      check(writes.size===1,'Пакеты одного декодера должны использовать общий рабочий буфер')
       check(end<=.36 && !player.push(packets[12],13),'Накопилось больше 360 мс звука')
       player.reset()
       const raw = (await ctx.startRendering()).getChannelData(0)
       check(raw.every(x=>x===0),'После сброса остался звук из очереди')
-    } finally { player.close() }
+    } finally { AudioData.prototype.copyTo=copy; player.close() }
   }
 
   const rows = []
@@ -315,6 +356,7 @@ async function exercise() {
 }
 
 async function main() {
+  worklet()
   const browser = await chromium.launch({
     executablePath:process.env.MORTCORD_CHROMIUM || undefined, chromiumSandbox:true,
     args:['--disable-background-networking','--disable-sync','--metrics-recording-only','--mute-audio',

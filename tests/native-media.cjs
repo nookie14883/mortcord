@@ -168,19 +168,30 @@ const origin = 'http://127.0.0.1:45939/';
       signal('screen:frame:6:1:1:16:16');
       const track=(await start).getVideoTracks()[0];
       const got=[];
-      const disconnect=media.connectSound(track,row=>got.push([row.length,row[0],row[1]]),()=>got.push('error'));
+      let first;
+      const disconnect=media.connectSound(track,row=>{
+        first ??= row;
+        got.push([row===first,row.length,row[0],row[1]]);
+      },()=>got.push('error'));
       const payload=btoa(String.fromCharCode(255,255,255,127).repeat(960)).replaceAll('/','_').replaceAll('+','-');
       const msg='screen:pcm:6:1:'+payload;
       signal('screen:pcm:6:2:'+payload);
       signal(msg);
       const ack=messages.at(-1);
+      signal('screen:pcm:6:1:'+'!'.repeat(5120));
+      // Legacy WebView2 uses atob. Exercise it on a second, different frame.
+      const decode=Uint8Array.prototype.setFromBase64;
+      try {
+        Uint8Array.prototype.setFromBase64=undefined;
+        signal('screen:pcm:6:1:'+'A'.repeat(5120));
+      } finally { Uint8Array.prototype.setFromBase64=decode; }
       disconnect();
       signal(msg);
       const end=messages.at(-1);
       media.stopCapture(track);
       return {got,ack,end};
     });
-    assert.deepEqual(pcm,{got:[[1920,-1,32767]],ack:'screen:heard:6:1',end:'screen:sound:6:0'});
+    assert.deepEqual(pcm,{got:[[true,1920,-1,32767],[true,1920,0,0]],ack:'screen:heard:6:1',end:'screen:sound:6:0'});
     await page.evaluate(async()=>{
       for(const [id,sound] of [[7,true],[8,false],[9,true]]) {
         const start=media.nativeScreen({width:1280,height:720,fps:30,sound});
@@ -196,6 +207,52 @@ const origin = 'http://127.0.0.1:45939/';
         media.stopCapture(track);
       }
     });
+    const reuse=await page.evaluate(async()=>{
+      const startAt=released.length;
+      const original=window.setTimeout;
+      let timers=0;
+      window.setTimeout=(fn,ms,...args)=>{
+        if(ms===1000) timers++;
+        return original(fn,ms,...args);
+      };
+      const start=media.nativeScreen({width:1280,height:720,fps:120});
+      let serial=0;
+      async function frame(generation) {
+        const key='10:'+generation+':'+(++serial);
+        signal('screen:frame:'+key+':16:16');
+        for(let i=0;i<60;i++) {
+          if(messages.at(-1)==='screen:ack:'+key) return;
+          await new Promise(r=>original(r,0));
+        }
+        throw Error('Missing ACK '+key);
+      }
+      buffer(10,1);
+      await frame(1);
+      const track=(await start).getVideoTracks()[0];
+      try {
+        for(let i=0;i<32;i++) await frame(1);
+        const initialTimers=timers;
+        for(let gen=1;gen<=32;gen++) {
+          media.pauseCapture(track,true);
+          signal('screen:release:10:'+gen);
+          if(released.length!==startAt+gen) throw Error('Retained buffer');
+          media.pauseCapture(track,false);
+          buffer(10,gen+1);
+          signal('screen:release:10:'+gen);
+          await frame(gen+1);
+        }
+        const reader=new MediaStreamTrackProcessor({track}).readable.getReader();
+        const repeated=await Promise.race([reader.read(),new Promise((_,reject)=>original(()=>reject(Error('Missing static frame')),3000))]);
+        repeated.value.close();
+        await reader.cancel();
+        return {initialTimers,live:released.length-startAt};
+      } finally {
+        window.setTimeout=original;
+        media.stopCapture(track);
+        if(released.length!==startAt+33) throw Error('Unbalanced release');
+      }
+    });
+    assert.deepEqual(reuse,{initialTimers:1,live:32});
     assert.deepEqual(errors,[]);
     console.log('OK native media: device dialogs, pixels, ACK, pause, resize, cancel, close, solo, switch');
   } finally { await browser.close(); }

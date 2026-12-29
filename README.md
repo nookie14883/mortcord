@@ -4,7 +4,7 @@
 
 [![Скачать Mortcord для Windows x64](designs/windows.svg)](https://github.com/nookie14883/mortcord/releases/latest/download/Mortcord-Windows-x64.zip)
 
-[Что нового в 0.65.0](https://github.com/nookie14883/mortcord/releases/tag/v0.65.0) · [Помощь](docs/GUIDE.md) · [Новости](https://t.me/VKUP_AUTO) · [Все версии](https://github.com/nookie14883/mortcord/releases)
+[Что нового в 0.66.0](https://github.com/nookie14883/mortcord/releases/tag/v0.66.0) · [Помощь](docs/GUIDE.md) · [Новости](https://t.me/VKUP_AUTO) · [Все версии](https://github.com/nookie14883/mortcord/releases)
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="designs/white.png">
@@ -42,7 +42,11 @@
 
 Перетащите файл в чат или вставьте скриншот через **Ctrl+V**. В предпросмотре нажмите на картинку, чтобы увеличить её, или **Ctrl+C**, чтобы скопировать. Если скачивание прервалось, нажмите **Продолжить** в том же окне.
 
-## Mortcord и Discord на одном ПК
+## Производительность
+
+В **0.66.0** при паузе трансляции освобождается общий буфер кадра. На тесте семи голосов без выравнивания громкости микшер затратил на 57 % меньше времени, чем в 0.65.0. [Замеры звука и трансляций](docs/PERFORMANCE.md)
+
+### Mortcord и Discord на одном ПК
 
 | Что измерили | Mortcord 0.12.0 | Discord 1.0.9275 |
 | --- | ---: | ---: |

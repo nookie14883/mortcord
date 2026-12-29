@@ -1063,8 +1063,9 @@ if (typeof registerProcessor === 'function') {
       const count = Math.min(bins, Math.ceil(8000*size/sampleRate)+2);
       this.prevRe = new Float32Array(count);
       this.prevIm = new Float32Array(count);
-      this.nextRe = new Float32Array(count);
-      this.nextIm = new Float32Array(count);
+      this.nextRe = new Float32Array(size);
+      this.nextIm = new Float32Array(size);
+      this.previewSamples = new Float32Array(size);
       this.coherence = new Float32Array(count);
       this.steady = new Float32Array(count);
       this.beforeTap = new Float32Array(bins);
@@ -1100,6 +1101,8 @@ if (typeof registerProcessor === 'function') {
       this.prevIm.fill(0);
       this.nextRe.fill(0);
       this.nextIm.fill(0);
+      this.previewSamples.fill(0);
+      this.previewReady = false;
       this.coherence.fill(0);
       this.steady.fill(0);
       this.beforeTap.fill(0);
@@ -1123,7 +1126,21 @@ if (typeof registerProcessor === 'function') {
     }
 
     layer(input, output, first, model) {
-      for (let j=0; j<output.length; j++) {
+      // Read each feature once per pair. Keep the accumulation order of
+      // each neuron unchanged, including the bias before the first feature.
+      let j = 0;
+      for (; j+1<output.length; j+=2) {
+        const a = model[first+j], b = model[first+j+1];
+        let left = a[input.length], right = b[input.length];
+        for (let i=0; i<input.length; i++) {
+          const v = input[i];
+          left += v*a[i];
+          right += v*b[i];
+        }
+        output[j] = Math.max(0,left);
+        output[j+1] = Math.max(0,right);
+      }
+      if (j < output.length) {
         const row = model[first+j];
         let value = row[input.length];
         for (let i=0; i<input.length; i++) value += input[i]*row[i];
@@ -1366,8 +1383,8 @@ if (typeof registerProcessor === 'function') {
       this.shake = 0;
     }
 
-    fft(sign) {
-      const {size, real, imag, cos, sin, order} = this;
+    fft(sign, real = this.real, imag = this.imag) {
+      const {size, cos, sin, order} = this;
       for (let i = 0; i < size; i++) {
         const j = order[i];
         if (j <= i) continue;
@@ -1420,19 +1437,18 @@ if (typeof registerProcessor === 'function') {
     preview(delay, next) {
       // The current window starts at the oldest sample of the 40 ms
       // delay. Its next half-overlapping neighbour fits in the same ring.
-      const {size, real, imag, neural} = this;
+      const {size, neural} = this;
+      const {nextRe:real, nextIm:imag, previewSamples} = neural;
       let at = (next + size/2) % delay.length;
       for (let i=0; i<size; i++) {
+        previewSamples[i] = delay[at];
         real[i] = delay[at] * this.window[i];
         if (++at === delay.length) at = 0;
       }
       imag.fill(0);
-      this.fft(-1);
+      this.fft(-1,real,imag);
+      neural.previewReady = true;
       neural.ahead.fill(0);
-      for (let i=0; i<neural.nextRe.length; i++) {
-        neural.nextRe[i] = real[i];
-        neural.nextIm[i] = imag[i];
-      }
       for (let i=0; i<neural.future.length; i++) {
         neural.future[i] = real[i]*real[i] + imag[i]*imag[i];
         neural.ahead[neural.band[i]] += neural.future[i];
@@ -1450,17 +1466,19 @@ if (typeof registerProcessor === 'function') {
       const key = t < -.010 || t > .04 ? 0 : this.keyStrength *
         (t < .006 ? (t+.010)/.016 : Math.exp(-150*(t-.006)));
       this.keyAge += size / 2;
-      if (this.neural) {
-        this.preview(delay, next);
-        const desk = this.neural.desk;
-        desk.snap = sampleRate >= 32000 ? desk.detect(this.neural, delay, next) : 0;
-      }
+      // Click smoothing can rewrite the delay ring after preview. Reuse the
+      // spectrum only if every sample actually fed to the filter matches.
+      const net = this.neural;
+      let reuse = net?.previewReady;
       let energy = 0;
       for (let i = 0; i < size; i++) {
-        const value = input[(i + position) & (size - 1)] * this.window[i];
+        const sample = input[(i + position) & (size - 1)];
+        if (reuse && sample !== net.previewSamples[i]) reuse = false;
+        const value = sample * this.window[i];
         energy += value * value;
         real[i] = value;
       }
+      if (net) net.desk.snap = sampleRate >= 32000 ? net.desk.detect(net,delay,next) : 0;
       if (energy < 1e-13) {
         if (this.neural) {
           // A click can already be in the lookahead while this frame is silent.
@@ -1474,8 +1492,14 @@ if (typeof registerProcessor === 'function') {
         if (learn) for (let i=0; i<floor.length; i++) floor[i] *= .85;
         return;
       }
-      imag.fill(0);
-      this.fft(-1);
+      if (reuse) {
+        real.set(net.nextRe);
+        imag.set(net.nextIm);
+      } else {
+        imag.fill(0);
+        this.fft(-1);
+      }
+      if (net) this.preview(delay,next);
       // Repeated clicks may leave no full 80 ms gap for the room estimate.
       // Use quiet windows between them only while speech is inactive.
       if (!learn && this.ambient > -100 && db(energy * 2 / size) < this.ambient) learn = true;

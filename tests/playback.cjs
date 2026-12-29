@@ -7,6 +7,15 @@ const host='http://127.0.0.1:45939/'
 async function check(rate) {
   const url=URL.createObjectURL(await (await fetch('/playback.js')).blob())
   const {playback}=await import(url)
+  async function start(ctx) {
+    // Let the worklet consume all channel and watch settings before frame 0.
+    // Otherwise offline rendering can finish before the second port message.
+    const initial=ctx.suspend(0)
+    const output=ctx.startRendering()
+    await initial
+    await ctx.resume()
+    return output
+  }
   const rms=(samples,from,to)=>{
     let power=0
     for(let i=from;i<to;i++)power+=samples[i]*samples[i]
@@ -34,7 +43,7 @@ async function check(rate) {
       source.start()
     }
     const stop=muteAt && ctx.suspend(muteAt)
-    const rendering=ctx.startRendering()
+    const rendering=start(ctx)
     if(stop) {
       await stop
       mix.volume(input,0)
@@ -81,15 +90,23 @@ async function check(rate) {
   }
   source.connect(gain)
   mix.connect(gain,1)
-  mix.observe(value=>transitions.push(value))
+  let done, timeout
+  const released=new Promise(resolve=>{done=resolve})
+  mix.observe(value=>{
+    transitions.push(value)
+    if(value===false) done()
+  })
   source.start()
-  await ctx.startRendering()
-  await new Promise(resolve=>setTimeout(resolve,30))
+  await start(ctx)
+  // Rendering and MessagePort delivery use different task queues. Wait for
+  // the actual release event even if other audio tests occupy the UI thread.
+  await Promise.race([released,new Promise(resolve=>{timeout=setTimeout(resolve,2000)})])
+  clearTimeout(timeout)
   mix.close()
   URL.revokeObjectURL(url)
   return {transitions,quiet:quiet.rms,loud:loud.rms,normal:normal.rms,oldQuiet:oldQuiet.rms,oldLoud:oldLoud.rms,
     manual:half.rms/quiet.rms, neutral:neutral.rms,noise:noise.rms,fan:fan.rms,mute:mute.peak,chorus,limit,
-    shout,join,halfShout,twiceShout,sudden,late,silenced,clean:normal.error}
+    shout,join,halfShout,twiceShout,sudden,late,silenced,clean:normal.error,manualError:neutral.error}
 }
 
 async function main(){
@@ -117,6 +134,7 @@ async function main(){
         'подключение: пик',r.join.peak.toFixed(3),'шаг',r.join.slope.toFixed(3))
       console.log('Шаг при резком переходе', r.sudden.slope.toFixed(3), 'поздний вход',r.late.slope.toFixed(3),'чистый',r.clean)
       assert.equal(r.clean,0)
+      assert.equal(r.manualError,0)
       assert.deepEqual(r.transitions,[true,false])
       assert.equal(r.silenced.tail,0)
       for(const row of [r.shout,r.join,r.sudden,r.late]){
