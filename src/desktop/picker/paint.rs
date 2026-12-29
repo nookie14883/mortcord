@@ -150,31 +150,20 @@ impl Picker {
 
     // Painting and hit-testing use the same DPI-scaled bounds.
     fn controls(&self, mut add: impl FnMut(Action, RECT, &str, bool, bool)) {
-        let audio = matches!(self.tab, Tab::Sound(_));
-        if audio {
-            add(
-                Action::Displays,
-                rect(20, 14, 116, 40),
-                "‹   Экраны",
-                true,
-                false,
-            );
-        } else {
-            add(
-                Action::Windows,
-                rect(24, 18, 104, 34),
-                "Окна",
-                true,
-                self.tab == Tab::Windows,
-            );
-            add(
-                Action::Displays,
-                rect(130, 18, 112, 34),
-                "Экраны",
-                true,
-                self.tab == Tab::Displays,
-            );
-        }
+        add(
+            Action::Windows,
+            rect(24, 18, 104, 34),
+            "Окна",
+            true,
+            self.tab == Tab::Windows,
+        );
+        add(
+            Action::Displays,
+            rect(130, 18, 112, 34),
+            "Экраны",
+            true,
+            self.tab == Tab::Displays,
+        );
         let pages = self.entries.len().div_ceil(PAGE);
         add(
             Action::Refresh,
@@ -210,29 +199,15 @@ impl Picker {
         }
         add(
             Action::Cancel,
-            rect(if audio { 346 } else { 464 }, 438, 106, 40),
+            rect(464, 438, 106, 40),
             "Отмена",
             true,
             false,
         );
-        if audio {
-            add(
-                Action::Silent,
-                rect(462, 438, 116, 40),
-                "Без звука",
-                true,
-                false,
-            );
-        }
-        let label = if self.tab == Tab::Displays && self.sound {
-            "Выбрать звук"
-        } else {
-            "Начать показ"
-        };
         add(
             Action::Confirm,
             rect(588, 438, 160, 40),
-            label,
+            "Начать показ",
             self.chosen().is_some(),
             false,
         );
@@ -295,25 +270,13 @@ impl Picker {
 
     pub(super) fn content(&self, dc: HDC) {
         let c = palette();
-        let audio = matches!(self.tab, Tab::Sound(_));
         unsafe {
             SetBkMode(dc, TRANSPARENT as _);
             SelectObject(dc, GetStockObject(NULL_PEN));
             SelectObject(dc, GetStockObject(DC_BRUSH));
         }
         self.box_at(dc, rect(0, 0, WIDTH + 1, HEIGHT + 1), background(), 0);
-        if audio {
-            self.label(
-                dc,
-                rect(152, 14, 312, 40),
-                "Звук для экрана",
-                c.text,
-                18,
-                false,
-            );
-        } else {
-            self.box_at(dc, rect(20, 14, 226, 42), c.panel, 12);
-        }
+        self.box_at(dc, rect(20, 14, 226, 42), c.panel, 12);
         if self.entries.len() > PAGE {
             let number = format!("{} / {}", self.page + 1, self.entries.len().div_ceil(PAGE));
             self.label(dc, rect(646, 16, 66, 38), &number, c.muted, 13, true);
@@ -423,26 +386,19 @@ impl Picker {
             }
         });
         let (title, detail) = match self.tab {
-            Tab::Sound(_) => ("Выберите приложение", "Зрители услышат звук только из него"),
-            Tab::Displays if self.sound => {
-                ("Видно весь экран", "Дальше выберите приложение для звука")
-            }
+            Tab::Displays if self.sound => (
+                "Звук ПК без Mortcord",
+                "Зрители услышат другие программы и уведомления",
+            ),
             Tab::Displays => ("Видно весь экран", "Включая уведомления · Без звука"),
             Tab::Windows if self.sound => (
-                "Со звуком приложения",
+                "Только звук приложения",
                 "Могут быть слышны другие его окна и вкладки",
             ),
             _ => ("Только выбранное окно", "Без звука приложения"),
         };
         self.label(dc, rect(22, 434, 314, 24), title, c.text, 15, false);
-        self.label(
-            dc,
-            rect(22, 457, if audio { 312 } else { 432 }, 24),
-            detail,
-            c.muted,
-            13,
-            false,
-        );
+        self.label(dc, rect(22, 457, 432, 24), detail, c.muted, 13, false);
     }
 
     pub(super) fn paint(&self) {

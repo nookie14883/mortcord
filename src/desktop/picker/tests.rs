@@ -19,23 +19,19 @@ fn fixture(sound: bool, count: usize) -> Picker {
 }
 
 #[test]
-fn audio_follows_only_an_explicit_window() {
+fn one_confirmation_selects_the_same_source_for_audio_and_video() {
     let mut p = fixture(false, 1);
     assert!(p.action(Action::Confirm).is_none());
     assert!(p.action(Action::Tile(0)).is_none());
-    let picked = p.action(Action::Confirm).unwrap().unwrap();
-    assert_eq!((picked.video, picked.audio), (APP, None));
+    assert_eq!(p.action(Action::Confirm), Some(Some(APP)));
     p.sound = true;
-    let picked = p.action(Action::Confirm).unwrap().unwrap();
-    assert_eq!((picked.video, picked.audio), (APP, Some(APP)));
-    p.tab = Tab::Sound(DISPLAY);
-    let picked = p.action(Action::Confirm).unwrap().unwrap();
-    assert_eq!((picked.video, picked.audio), (DISPLAY, Some(APP)));
-    let silent = p.action(Action::Silent).unwrap().unwrap();
-    assert_eq!((silent.video, silent.audio), (DISPLAY, None));
+    assert_eq!(p.action(Action::Confirm), Some(Some(APP)));
+    p.tab = Tab::Displays;
+    p.entries[0].source = DISPLAY;
+    assert_eq!(p.action(Action::Confirm), Some(Some(DISPLAY)));
     assert!(p.action(Action::Cancel).unwrap().is_none());
-    assert!(APP.item().is_none() && APP.application().is_none());
-    assert!(DISPLAY.application().is_none());
+    assert!(APP.item().is_none() && APP.sound().is_none());
+    assert!(DISPLAY.sound().is_none());
 }
 
 #[test]
@@ -152,11 +148,7 @@ fn render_picker_fixture() {
         let image = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut pixels, null_mut(), 0);
         assert!(!dc.is_null() && !pixels.is_null() && !image.is_null());
         let saved = SelectObject(dc, image);
-        for (name, n, tab) in [
-            ("display", 2, Tab::Displays),
-            ("windows", 7, Tab::Windows),
-            ("audio", 1, Tab::Sound(DISPLAY)),
-        ] {
+        for (name, n, tab) in [("display", 2, Tab::Displays), ("windows", 7, Tab::Windows)] {
             let mut p = fixture(true, n);
             p.tab = tab;
             p.selection = Some(0);

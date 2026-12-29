@@ -3,7 +3,7 @@ import {volumeStep, wheelVoices} from './audio.js';
 
 // Only transform the existing playback surface. No new capture, decoder,
 // canvas copy or network request when zooming or moving around the picture.
-export function viewerControls(dialog, tile, voice, move, pin, room, name) {
+export function viewerControls(dialog, tile, voice, move, {request,canPin,leave}, room, name) {
   const {video,view,caption,root} = tile;
   const events = new AbortController();
   const listen = (target,name,fn) => target.addEventListener(name,fn,{signal:events.signal});
@@ -29,7 +29,15 @@ export function viewerControls(dialog, tile, voice, move, pin, room, name) {
   const mic = button('mic','Микрофон',()=>voice.toggleMute());
   const audio = button('headphones','Звук',()=>voice.toggleDeafen());
   const compact = () => dialog.classList.contains('compact');
-  const mini = pin && button('mini','Поверх окон',()=>pin(!compact()));
+  const full = () => dialog.classList.contains('fill');
+  const mini = canPin && button('mini','Поверх окон',()=>request(compact()?'normal':'mini'));
+  const fill = button('expand','Во весь экран',()=>request(full()?'normal':'full'));
+  fill.className='view-fill';
+  if (leave) button('phone','Отключиться от голосового канала',()=>{
+    if (!full() || !dialog.open || !voice.channelId) return;
+    dialog.close();
+    leave();
+  });
   const close = button('close','Свернуть (Esc)',()=>dialog.close(),dialog);
   const previous = button('right','Предыдущее видео (←)',()=>move(-1),dialog);
   previous.className = 'view-left';
@@ -43,19 +51,6 @@ export function viewerControls(dialog, tile, voice, move, pin, room, name) {
   heading.querySelector('strong').textContent = room || 'Голосовой канал';
   heading.querySelector('b').textContent = name;
   dialog.append(heading);
-  let fill;
-  if (channel) {
-    fill = button('expand',dialog.classList.contains('fill')?'Показать каналы (F)':'На всё окно (F)',()=>{
-      const active = dialog.classList.toggle('fill');
-      fill.setAttribute('aria-pressed',String(active));
-      fill.title = active ? 'Показать каналы (F)' : 'На всё окно (F)';
-      fill.setAttribute('aria-label',fill.title);
-      resize();
-    });
-    fill.className='view-fill';
-    fill.setAttribute('aria-keyshortcuts','F');
-    fill.setAttribute('aria-pressed',String(dialog.classList.contains('fill')));
-  }
   const speaker = remote && Number.isSafeInteger(tile.id) && tile.id > 0
     ? personalVolume(tile.id) : null;
   let feedback, feedbackTimer;
@@ -161,6 +156,12 @@ export function viewerControls(dialog, tile, voice, move, pin, room, name) {
   }
   function sync() {
     speaker?.sync();
+    const expanded=full();
+    if (fill.getAttribute('aria-pressed')!==String(expanded)) {
+      fill.setAttribute('aria-pressed',String(expanded));
+      state(fill,false,expanded?'shrink':'expand',expanded?'Выйти из полноэкранного режима (Esc)':'Во весь экран (F)');
+      fill.setAttribute('aria-keyshortcuts','F F11');
+    }
     if (mini) {
       const on = compact();
       mini.setAttribute('aria-pressed',String(on));
@@ -292,12 +293,23 @@ export function viewerControls(dialog, tile, voice, move, pin, room, name) {
   listen(document,'visibilitychange',()=>document.hidden ? sleep() : wake());
   listen(dialog,'pointermove',wake);
   listen(dialog,'pointerdown',wake);
+  listen(dialog,'focusin',wake);
+  listen(dialog,'cancel',e=>{
+    if (full()) {
+      e.preventDefault();
+      request('normal');
+    }
+  });
   listen(dialog,'keydown',e=>{
     e.stopPropagation();
     wake();
     if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || e.isComposing || e.target.matches('input')) return;
-    if (channel && e.key==='Escape') dialog.close();
-    else if (!e.shiftKey && e.code==='KeyF' && fill?.offsetWidth && !compact()) {
+    if (e.key==='Escape' && (full() || channel)) {
+      if (!e.repeat) {
+        if (full()) request('normal');
+        else dialog.close();
+      }
+    } else if (!e.shiftKey && (e.code==='KeyF' || e.key==='F11') && !compact()) {
       if (!e.repeat) fill.click();
     } else if (!e.shiftKey && e.code==='KeyM' && tile.changeStreamSound) {
       if (!e.repeat && !streamLevel(0)) return;
@@ -321,6 +333,12 @@ export function viewerControls(dialog, tile, voice, move, pin, room, name) {
   zoom(0);
   return {
     sync,
+    modeChanged() {
+      sync();
+      resize();
+      wake();
+      if (dialog.open) view.focus({preventScroll:true});
+    },
     navigation(count) { previous.hidden = next.hidden = count < 2; },
     destroy() {
       cancelAnimationFrame(frame);

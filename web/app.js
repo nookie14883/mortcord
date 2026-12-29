@@ -33,6 +33,7 @@ const voice = createVoice(api, renderCall, notify, ()=>ring?
 voice.video.name=id=>users?.get(id)?.name??'Участник'
 voice.video.room=()=>state?.servers.find(s=>s.channels.some(c=>c.id===voice.channelId))?.channels.find(c=>c.id===voice.channelId)?.name
 voice.video.modal=modal
+voice.video.leave=()=>leaveCall().catch(error=>notify(error.message))
 const dialog = $('#dialog')
 const network=()=>Boolean(ring)
 const audio=audioControls(voice,dialog,modal,notify)

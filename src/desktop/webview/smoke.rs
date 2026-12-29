@@ -224,6 +224,14 @@ fn hidden_mention_sound() {
 }
 
 #[test]
+#[ignore = "Requires WebView2. Checks process ownership, does not start audio capture."]
+fn desktop_exclusion_covers_webview() {
+    let _host = hidden_controller(HTML);
+    pump(|| RESULT.get() == 1);
+    assert!(super::super::loopback::Source::desktop().is_some());
+}
+
+#[test]
 #[ignore = "Requires installed WebView2 Runtime and loader"]
 fn synthetic_bgra_roundtrip() {
     let host = hidden_controller(HTML);

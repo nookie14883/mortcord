@@ -173,11 +173,13 @@ const origin = 'http://127.0.0.1:45939/';
     assert.deepEqual(await page.evaluate(()=>[video.active,messages.at(-1),fallback,notifications]),[null,'screen:stop:4',false,[]]);
     const pcm=await page.evaluate(async()=>{
       const start=media.nativeScreen({width:1280,height:720,fps:30,sound:true});
-      if(messages.at(-1)!=='screen:pick-sound:6:1280:720:30') throw Error('explicit sound selection');
+      if(messages.at(-1)!=='screen:pick-sound:6:1280:720:30') throw Error('automatic sound selection');
+      signal('screen:desktop-audio:6');
       signal('screen:app-audio:6');
       buffer(6,1);
       signal('screen:frame:6:1:1:16:16');
       const track=(await start).getVideoTracks()[0];
+      if(!track.audioApproved || track.audioScope!=='desktop') throw Error('wrong monitor audio scope');
       const got=[];
       let first;
       const disconnect=media.connectSound(track,row=>{
@@ -208,7 +210,7 @@ const origin = 'http://127.0.0.1:45939/';
         const start=media.nativeScreen({width:1280,height:720,fps:30,sound});
         signal('screen:app-audio:6');
         if(id===8) signal('screen:app-audio:8');
-        if(id===9) signal('screen:unavailable:9');
+        if(id===9) {signal('screen:unavailable:9');signal('screen:desktop-audio:9');}
         buffer(id,1);
         signal('screen:frame:'+id+':1:1:16:16');
         const track=(await start).getVideoTracks()[0];
@@ -264,6 +266,16 @@ const origin = 'http://127.0.0.1:45939/';
       }
     });
     assert.deepEqual(reuse,{initialTimers:1,live:32});
+    await page.evaluate(async()=>{
+      const start=media.nativeScreen({width:1280,height:720,fps:30,sound:true});
+      signal('screen:app-audio:11');
+      buffer(11,1);
+      signal('screen:frame:11:1:1:16:16');
+      const track=(await start).getVideoTracks()[0];
+      signal('screen:desktop-audio:11');
+      if(!track.audioApproved || track.audioScope!=='application') throw Error('wrong window audio scope');
+      media.stopCapture(track);
+    });
     assert.deepEqual(errors,[]);
     console.log('OK native media: device dialogs, pixels, ACK, pause, resize, cancel, close, solo, switch');
   } finally { await browser.close(); }

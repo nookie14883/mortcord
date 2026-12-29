@@ -105,7 +105,7 @@ fn set_call(active: bool) {
         screen::clear();
     }
     if !active && mini::active() {
-        mini::request(false);
+        mini::request(mini::Mode::Normal);
     }
     if IN_CALL.replace(active) != active {
         let hwnd = window();
@@ -184,6 +184,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 };
                 return 0;
             }
+            WM_DPICHANGED | WM_DISPLAYCHANGE if hwnd == window() && mini::refit(hwnd) => return 0,
             WM_DPICHANGED => {
                 let rect = &*(lp as *const RECT);
                 SetWindowPos(
@@ -212,11 +213,11 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 return DefWindowProcW(hwnd, msg, wp, lp);
             }
             WM_SYSCOMMAND if wp as u32 & 0xfff0 == SC_MAXIMIZE && mini::active() => {
-                mini::request(false);
+                mini::request(mini::Mode::Normal);
             }
             WM_CLOSE if !UPDATING.get() => {
                 if mini::active() {
-                    mini::request(false);
+                    mini::request(mini::Mode::Normal);
                 }
                 tray::hide(hwnd);
             }

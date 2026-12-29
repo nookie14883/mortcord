@@ -74,7 +74,9 @@ async function checkMeter(browser) {
   const click=id=>page.evaluate(id=>document.querySelector(id).click(),id)
   assert.equal(await page.inputValue('#micTone'),'natural')
   assert.ok(await page.isHidden('#micReplay'))
-  for (const tone of ['lower','higher','broadcast','soft','focus']) {
+  const tones=['natural','lower','higher']
+  assert.deepEqual(await page.locator('#micTone option').evaluateAll(list=>list.map(o=>o.value)),tones)
+  for (const tone of tones) {
     await page.selectOption('#micTone',tone)
     assert.equal(await page.evaluate(()=>voice.mic.settings.tone),tone)
     assert.ok(await page.getAttribute('#micTone','title'))
@@ -84,10 +86,8 @@ async function checkMeter(browser) {
   assert.match(await page.textContent('#noiseHint'),/Нейросеть на ПК.*клавиш.*мыши/)
   await click('#micNoise')
   assert.equal(await page.evaluate(()=>voice.mic.settings.noise),false)
-  await page.selectOption('#micTone','studio')
-  assert.equal(await page.evaluate(()=>voice.mic.settings.tone),'studio')
-  await page.selectOption('#micTone','warm')
-  assert.equal(await page.evaluate(()=>voice.mic.settings.tone),'warm')
+  await page.selectOption('#micTone','lower')
+  assert.equal(await page.evaluate(()=>voice.mic.settings.tone),'lower')
   await click('#micNoise')
   assert.ok(await page.evaluate(()=>voice.mic.settings.noise))
   await click('#micNoise')
@@ -120,8 +120,8 @@ async function checkMeter(browser) {
   assert.equal(await page.textContent('#autoHint'),'Усиление +4 дБ')
   assert.equal(await page.isVisible('#micKey'),true)
   await page.setViewportSize({width:340,height:360})
-  await page.selectOption('#micTone','clear')
-  assert.equal(await page.evaluate(()=>voice.mic.settings.tone),'clear')
+  await page.selectOption('#micTone','higher')
+  assert.equal(await page.evaluate(()=>voice.mic.settings.tone),'higher')
   assert.ok(await page.locator('#micTone').evaluate(el=>el.clientWidth>=el.scrollWidth))
   const capture=()=>page.locator('#micKey').evaluate(button=>{button.focus();button.click()})
   await capture()
@@ -891,7 +891,10 @@ async function main() {
         }
         return post.call(this,data,...args)
       }
-      localStorage.setItem('test.mic',JSON.stringify({mode:'open',neural:false,tone:'unknown'}))
+      for(const tone of ['studio','broadcast','soft','focus','warm','clear','unknown']) {
+        localStorage.setItem('test.mic',JSON.stringify({mode:'open',neural:false,tone}))
+        if (create().mic.settings.tone!=='natural') throw Error('Legacy tone changed pitch')
+      }
       const ctl = create()
       Object.assign(window,{ctl, mic:ctl.mic, context, create, gain})
       await ctl.mic.test(true,true)
@@ -924,7 +927,7 @@ async function main() {
       ctl.allow(true)
     })
     await wait(() => mic.transmitting && mic.speaking && amplitude() > 0.08)
-    for (const tone of ['studio','lower','higher','natural']) {
+    for (const tone of ['lower','higher','natural']) {
       assert.ok(await page.evaluate(async tone=>{
         const before=captures
         await mic.configure({tone})
@@ -933,7 +936,7 @@ async function main() {
     }
     const changed=await page.evaluate(async()=>{
       const original=raw
-      await mic.configure({tone:'warm'})
+      await mic.configure({tone:'lower'})
       const live=micConfig, saved=create().mic.settings
       await mic.test(true)
       const preview=micConfig, privateTest=!sent.enabled
@@ -942,9 +945,9 @@ async function main() {
       return {live,preview,privateTest,same:raw===original,neural:Object.hasOwn(saved,'neural'),tone:saved.tone}
     })
     assert.deepEqual(changed,{
-      live:{neural:true,tone:'warm',testing:false,reset:false},
-      preview:{neural:true,tone:'warm',testing:true,reset:true},
-      privateTest:true,same:true,neural:false,tone:'warm'
+      live:{neural:true,tone:'lower',testing:false,reset:false},
+      preview:{neural:true,tone:'lower',testing:true,reset:true},
+      privateTest:true,same:true,neural:false,tone:'lower'
     })
     await page.evaluate(() => mic.configure({threshold:-15}))
     await wait(() => !mic.transmitting && !mic.speaking && amplitude() < 0.001)
@@ -1049,11 +1052,11 @@ async function main() {
     // device-level adjustment, never a suggestion to raise Mortcord's gain.
     await page.evaluate(async()=>{
       ctl.allow(false)
-      await mic.configure({mode:'ptt',gain:1,noise:false,agc:false,neural:true,tone:'clear'})
+      await mic.configure({mode:'ptt',gain:1,noise:false,agc:false,neural:true,tone:'higher'})
       gain.gain.value=1.6
       await mic.test(true,true)
     })
-    assert.ok(await page.evaluate(()=>!Object.hasOwn(mic.settings,'neural') && !micConfig.neural && micConfig.tone==='clear'))
+    assert.ok(await page.evaluate(()=>!Object.hasOwn(mic.settings,'neural') && !micConfig.neural && micConfig.tone==='higher'))
     await wait(()=>mic.testPhase==='playing' && !raw.enabled && !sent.enabled)
     await wait(()=>!mic.testing)
     assert.ok(await page.evaluate(()=>!mic.testReport && mic.testWarning.includes('Windows') &&

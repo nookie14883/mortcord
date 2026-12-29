@@ -251,10 +251,9 @@ async function fold(page,viewer,kind) {
   assert.equal(await page.evaluate(()=>prompts.length),count)
 }
 
-async function viewer(page) {
-  const focus = page.locator('dialog.video-focus[open]')
+async function viewerHost(page) {
   await page.evaluate(()=>{
-    // Simulate only the two trusted WebView2 window messages.
+    // Emulate the native acknowledgement without changing a real window.
     const bridge = new EventTarget()
     window.viewRequests = []
     bridge.postMessage = data=>{
@@ -265,12 +264,30 @@ async function viewer(page) {
     window.chrome ??= {}
     window.chrome.webview = bridge
   })
+}
+
+async function viewer(page) {
+  const focus = page.locator('dialog.video-focus[open]')
+  await viewerHost(page)
   await page.locator('#videos .video-tile:not(.video-self) .video-view').click()
   await focus.locator('.video-caption[data-size$=" FPS"]').waitFor({timeout:6000})
   const zoom = focus.locator('.view-expand')
   assert.equal(await zoom.innerText(),'100%')
   const mini = focus.locator('.view-mini')
   assert.equal(await mini.getAttribute('aria-pressed'),'false')
+  await focus.locator('.view-fill').click()
+  await focus.locator('.view-phone').waitFor()
+  assert.ok(await mini.isHidden() && await zoom.isHidden())
+  assert.equal(await focus.locator('.view-tools button:visible').count(),4)
+  assert.ok(await focus.locator('.video-view').evaluate(el=>
+    el.clientWidth===innerWidth && el.clientHeight===innerHeight))
+  await preview(page,'viewer-full')
+  await page.waitForFunction(()=>getComputedStyle(document.querySelector('.view-tools')).opacity==='0')
+  await page.mouse.move(300,140)
+  await page.waitForFunction(()=>getComputedStyle(document.querySelector('.view-tools')).opacity==='1')
+  await page.keyboard.press('Escape')
+  assert.equal(await focus.locator('.view-fill').getAttribute('aria-pressed'),'false')
+  assert.deepEqual(await page.evaluate(()=>viewRequests.splice(0)),['viewer:full','viewer:normal'])
   await mini.click()
   await page.setViewportSize({width:480,height:270})
   await focus.locator('.video-view').click()
@@ -527,12 +544,20 @@ async function soloScreen(host,viewer) {
   await host.click('.video-self .video-pause')
   await frame(viewer,'screen')
   await host.locator('.video-self.folded .video-fold').filter({hasText:'Идёт показ экрана'}).waitFor()
-  await click(viewer,'leave')
+  await viewer.locator('#videos .video-view').click()
+  await viewer.locator('.video-focus .view-fill').click()
+  await viewer.locator('.video-focus.fill .view-phone').click()
   await Promise.all([released(host),noVideo(viewer)])
+  await viewer.locator('dialog.video-focus').waitFor({state:'detached'})
 
   await start([720,30])
-  await click(host,'leave')
+  await viewerHost(host)
+  await host.locator('#videos .video-view').click()
+  await host.locator('.video-focus .view-fill').click()
+  await host.locator('.video-focus.fill .view-phone').click()
   await Promise.all([released(host),noVideo(host)])
+  await host.locator('dialog.video-focus').waitFor({state:'detached'})
+  assert.deepEqual(await host.evaluate(()=>viewRequests),['viewer:full','viewer:normal'])
 }
 
 async function checkSpeechPriority(page) {

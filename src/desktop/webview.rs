@@ -57,7 +57,9 @@ struct View {
     _events_and_script: [usize; 9],
     post_string: unsafe extern "system" fn(Raw, PCWSTR) -> HRESULT,
     on_message: Attach,
-    _other_events: [usize; 9],
+    _remove_message_and_devtools: [usize; 2],
+    browser_pid: unsafe extern "system" fn(Raw, *mut u32) -> HRESULT,
+    _other_events: [usize; 6],
     on_new_window: Attach,
 }
 #[repr(C)]
@@ -536,8 +538,14 @@ unsafe extern "system" fn profile_message(_: Raw, view: Raw, args: Raw) -> HRESU
             }
             return S_OK;
         }
-        if matches!(value.as_str(), "viewer:mini" | "viewer:normal") {
-            super::mini::request(value == "viewer:mini");
+        if value.starts_with("viewer:") && intact_message(args, event, limit) {
+            use super::mini::Mode;
+            super::mini::request(match value.as_str() {
+                "viewer:mini" => Mode::Mini,
+                "viewer:full" => Mode::Full,
+                "viewer:normal" => Mode::Normal,
+                _ => return S_OK,
+            });
             return S_OK;
         }
         if value == "presence:check" {
@@ -635,6 +643,22 @@ unsafe extern "system" fn new_window(_: Raw, _: Raw, args: Raw) -> HRESULT {
     }
 }
 
+pub(super) fn browser_pid() -> Option<u32> {
+    let mut result = None;
+    with_controller(|ptr, api| unsafe {
+        let mut view = null_mut();
+        if (api.view)(ptr, &mut view) >= 0 && !view.is_null() {
+            let methods = &**view.cast::<*const View>();
+            let mut pid = 0;
+            if (methods.browser_pid)(view, &mut pid) >= 0 && pid != 0 {
+                result = Some(pid);
+            }
+            (methods.base.Release)(view);
+        }
+    });
+    result
+}
+
 fn with_controller(f: impl FnOnce(Raw, &Controller)) {
     let ptr = ACTIVE.get();
     if !ptr.is_null() {
@@ -687,11 +711,12 @@ pub(super) fn focus() {
 pub(super) fn ptt(down: bool) {
     post(if down { w!("ptt:down") } else { w!("ptt:up") });
 }
-pub(super) fn viewer_mode(mini: bool) {
-    post(if mini {
-        w!("viewer:mini")
-    } else {
-        w!("viewer:normal")
+pub(super) fn viewer_mode(mode: super::mini::Mode) {
+    use super::mini::Mode;
+    post(match mode {
+        Mode::Mini => w!("viewer:mini"),
+        Mode::Full => w!("viewer:full"),
+        Mode::Normal => w!("viewer:normal"),
     });
 }
 pub(super) fn post_invite(link: &str) -> bool {
@@ -807,6 +832,7 @@ fn webview2_vtable_offsets_match_sdk() {
     assert_eq!(offset_of!(View, on_permission), 23 * slot);
     assert_eq!(offset_of!(View, on_new_window), 44 * slot);
     assert_eq!(offset_of!(View, on_message), 34 * slot);
+    assert_eq!(offset_of!(View, browser_pid), 37 * slot);
     assert_eq!(offset_of!(View, post_string), 33 * slot);
     assert_eq!(offset_of!(Navigation, cancel), 8 * slot);
     assert_eq!(offset_of!(Popup, handled), 6 * slot);

@@ -162,9 +162,12 @@ function message({data}) {
     }
     return;
   }
-  // A checkbox expresses intent. Only the native picker can bind a process.
-  if (!s.started && s.wantSound && !fields.length) {
-    if (op==='app-audio') s.track.audioApproved=true;
+  // Only a single decision from the native picker, before the first frame.
+  if (!s.started && s.wantSound && !fields.length && !s.track.audioApproved && !s.track.audioUnavailable) {
+    if (op==='app-audio' || op==='desktop-audio') {
+      s.track.audioApproved=true;
+      s.track.audioScope=op==='desktop-audio'?'desktop':'application';
+    }
     if (op==='unavailable') s.track.audioUnavailable=true;
     return;
   }

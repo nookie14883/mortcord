@@ -89,7 +89,6 @@ function choose(modal, prefix, count, start, mixed, live, audio=false) {
       ${value > limit[name] ? 'disabled' : ''}>
     <span>${label}${detail ? '<small>'+detail+'</small>' : ''}</span></label>`;
   const solo = !count && !mixed;
-  const canShareAudio = !live && audio;
   modal(live ? 'Качество трансляции' : 'Показ экрана', `<section id="screenOptions" class="${live ? 'quality-live' : ''}" ${solo ? 'data-solo' : ''}>
     <fieldset><legend>Разрешение</legend><div class="screen-sizes ${relayOnly?'':'four'}">
       ${sizes.map(s => choice('height',s.height,s.label,s.width+'×'+s.height)).join('')}
@@ -98,12 +97,8 @@ function choose(modal, prefix, count, start, mixed, live, audio=false) {
       ${speeds.map(f => choice('fps',f,f+' FPS')).join('')}
     </div></fieldset>
     <p aria-live="polite"></p>
-    ${canShareAudio ? `<label class="screen-audio">
-      <input type="checkbox" id="shareAudio" autocomplete="off">
-      <span>${icon('volume',19)}<b>Звук приложения</b><small>Только выбранная игра или программа</small></span>
-    </label>` : ''}
     <button type="button" class="primary" id="screenStart">${live ? icon('check',18)+'Применить' : icon('screen',18)+'Выбрать экран или окно'}</button>
-    ${live || canShareAudio ? '' : '<small>Без системного звука</small>'}
+    ${live || audio ? '' : '<small>Показ без звука</small>'}
   </section>`);
   const panel = document.getElementById('screenOptions');
   const value = name => Number(panel.querySelector('input[name="'+name+'"]:checked')?.value);
@@ -123,7 +118,6 @@ function choose(modal, prefix, count, start, mixed, live, audio=false) {
   describe();
   panel.querySelector('#screenStart').onclick = () => {
     const settings = selected();
-    if (canShareAudio) settings.sound=panel.querySelector('#shareAudio').checked;
     if (!live) remember(key,settings);
     panel.closest('dialog').close();
     start(settings);
@@ -274,21 +268,24 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
     }
     const marker = document.createComment('video');
     let tile, controls;
-    // The pinned window belongs to the viewer, not to an individual stream.
+    // Keep one native window and the same decoder when switching streams.
     const host = window.chrome?.webview;
-    let requested = false;
-    function pin(on) {
-      requested = on;
-      host.postMessage(on ? 'viewer:mini' : 'viewer:normal');
+    let requested = 'normal';
+    function request(next) {
+      requested = next;
+      const data = 'viewer:'+next;
+      if (host) host.postMessage(data);
+      else mode({data});
     }
     function mode({data}) {
-      if (data !== 'viewer:mini' && data !== 'viewer:normal') return;
-      requested = data === 'viewer:mini';
-      dialog.classList.toggle('compact',requested);
-      controls.sync();
+      if (data !== 'viewer:mini' && data !== 'viewer:full' && data !== 'viewer:normal') return;
+      requested = data.slice(7);
+      dialog.classList.toggle('compact',requested === 'mini');
+      dialog.classList.toggle('fill',requested === 'full');
+      controls.modeChanged();
     }
     function unpin() {
-      if (requested) pin(false);
+      if (requested !== 'normal' && host) request('normal');
     }
     if (host) {
       host.addEventListener('message',mode);
@@ -308,10 +305,10 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
       tile.dialog = dialog;
       tile.root.before(marker);
       dialog.setAttribute('aria-label',tile.caption.textContent);
-      tile.view.title = 'Двойной щелчок или Enter — 2× / 100% · Колесо — масштаб · Esc — свернуть' +
-        (tile.changeStreamSound && !tile.root.querySelector('.stream-volume')?.hidden ? '\nЗвук трансляции · ↑ ↓ при 100% · M — выключить или вернуть' : '');
+      tile.view.removeAttribute('title');
       dialog.append(tile.root);
-      controls = focused = viewerControls(dialog,tile,context().voice,move,host && pin,api.room(),api.name(tile.id));
+      controls = focused = viewerControls(dialog,tile,context().voice,move,
+        {request,canPin:!!host,leave:api.leave},api.room(),api.name(tile.id));
       controls.sync();
       controls.navigation(visibleTiles().length);
       if (dialog.open) tile.view.focus({preventScroll:true});
@@ -531,7 +528,7 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
     context().voice?.streamAudio?.send(sending ? source : null,sending ? viewers() : [],()=>{
       if (!source || sharing!==source) return;
       source.sound=false;
-      notify('Звук приложения недоступен. Показ продолжается без звука.');
+      notify('Аудиоисточник недоступен. Показ продолжается без звука.');
       changed();
     });
     videoRelay?.sync(peers, sending ? sharing : null, show, remove, cancel);
@@ -662,10 +659,10 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
 
   function attach(intent,track) {
     captureRevision++;
-    if (intent.sound && track.audioApproved!==true) {
-      intent.sound=false;
-      if (track.audioUnavailable) notify('Не удалось выделить звук приложения. Показ начат без звука.');
-    }
+    // Only the current native selection can authorize audio. A failed or
+    // closed source must not disable sound on a later successful switch.
+    intent.sound = intent.kind==='screen' && track.audioApproved===true;
+    if (track.audioUnavailable) notify('Не удалось отделить звук. Показ начат без звука.');
     intent.track = track;
     track.enabled = false;
     track.onended = () => { if (sharing === intent && intent.track === track) stop(); };
@@ -703,7 +700,7 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
         updateFold(tile);
         sync();
         if (sharing !== intent) return;
-        const stream = await screenStream({...next,sound:intent.sound});
+        const stream = await screenStream({...next,sound:canSendAudio(intent.waiting,viewers())});
         const track = stream.getVideoTracks()[0];
         for (const extra of stream.getTracks()) if (extra !== track || sharing !== intent) stopCapture(extra);
         if (sharing !== intent) return;
@@ -754,6 +751,11 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
     }
   }
 
+  function canSendAudio(waiting, room) {
+    return !!(desktopCapture && window.__mortcordLoopback===true && context().voice?.streamCapable &&
+      (waiting || room.some(p=>p.v7)));
+  }
+
   async function toggle(kind, selected, fromSolo = false) {
     if (kind !== 'screen' && kind !== 'camera') return;
     if (sharing?.kind === kind) return stop();
@@ -772,16 +774,14 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
     const devices = navigator.mediaDevices;
     if (screen ? !desktopCapture && !devices?.getDisplayMedia : !devices?.getUserMedia)
       return notify('Нет доступа к источнику видео. Обновите WebView2.');
-    const canShareAudio=desktopCapture && window.__mortcordLoopback===true && context().voice?.streamCapable &&
-      (waiting || room.some(p=>p.v7));
+    const sound=screen && canSendAudio(waiting,room);
     if (screen && !selected) {
       if (!api.modal) return notify('Не удалось открыть настройки показа.');
-      return choose(api.modal, storagePrefix, targets.length, settings => toggle('screen',settings,waiting), !!backups.length,null,canShareAudio);
+      return choose(api.modal, storagePrefix, targets.length, settings => toggle('screen',settings,waiting), !!backups.length,null,sound);
     }
     stop();
     const applied = screen ? (!targets.length && !waiting ? relayProfile(selected) : constrained(selected,targets.length)) :
       targets.length ? kinds.camera : {...kinds.camera,fps:20};
-    const sound=!!(screen && canShareAudio && selected.sound);
     const intent = sharing = {id:selfId, kind, waiting, sound, requested:selected, profile:applied, room:new Set(room.map(p => p.session)),
       senders:new Map(), nextCheck:performance.now()+3200};
     changed();

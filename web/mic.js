@@ -87,7 +87,7 @@ if (typeof registerProcessor === 'function') {
       this.ring.fill(0);
       this.cursor = this.blend = this.hold = this.tail = 0;
       this.delay = Math.round(.017 * sampleRate);
-      this.drift = 1 - 2 ** (higher ? .25 : -.25);
+      this.drift = 1 - 2 ** ((higher ? 4 : -4) / 12);
     }
 
     read(pos) {
@@ -227,28 +227,18 @@ if (typeof registerProcessor === 'function') {
 
     reset(tone) {
       this.low.z1 = this.low.z2 = this.high.z1 = this.high.z2 = 0;
-      this.shift = tone === 'lower' || tone === 'higher';
-      if (this.shift) this.pitch ??= new PitchShift();
-      this.pitch?.reset(tone === 'higher');
-      this.studio = tone === 'studio' || tone === 'broadcast' || tone === 'soft';
-      this.active = this.shift || this.studio || tone === 'warm' || tone === 'clear' || tone === 'focus';
-      if (this.studio) {
+      const high = tone === 'higher';
+      this.active = tone === 'lower' || high;
+      if (this.active) {
+        this.pitch ??= new PitchShift();
         this.dynamics ??= new Studio();
         this.ess ??= {};
-        const air = tone === 'broadcast', soft = tone === 'soft';
-        this.peak(this.low, air ? 150 : 185, .9, air ? 2.5 : .8);
-        this.peak(this.high, soft ? 3400 : 2600, .85, soft ? -2.5 : air ? 2.35 : 1.4);
-        this.peak(this.ess, Math.min(6200, sampleRate*.33), .8, soft ? -8.6 : -7.5);
-      } else if (tone === 'focus') {
-        this.peak(this.low, 210, .78, -3.6);
-        this.peak(this.high, 1850, .8, 2.4);
-      } else if (tone === 'warm') {
-        this.peak(this.low, 200, .9, 1.8);
-        this.peak(this.high, 3800, .8, -1.1);
-      } else if (tone === 'clear') {
-        this.peak(this.low, 300, .8, -1.6);
-        this.peak(this.high, 2800, .85, 2);
+        // Shape after the shift. Do not lift background noise between words.
+        this.peak(this.low, high ? 240 : 155, .82, high ? -3.2 : 3.4);
+        this.peak(this.high, high ? 2460 : 3300, .88, high ? 3 : -1.8);
+        this.peak(this.ess, Math.min(high ? 6900 : 5350, sampleRate*.33), .98, high ? -9 : -7.5);
       }
+      this.pitch?.reset(high);
       if (this.ess) this.ess.z1 = this.ess.z2 = 0;
       this.dynamics?.reset();
     }
@@ -265,12 +255,13 @@ if (typeof registerProcessor === 'function') {
       return x + correction;
     }
 
-    sample(x, gain = 1) {
-      if (!this.active) return x;
-      if (this.shift) return this.pitch.sample(x);
+    shape(x, gain) {
       const colour = this.apply(this.high, this.apply(this.low, x));
-      if (this.studio) return this.dynamics.sample(x, colour, this.apply(this.ess, x) - x, gain);
-      return colour;
+      return this.dynamics.sample(x, colour, this.apply(this.ess, x) - x, gain);
+    }
+
+    sample(x, gain = 1) {
+      return this.active ? this.shape(this.pitch.sample(x), gain) : x;
     }
   }
 
@@ -481,6 +472,35 @@ if (typeof registerProcessor === 'function') {
     [-1.29919,1.5174,-0.11475,-1.05181,0.72464,-1.93053,0.65445,0.82658,-0.47834],
   ];
 
+  // Synthetic speech and impacts. See tools/train-transients.py.
+  const transientWeights = [
+    [-0.31915,0.21992,1.25008,-0.16038,1.69641,-0.1901,0.47914,0.4156,-0.06744,0.13896,0.01732,-0.04586,-0.05008,0.85115,0.03574,-0.27019,-0.21622,0.17396,-0.13909,-0.14846,-0.30385,0.11391],
+    [0.84474,-0.07725,-0.05408,0.17085,-0.51578,-0.0473,-0.02175,0.09124,0.30895,0.04652,-0.14443,-0.15716,0.44464,0.59296,-0.60469,0.29665,-0.26465,-0.57881,-0.24273,0.50374,1.9503,0.29203],
+    [0.01097,-0.25732,1.09167,-0.80443,0.80731,-0.44939,0.5562,0.1642,-0.04364,0.09931,0.02851,0.02604,0.55094,-0.33211,0.26015,-0.45119,0.39073,-0.16678,-0.08595,-0.29025,0.98055,0.73452],
+    [0.76919,0.22929,-0.3521,0.99005,-0.22551,0.10983,-0.00577,-0.10104,0.18615,-0.00199,0.00625,-0.07799,0.21301,0.10511,1.67078,-0.28641,0.20212,-0.06297,0.03208,0.69157,-0.76033,-0.23162],
+    [-0.08779,0.29091,-0.4454,0.23118,0.27828,-0.34268,0.06052,-0.18962,0.53521,-0.07596,-0.05784,-0.10451,1.47116,0.13639,0.91761,0.22731,-0.14304,-0.42265,-0.16317,-0.004,-0.58071,-0.06852],
+    [-0.01382,0.12237,0.71862,-0.17144,0.40042,0.2297,-0.37197,-0.14889,-1.27084,-0.91457,0.09609,0.33149,-0.65768,0.28797,0.15452,0.39923,-0.37253,-0.03955,-0.13186,0.45025,-0.19502,0.0594],
+    [0.74006,0.32282,-0.04747,0.03616,0.21906,-0.09262,-0.08573,-0.10529,-0.48197,-0.35689,-0.0435,0.06037,0.37621,-0.3649,-0.42911,-1.35168,-1.01272,-0.37457,-0.71661,-0.93029,1.93745,0.15686],
+    [0.03827,-0.07853,0.2378,-0.02204,1.53739,0.11476,0.44898,0.33148,0.15452,-0.038,-0.05077,-0.05103,-0.47962,-0.18617,0.01881,0.65256,-0.11529,0.02716,-0.08973,0.49441,-1.28298,-0.42272],
+    [0.17806,0.53816,0.01741,-0.59584,-0.08594,-0.213,-0.11125,0.07076,-1.23851,-0.62938,0.0398,0.05002,-0.31931,0.03938,0.00238,0.51254,-0.58608,-0.0188,-0.32089,0.00752,0.28531,0.13124],
+    [0.37779,0.18245,-0.22096,0.28268,0.19904,-0.10687,-0.0747,-0.06723,-0.96555,-0.72031,0.10808,0.07084,-0.29482,-0.23008,-0.21937,0.49936,-0.42025,0.06767,-0.1933,0.25575,-0.03952,-0.04443],
+    [-0.04903,0.06032,0.18049,-0.35886,0.66076,-0.12787,-0.26368,-0.2541,-0.0731,-0.50984,0.0641,0.0222,0.89443,0.62268,0.11294,2.3556,-0.27334,0.06219,0.45655,0.69544,-0.88938,0.45402],
+    [0.49908,-0.58304,0.59461,-0.40887,0.06071,0.12447,-0.1949,0.08269,-0.54983,-0.42955,-0.0216,0.14419,0.30244,0.28252,0.68287,0.00886,-0.57851,-0.07819,-0.05205,-0.95676,0.36832,0.3798],
+    [0.14438,0.16931,-0.2019,-0.2436,0.3502,-0.26994,-0.22349,-0.22365,0.01912,-0.27889,0.07226,0.00193,0.23695,0.18461,0.62201,-0.14267,-0.31366,0.36223,-0.38209,0.74403,-0.99907,-0.99712],
+    [0.15876,0.23537,0.02647,-0.01437,0.15513,-0.03414,-0.06504,-0.01912,-0.08376,-0.12476,-0.02251,0.02532,-0.01442,-0.08383,-0.2066,-2.23584,-0.00978,-0.11005,0.33262,-0.04814,-0.61929,-0.40505],
+    [-0.23437,0.0878,0.16715,0.0666,0.17168,0.01755,-0.03459,-0.00669,-0.0554,0.04061,0.00818,0.00681,-4.49734,-0.19612,0.37616,-0.01548,0.05848,0.15565,0.31211,-0.34206,2.39983,0.24985],
+    [0.77365,0.6255,1.03004,0.47445,0.68795,-0.36477,0.21954,0.34072,0.07055,0.00701,-0.08027,-0.29392,0.1439,0.39253,0.59662,-0.06429,0.06587,0.25001,-0.48516,0.61462,-0.19247,0.41056],
+    [1.17787,-0.66598,-0.5364,0.94436,-0.4601,-0.35053,0.70463,-0.57806,-0.50906,-0.31463,0.84522,0.56291,-0.0423,-0.58242,-0.98428,-0.07405,0.64362],
+    [-0.8096,0.50459,0.50422,0.0267,0.33075,0.66939,-0.82323,0.74806,0.4464,-0.15104,-0.24152,0.12962,0.46762,-0.00206,1.00264,0.01154,-0.61359],
+    [-0.69228,0.45346,0.64911,-0.36264,0.44097,0.62177,-0.13123,0.46287,0.49502,0.30844,-0.1929,-0.24289,0.17553,0.34588,1.44501,0.06121,-0.14336],
+    [-0.07964,-0.17554,-0.19507,0.06633,-0.14002,-0.14535,-0.05951,0.20271,-0.2295,-0.16915,-0.14468,-0.06495,-0.06531,0.01066,-0.09354,-0.30751,-0.06347],
+    [-0.64517,0.51926,0.61466,-0.80856,1.1861,0.41957,-0.74631,-0.31582,0.30204,0.29049,-0.06322,-0.62996,0.86712,0.55344,0.04012,0.44871,-0.61746],
+    [-0.69608,0.62912,0.41678,-0.27886,0.70614,0.84452,-0.32879,0.65619,0.16879,0.12262,-0.24338,-0.2108,0.25209,0.59478,1.43752,-0.01099,-0.31173],
+    [-0.66956,-1.37293,-0.38208,0.37319,0.65527,0.63364,-0.1598,0.78419,0.62927,-0.39462,-0.11479,-3.31435,-1.29907,0.08862,0.70981,0.719,-1.44366],
+    [-0.55776,-0.11016,0.06803,-0.9168,0.30577,0.7873,-0.37707,0.74723,-0.66486,0.48637,0.47306,-0.27727,0.75785,1.19102,-0.56032,0.95977,-0.61415],
+    [1.16716,-1.3015,-0.23998,-0.06487,-1.14406,-0.54242,-1.27826,-0.79274,0.53022],
+  ];
+
   // Local 26→16→8→1 detector, generated by tools/train-switches.py.
   const switchWeights = [
     [-0.04891,-0.28506,-0.03496,-0.09529,0.23901,0.02832,-0.20083,-0.3586,-0.00114,-0.06747,-0.10115,0.03988,-0.10911,0.06548,0.40335,-0.09731,0.09635,-0.24269,0.03368,-0.04007,-0.0057,0.25238,-0.00509,0.12698,0.16031,1.1434,0.06755],
@@ -553,6 +573,7 @@ if (typeof registerProcessor === 'function') {
       this.decay = Math.exp(-this.hop/.16);
       this.x = new Float32Array(16);
       this.envelope = new Float32Array(26);
+      this.transient = new Float32Array(21);
       this.context = new Float32Array(24);
       this.bands = new Float64Array(18);
       this.hidden = new Float32Array(16);
@@ -563,6 +584,7 @@ if (typeof registerProcessor === 'function') {
     reset() {
       this.profile.fill(0);
       this.contour.fill(0);
+      this.transient.fill(0);
       this.level = this.low = this.mid = this.count = 0;
       this.keys = this.thump = this.voice = this.stable = 0;
       this.last = this.match = this.lastKnock = -Infinity;
@@ -705,9 +727,103 @@ if (typeof registerProcessor === 'function') {
       const confidence = this.presence(net);
       const pause = this.pauseGain(confidence,net.sibilant);
       this.mask(net,confidence);
+      this.transients(net, pause === 1 && !this.rattle);
       // Apply once, after harmonic recovery, including the early return
       // when no per-bin work is needed. The existing sine windows crossfade.
       if (pause < 1) for (let i=0; i<net.result.length; i++) net.result[i] *= pause;
+    }
+
+    // The switch model locates a hit. This mask also works on soft clicks
+    // under a vowel, before a keyboard profile has had a chance to form.
+    transients(net,recover) {
+      const {bands:b,step,scale,transient:x} = this;
+      const {current,previous,future,coherence,result} = net;
+      const low = b[6]+b[7]+b[8], mid = b[9], top = b[10], air = b[11];
+      const spike = mid > 2.2*Math.min(b[3],b[15]) || top > 2.2*Math.min(b[4],b[16]) ||
+        air > 2.2*Math.min(b[5],b[17]);
+      const age = net.strikeAge / sampleRate;
+      const active = age > 0 && age < .072;
+      const hit = this.snap || this.impulse || active;
+      if (mid+top+air < 1e-8 || !(hit || (spike && b[3]+b[15]>1e-8))) return;
+      // A narrow, tonal onset without an impact is the next syllable.
+      if (!hit && this.context[22]>.3 && mid>12*low && top+air<.01*mid) return;
+      // A fricative concentrates its energy above 2.45 kHz, then rolls
+      // off. Preserve that envelope even directly after a broad key hit.
+      const fricative = this.upper>.70*mid && mid>.55*top && mid>3*air;
+      const strength = active && !fricative ? Math.min(1,age/.008, (.072-age)/.044) : 0;
+      const wide = active && net.wideStrike;
+      const breath = top>Math.max(.0000006,mid*.09) &&
+        (b[4]>b[3]*.21 || b[16]>b[15]*.21) && Math.max(b[4],b[16])>top*.20;
+      const typed = this.count>=3 && this.keys && mid>Math.max(.000008,low*.043) &&
+        mid>1.3*top && this.mid>0 && hit;
+      const profile = typed ? mid/(scale*this.mid+1e-12) : 0;
+      const underHiss = breath && low<.12*top && mid>.16*top && mid>1.7*Math.min(b[3],b[15]) &&
+        Math.min(b[4],b[16])>.34*top && (hit || age<.16);
+      // Twelve shared features and nine per three adjacent bins. Reuse
+      // the existing half-overlapping spectra, phase and work buffers.
+      x[0] = ratio(low,b[0]+b[1]+b[2]);
+      x[1] = ratio(low,b[12]+b[13]+b[14]);
+      for (let k=0; k<3; k++) {
+        x[2+2*k] = ratio(b[9+k],b[3+k]);
+        x[3+2*k] = ratio(b[9+k],b[15+k]);
+      }
+      x[8] = ratio(mid,low);
+      x[9] = ratio(top,mid);
+      x[10] = ratio(air,top);
+      x[11] = ratio(top+air,.0001);
+      for (let i=4; i<current.length-3 && i*step<15000; i+=3) {
+        const left = current[i-1], here = current[i], right = current[i+1];
+        const q = left+here+right;
+        if (q*scale < 1e-10) continue;
+        const p = previous[i-1]+previous[i]+previous[i+1];
+        const r = future[i-1]+future[i]+future[i+1];
+        x[12] = i*step/8000;
+        x[13] = ratio(q,p);
+        x[14] = ratio(q,r);
+        x[15] = ratio(q,current[i-3]+current[i-2]+current[i+2]+current[i+3]);
+        x[16] = ratio(q*scale,mid);
+        x[17] = ratio(q*scale,top+air);
+        x[18] = (coherence[i-1]*left+coherence[i]*here+coherence[i+1]*right)/(q+1e-10);
+        x[19] = Math.max(left,here,right)/(q+1e-10);
+        x[20] = (Math.min(previous[i-1],future[i-1])+Math.min(previous[i],future[i])+
+          Math.min(previous[i+1],future[i+1]))/(q+p+r+1e-10);
+        const risk = net.predict(x,this.hidden,this.output,transientWeights);
+        const hz = i*step;
+        const depth = fricative ? 0 : Math.max(0,(risk-.55)/.45);
+        // A wide attack may have been smoothed in the time domain already.
+        // Keep following its decay, protecting steady parts of the voice.
+        let tail = 0;
+        if (wide && hz>1300) tail = strength*(hz>2000 ? .97 : .65);
+        else if (hz>=1800 && !(breath && (hz>3100 || air<top*.002)))
+          tail = strength*Math.min(1,risk*2+.1)*(hz>2300 ? .97 : .53);
+        const sustain = Math.min(p,r)/(q+1e-10);
+        for (let j=i-1; j<=i+1; j++) {
+          const shield = Math.max(0,coherence[j]);
+          const stable = Math.min(1,1.55*Math.min(previous[j],future[j])/(current[j]+1e-10));
+          result[j] = Math.min(result[j],1-depth*(1-shield*shield))*(1-tail*(1-stable)*(1-shield));
+          if (underHiss && hz>560 && hz<3480) {
+            result[j] *= 1-.97*Math.max(0,1-.48*sustain)*(1-shield*stable);
+          }
+          if (typed && hz>=950 && hz<7200) {
+            const expected = this.profile[j]*profile;
+            const share = expected/(expected+current[j]+1e-10);
+            const mechanical = Math.min(1,(.28+share)*(1.14+.44*this.snap+.48*risk));
+            result[j] *= 1-.95*mechanical*(1-shield*stable);
+          }
+          // Only recover stable harmonics and consonants. Never reopen
+          // a pause or a bin closed by the preceding keyboard mask.
+          if (!recover || result[j]<.012) continue;
+          if (this.keys && (this.voice || this.stable>.02) && !this.thump && !this.clang && hz<2300 &&
+              risk<.42 && sustain>.29 && shield>.34 && stable>.46) {
+            const prior = this.profile[j]*(hz>1000 ? 1.1 : .4)+1e-9/scale;
+            const above = Math.min(1,current[j]/prior);
+            result[j] = Math.max(result[j],above*(1-.65*risk)*Math.min(1,shield*2));
+          }
+          if ((!wide || fricative) && breath && hz>3500 && hz<8500 && risk<.38 && sustain>.42 && low<top*12 && !this.thump) {
+            result[j] = Math.max(result[j],.96*(1-risk*.56));
+          }
+        }
+      }
     }
 
     mask(net,confidence) {
@@ -1075,7 +1191,7 @@ if (typeof registerProcessor === 'function') {
       this.previous = new Float32Array(bins);
       this.future = new Float32Array(bins);
       // Three half-overlapping spectra, no extra FFT or audio buffering.
-      const count = Math.min(bins, Math.ceil(8000*size/sampleRate)+2);
+      const count = Math.min(bins, Math.ceil(15000*size/sampleRate)+2);
       this.prevRe = new Float32Array(count);
       this.prevIm = new Float32Array(count);
       this.nextRe = new Float32Array(size);
@@ -1134,6 +1250,7 @@ if (typeof registerProcessor === 'function') {
       this.mask.fill(1);
       this.support = this.strong = this.body = this.sibilant = 0;
       this.strikeAge = Infinity;
+      this.wideStrike = false;
       this.underVoice = false;
       this.keyInput.fill(0);
       this.keyA.fill(0);
@@ -1928,7 +2045,12 @@ if (typeof registerProcessor === 'function') {
         for (let j=start-4*fade; j<start; j++) {
           prior += (delay[(j+size)%size]-delay[(j+size-1)%size])**2;
         }
-        floor = .87*(2*reach+1)*Math.max(prior/(4*fade),high/(sampleRate/48000)**2,1e-12);
+        const before = prior/(4*fade), after = high/(sampleRate/48000)**2;
+        const unmasked = Math.max(before,after);
+        // A ringing key can still dominate the window after the attack.
+        // Prefer the preceding slope only within an established phrase.
+        const reference = this.filter.neural.desk.phrase ? Math.min(unmasked,before*1.35 + after*.048) : unmasked;
+        floor = .87*(2*reach+1)*Math.max(reference,1e-12);
       }
       for (let i=0; i<length; i++) {
         const j = start+i;
@@ -1960,6 +2082,8 @@ if (typeof registerProcessor === 'function') {
       if (this.filter.neural) {
         const fft = this.filter;
         fft.neural.strikeAge = duration - size + fft.size - fft.position % (fft.size/2);
+        fft.neural.wideStrike = this.burst > .10*this.strike && this.burst > 15*this.beforeClick &&
+          this.burst > high*9 && high > 1.8*this.beforeClick;
       }
       // The faint, periodic decay of a previous key can still correlate
       // strongly below −70 dBFS. Don't reconstruct a vowel from that tail.
@@ -2463,7 +2587,7 @@ const stopTracks = stream => stream?.getTracks().forEach(track => {
 function normalize(current, patch) {
   const next = {...current};
   if (['voice','ptt'].includes(patch?.mode)) next.mode = patch.mode;
-  if (['natural','studio','broadcast','soft','focus','warm','clear','lower','higher'].includes(patch?.tone)) next.tone = patch.tone;
+  if (['natural','lower','higher'].includes(patch?.tone)) next.tone = patch.tone;
   for (const [k,min,max] of [['threshold',-70,-15], ['gain',0,200]]) {
     if (Number.isFinite(patch?.[k])) next[k] = Math.min(max, Math.max(min, Math.round(patch[k])));
   }

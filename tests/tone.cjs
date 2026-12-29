@@ -17,30 +17,15 @@ function render(m,source) {
   return result
 }
 
-function response(m,quiet) {
-  render(m,quiet) // Дать штатному регулятору громкости выйти на единицу.
-  const pulse=quiet.slice()
-  pulse[0]=.25
-  const h=render(m,pulse)
-  assert.ok(h[0]>.2 && h.at(-1)===0,'Нет задержанного старта и незатухающего хвоста')
-  return hz=>{
-    let re=0, im=0
-    for(let i=0;i<h.length;i++) {
-      const angle=2*Math.PI*hz*i/sampleRate
-      re+=h[i]*Math.cos(angle)
-      im+=h[i]*Math.sin(angle)
-    }
-    return 20*Math.log10(Math.hypot(re,im)/pulse[0])
-  }
-}
-
 function shifted(tone) {
-  const rate=sampleRate, ratio=2**(tone==='higher' ? .25 : -.25)
+  const rate=sampleRate, ratio=2**((tone==='higher' ? 4 : -4)/12)
   const m=mic(tone)
+  // Check pitch alignment independently of the following EQ and compression.
+  const shift=input=>input.map(x=>m.tone.pitch.sample(x))
   const block=new Float32Array(128*Math.ceil(rate*.65/128))
   for(const hz of [87,223,348]) {
     const goal=hz*ratio
-    const voice=render(m,block.map((_,i)=>.24*Math.sin(i*2*Math.PI*hz/rate)))
+    const voice=shift(block.map((_,i)=>.24*Math.sin(i*2*Math.PI*hz/rate)))
     let first=0,last=0,cycles=0,step=0,jitter=0
     for(let i=Math.round(rate*.07);i<voice.length;i++) {
       const a=voice[i-1], b=voice[i]
@@ -53,12 +38,12 @@ function shifted(tone) {
       } else first=at
       last=at
     }
-    assert.ok(Math.abs(cycles*rate/(last-first)-goal)<.1,'Сдвиг на три полутона')
+    assert.ok(Math.abs(cycles*rate/(last-first)-goal)<.1,'Сдвиг на четыре полутона')
     assert.ok(jitter<.003,'Дрожание между соседними периодами')
     assert.ok(step<1.04*.24*2*Math.PI*goal/rate,'Щелчок на стыке периодов')
   }
   // Меняющаяся основная частота вместе с обертонами.
-  const sweep=render(m,block.map((_,i)=>{
+  const sweep=shift(block.map((_,i)=>{
     const t=i/rate, phase=2*Math.PI*(110*t+60*t*t)
     return .25*Math.sin(phase)+.1*Math.sin(2*phase)+.05*Math.sin(3*phase)
   }))
@@ -74,7 +59,7 @@ function shifted(tone) {
   // После паузы одиночные согласные нельзя повторять или терять.
   const step=Math.round(.1*rate), clicks=block.slice()
   for(let i=step;i<clicks.length;i+=step) clicks[i]=.5
-  const result=render(m,clicks)
+  const result=shift(clicks)
   for(let i=step;i<clicks.length;i+=step) {
     const segment=result.subarray(i,i+step)
     const start=segment.findIndex(x=>Math.abs(x)>.1)
@@ -98,64 +83,55 @@ function shifted(tone) {
   assert.equal(m.tone.sample(-.123456),-.123456)
 }
 
-function studio(quiet,tone='studio') {
-  const sine=(hz,amp)=>Float32Array.from(quiet,(_,i)=>amp*Math.sin(i*2*Math.PI*hz/sampleRate))
-  const start=quiet.length-sampleRate/20
-  function level(samples,hz) {
-    let re=0, im=0
-    for(let i=start;i<samples.length;i++) {
-      const phase=i*2*Math.PI*hz/sampleRate
-      re+=samples[i]*Math.cos(phase)
-      im+=samples[i]*Math.sin(phase)
-    }
-    return Math.hypot(re,im)*40/sampleRate
+function shape(tone) {
+  const m=mic(tone), rate=sampleRate
+  const silence=new Float32Array(Math.ceil(.3*rate/128)*128)
+  const sine=(hz,amp)=>silence.map((_,i)=>amp*Math.sin(2*Math.PI*hz*i/rate))
+  function rms(samples) {
+    const tail=samples.subarray(-Math.round(.1*rate))
+    return Math.sqrt(tail.reduce((sum,x)=>sum+x*x,0)/tail.length)
   }
   function change(hz,amp,gain=1) {
-    const m=new Mic({processorOptions:{...settings,tone,gain,gainDb:20*Math.log10(gain)}})
-    const output=render(m,sine(hz,amp))
-    return 20*Math.log10(level(output,hz)/(amp*gain))
+    const t=mic(tone).tone, signal=sine(hz,amp)
+    return 20*Math.log10(rms(signal.map(x=>t.shape(x,gain)))/rms(signal))
   }
-  const room=sine(2600,.004)
-  assert.deepEqual(render(mic(tone),room),render(mic(),room),'Студия не должна поднимать тихий фон')
-  const body=change(185,.08), presence=change(2600,.08), loud=change(900,.70)
-  if (tone==='broadcast') assert.ok(body>1.8 && presence>1.8,'Эфир должен подчеркнуть бас и разборчивость')
-  else if (tone==='soft') assert.ok(body>.5 && presence < -1.4,'Мягкий голос должен ослабить резонанс')
-  else assert.ok(body>.5 && body<1.2 && presence>1 && presence<1.6,'Умеренный акцент на голосе')
-  assert.ok(loud < -6 && loud > -9,'Компрессия громкого голоса')
-  assert.ok(Math.abs(change(900,.35,2)-loud)<.05,'Компрессор должен учитывать усиление')
-
-  // Резкий свист и основная частота звучат одновременно. Смягчить нужно
-  // только верх, не приглушая всю фразу вместе с согласной.
-  const high=Math.min(6200,sampleRate*.33)
-  const vowel=sine(200,.06), hiss=sine(high,.135)
-  const mixed=render(mic(tone),vowel.map((x,i)=>x+hiss[i]))
-  const top=20*Math.log10(level(mixed,high)/.135)
-  assert.ok(top < (tone==='soft' ? -4 : -2.5) && top > (tone==='soft' ? -10 : -7.5),'Умеренное подавление резких согласных')
-  assert.ok(Math.abs(20*Math.log10(level(mixed,200)/.06))<1,'Сохранить основную частоту')
-
-  const m=mic(tone), pulse=quiet.slice()
-  pulse[0]=.5
-  assert.ok(render(m,pulse)[0]>0,'Без дополнительного буфера')
+  const high=tone==='higher'
+  const body=change(high?240:155,.08), presence=change(high?2460:3300,.08)
+  const loud=change(900,.70)
+  assert.ok(high ? body<-2.9 && presence>2.65 : body>3 && presence<-1.5,'Разный характер тембра')
+  assert.ok(loud<-5 && loud>-10,'Ограничение громкого голоса')
+  assert.ok(Math.abs(change(900,.35,2)-loud)<.05,'Компрессор учитывает усиление')
+  assert.ok(Math.abs(change(2600,.004))<.001,'Не поднимать тихий фон')
+  const hiss=Math.min(high?6900:5350,rate*.33)
+  assert.ok(change(hiss,.135)<-3,'Смягчение свистящих')
+  const voice=sine(220,.18), out=render(m,voice)
+  let start=0, end, periods=0
+  for(let i=Math.ceil(rate*.1); i<out.length; i++) {
+    if(out[i-1]<0 && out[i]>=0) {
+      if (start) periods++
+      else start=i
+      end=i
+    }
+  }
+  const pitch=rate*periods/(end-start)
+  assert.ok(Math.abs(pitch-220*2**((high?4:-4)/12))<.4,'Высота на выходе микрофона')
   const shout=sine(900,1)
   assert.ok(render(m,shout).every(x=>Math.abs(x)<=.901))
   m.port.onmessage({data:{...settings,tone,enabled:false}})
   assert.ok(render(m,shout).every(x=>x===0))
   m.port.onmessage({data:{...settings,tone}})
-  assert.deepEqual(render(m,vowel),render(mic(tone),vowel),'Сброс компрессии и фильтров после мута')
+  assert.deepEqual(render(m,voice),render(mic(tone),voice),'Сброс компрессии и фильтров после мута')
   m.port.onmessage({data:{...settings,tone:'natural',reset:false}})
-  assert.deepEqual(render(m,vowel),vowel,'После отключения нет окраски и хвоста')
+  assert.deepEqual(render(m,voice),voice,'После отключения нет окраски и хвоста')
 }
 
 for(const rate of [16000,44100,48000,96000,192000]) {
   globalThis.sampleRate=rate
-  shifted('lower')
-  shifted('higher')
+  for(const tone of ['lower','higher']) {
+    shifted(tone)
+    shape(tone)
+  }
   const quiet=new Float32Array(128*Math.ceil(rate/1280))
-  studio(quiet)
-  studio(quiet,'broadcast')
-  studio(quiet,'soft')
-  const focus=response(mic('focus'),quiet)
-  assert.ok(focus(210)<-3 && focus(1850)>2 && focus(1850)<2.6)
   const speech=Float32Array.from(quiet,(_,i)=>.18*Math.sin(i*2*Math.PI*220/rate)+.05*Math.cos(i*2*Math.PI*2700/rate))
   const natural=mic('natural'), legacy=mic()
   assert.deepEqual(render(natural,speech),render(legacy,speech))
@@ -164,33 +140,9 @@ for(const rate of [16000,44100,48000,96000,192000]) {
     natural.tone.reset(mode)
     for(const x of [-1,-.123456789,-0,0,.001,1]) assert.equal(natural.tone.sample(x),x)
   }
-  const warm=mic('warm'), clear=mic('clear')
-  const bass=response(warm,quiet), presence=response(clear,quiet)
-  assert.ok(Math.abs(bass(200)-1.8)<.1 && Math.abs(bass(3800)+1.1)<.1)
-  assert.ok(Math.abs(presence(300)+1.6)<.1 && Math.abs(presence(2800)-2)<.1)
-  for(const gain of [bass,presence]) {
-    assert.ok(Math.abs(gain(50))<.2 && Math.abs(gain(1000))<.3 && Math.abs(gain(8000))<.45)
-    for(let hz=20;hz<rate/2;hz*=1.15) assert.ok(Math.abs(gain(hz))<2.1)
-  }
-  for(const m of [warm,clear]) {
-    const voice=render(m,Float32Array.from(quiet,(_,i)=>.2*Math.sin(i*2*Math.PI*220/rate)))
-    const crossings=[]
-    for(let i=Math.ceil(rate*.02);i<voice.length;i++) {
-      if(voice[i-1]<0 && voice[i]>=0) crossings.push(i)
-    }
-    const pitch=rate*(crossings.length-1)/(crossings.at(-1)-crossings[0])
-    assert.ok(Math.abs(pitch-220)<.3,'Высота контрольного тона изменилась')
-    const loud=Float32Array.from(quiet,(_,i)=>Math.sin(i*2*Math.PI*(m===warm?200:2800)/rate))
-    assert.ok(render(m,loud).every(x=>Math.abs(x)<=.901),'Тембр должен учитываться ограничителем')
-    m.port.onmessage({data:{...settings,tone:m.params.tone}})
-    assert.ok(render(m,quiet).every(x=>x===0),'После сброса остался предыдущий звук')
-    render(m,speech)
-    m.port.onmessage({data:{...settings,reset:false,tone:m===warm?'clear':'warm'}})
-    assert.ok(render(m,quiet).every(x=>x===0),'После смены тембра остался предыдущий звук')
-  }
   // The model must preserve manual gating and release its spectral history
   // on mute. Quiet input after re-enabling must not replay old words.
-  const options={...settings,noise:true,neural:true,tone:'clear'}
+  const options={...settings,noise:true,neural:true,tone:'natural'}
   if(rate>=32000) {
     // The first click after silence must reach the short mask even when
     // there is no ambient estimate or personal keyboard profile yet.
@@ -283,8 +235,7 @@ for(const rate of [16000,44100,48000,96000,192000]) {
   assert.equal(radio.params.enabled,false)
   radio.port.onmessage({data:{...options,native:true,reset:false}})
   assert.ok(render(radio,quiet).every(x=>x===0),'После тайм-аута рации прозвучал старый звук')
-  console.log(rate+' Гц, дБ: тёплый',bass(200).toFixed(2),bass(3800).toFixed(2),
-    'чёткий',presence(300).toFixed(2),presence(2800).toFixed(2))
+  console.log(rate+' Гц, контрольный тон 220 Гц, отклонение обоих пресетов от ±4 полутонов <0,4 Гц')
 }
 
 // Первые нажатия звучат отдельно. Затем клавиши и их отпускания

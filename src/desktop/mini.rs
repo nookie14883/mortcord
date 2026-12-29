@@ -1,25 +1,47 @@
-//! Pin the existing player and WebView. Never open a second media session.
+//! One player and WebView across regular, pinned and borderless modes.
 use super::*;
 use windows_sys::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum Mode {
+    Normal,
+    Mini,
+    Full,
+}
+
+#[derive(Clone, Copy)]
+struct Saved {
+    placement: WINDOWPLACEMENT,
+    frame: u32,
+    mode: Mode,
+}
+
 thread_local! {
-    static SAVED: Cell<Option<WINDOWPLACEMENT>> = const { Cell::new(None) };
+    static SAVED: Cell<Option<Saved>> = const { Cell::new(None) };
 }
 
 pub(super) fn active() -> bool {
     SAVED.get().is_some()
 }
 
-pub(super) fn request(pin: bool) {
+fn mode() -> Mode {
+    SAVED.get().map_or(Mode::Normal, |s| s.mode)
+}
+
+pub(super) fn request(next: Mode) {
     let hwnd = window();
-    if !hwnd.is_null() && pin != active() {
-        if !pin {
+    if !hwnd.is_null() && next != mode() {
+        if active() {
             restore(hwnd);
-        } else if call_active() && unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 } {
-            pin_window(hwnd);
+        }
+        if next != Mode::Normal
+            && call_active()
+            && unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 }
+        {
+            place(hwnd, next);
         }
     }
-    webview::viewer_mode(active());
+    webview::viewer_mode(mode());
 }
 
 fn bounds(work: RECT, dpi: u32) -> RECT {
@@ -44,27 +66,72 @@ fn bounds(work: RECT, dpi: u32) -> RECT {
     }
 }
 
-fn pin_window(hwnd: HWND) {
+fn monitor_info(hwnd: HWND) -> Option<MONITORINFO> {
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    (unsafe { GetMonitorInfoW(monitor, &mut info) } != 0).then_some(info)
+}
+
+fn cover(hwnd: HWND, area: RECT) -> bool {
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            null_mut(),
+            area.left,
+            area.top,
+            area.right - area.left,
+            area.bottom - area.top,
+            SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE,
+        ) != 0
+    }
+}
+
+pub(super) fn refit(hwnd: HWND) -> bool {
+    if mode() != Mode::Full {
+        return false;
+    }
+    if !monitor_info(hwnd).is_some_and(|info| cover(hwnd, info.rcMonitor)) {
+        request(Mode::Normal);
+    }
+    true
+}
+
+fn place(hwnd: HWND, next: Mode) {
     unsafe {
         let mut original = WINDOWPLACEMENT {
             length: size_of::<WINDOWPLACEMENT>() as u32,
             ..Default::default()
         };
-        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
+        let Some(info) = monitor_info(hwnd) else {
+            return;
         };
-        if GetWindowPlacement(hwnd, &mut original) == 0 || GetMonitorInfoW(monitor, &mut info) == 0
-        {
+        if GetWindowPlacement(hwnd, &mut original) == 0 {
             return;
         }
-        let area = bounds(info.rcWork, GetDpiForWindow(hwnd));
         // WM_GETMINMAXINFO fires synchronously during the resize.
-        SAVED.set(Some(original));
+        let frame = GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_OVERLAPPEDWINDOW;
+        SAVED.set(Some(Saved {
+            placement: original,
+            frame,
+            mode: next,
+        }));
         if IsZoomed(hwnd) != 0 {
             ShowWindow(hwnd, SW_RESTORE);
         }
+        if next == Mode::Full {
+            let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+            SetWindowLongW(hwnd, GWL_STYLE, (style & !WS_OVERLAPPEDWINDOW) as i32);
+            if GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_OVERLAPPEDWINDOW != 0
+                || !cover(hwnd, info.rcMonitor)
+            {
+                restore(hwnd);
+            }
+            return;
+        }
+        let area = bounds(info.rcWork, GetDpiForWindow(hwnd));
         let placed = SetWindowPos(
             hwnd,
             HWND_TOPMOST,
@@ -95,19 +162,19 @@ fn pin_window(hwnd: HWND) {
 }
 
 fn restore(hwnd: HWND) {
-    let Some(mut original) = SAVED.take() else {
+    let Some(saved) = SAVED.take() else {
         return;
     };
+    let mut original = saved.placement;
     unsafe {
-        SetWindowPos(
-            hwnd,
-            HWND_NOTOPMOST,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        );
+        let mut flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        if saved.mode == Mode::Full {
+            // Keep current visibility, minimization and other unrelated style bits.
+            let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+            SetWindowLongW(hwnd, GWL_STYLE, (style | saved.frame) as i32);
+            flags |= SWP_NOZORDER | SWP_FRAMECHANGED;
+        }
+        SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
         // A remote stop must not take focus from a game or reopen a hidden client.
         let maximized = original.showCmd == SW_SHOWMAXIMIZED as u32;
         if IsWindowVisible(hwnd) == 0 {
@@ -183,7 +250,7 @@ mod tests {
             // Windows can temporarily decline the z-order change for a hidden
             // test window. Each declined request must roll back completely.
             for attempt in 0..5 {
-                pin_window(hwnd);
+                place(hwnd, Mode::Mini);
                 if active() {
                     break;
                 }
@@ -201,6 +268,25 @@ mod tests {
             assert!(!active() && !topmost());
             assert_eq!(rect(), before);
             assert_eq!(IsWindowVisible(hwnd), 0);
+            let screen = monitor_info(hwnd).unwrap().rcMonitor;
+            let style = GetWindowLongW(hwnd, GWL_STYLE);
+            for _ in 0..3 {
+                place(hwnd, Mode::Full);
+                assert!(mode() == Mode::Full && !topmost());
+                assert_eq!(
+                    GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_OVERLAPPEDWINDOW,
+                    0
+                );
+                assert!(refit(hwnd));
+                assert_eq!(
+                    rect(),
+                    (screen.left, screen.top, screen.right, screen.bottom)
+                );
+                restore(hwnd);
+                assert_eq!(GetWindowLongW(hwnd, GWL_STYLE), style);
+                assert_eq!(rect(), before);
+                assert!(!active() && !topmost());
+            }
             DestroyWindow(hwnd);
         }
     }

@@ -533,19 +533,9 @@ export function audioControls(voice,dialog,modal,notify) {
         ${toggle('Echo','Подавление эха')}
         <label class="mic-tone">Звучание
           <select id="micTone">
-            <optgroup label="Обработка голоса">
-              <option value="natural" title="Без изменения тембра">Естественный</option>
-              <option value="studio" title="Ровнее громкость и мягче свистящие звуки">Студия</option>
-              <option value="broadcast" title="Больше глубины и ровная громкость">Эфир</option>
-              <option value="soft" title="Смягчает резкий голос и свистящие звуки">Мягкий</option>
-              <option value="focus" title="Меньше баса, отчётливее слова">Фокус</option>
-              <option value="warm" title="Больше низких частот">Тёплый</option>
-              <option value="clear" title="Подчёркивает согласные">Чёткий</option>
-            </optgroup>
-            <optgroup label="Высота голоса">
-              <option value="lower" title="На три полутона ниже">Ниже</option>
-              <option value="higher" title="На три полутона выше">Выше</option>
-            </optgroup>
+            <option value="natural" title="Сохраняет высоту и тембр голоса">Естественный</option>
+            <option value="lower" title="На четыре полутона ниже, с более плотным басом">Глубокий</option>
+            <option value="higher" title="На четыре полутона выше, с ярким звучанием">Высокий</option>
           </select>
         </label>
       </div>

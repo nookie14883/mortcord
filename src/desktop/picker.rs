@@ -59,19 +59,17 @@ impl Source {
         }
     }
 
-    pub(super) fn application(self) -> Option<Arc<loopback::Application>> {
+    pub(super) fn sound(self) -> Option<Arc<loopback::Source>> {
         match self {
             Self::Window { hwnd, pid } if owner(hwnd as _) == Some(pid) => {
-                loopback::Application::open(hwnd, pid)
+                loopback::Source::application(hwnd, pid)
+            }
+            Self::Display { monitor, .. } if display(monitor as _)? == self => {
+                loopback::Source::desktop()
             }
             _ => None,
         }
     }
-}
-
-pub(super) struct Selection {
-    pub video: Source,
-    pub audio: Option<Source>,
 }
 
 fn owner(hwnd: HWND) -> Option<u32> {
@@ -166,7 +164,6 @@ unsafe extern "system" fn add_monitor(handle: HMONITOR, _: HDC, _: *mut RECT, da
 enum Tab {
     Windows,
     Displays,
-    Sound(Source),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -178,7 +175,6 @@ enum Action {
     Next,
     Tile(usize),
     Cancel,
-    Silent,
     Confirm,
 }
 
@@ -248,20 +244,7 @@ impl Picker {
         self.visible().get(self.selection?).map(|e| e.source)
     }
 
-    fn select(&self, source: Source) -> Selection {
-        match self.tab {
-            Tab::Sound(display) => Selection {
-                video: display,
-                audio: Some(source),
-            },
-            _ => Selection {
-                video: source,
-                audio: self.sound.then_some(source),
-            },
-        }
-    }
-
-    fn action(&mut self, action: Action) -> Option<Option<Selection>> {
+    fn action(&mut self, action: Action) -> Option<Option<Source>> {
         match action {
             Action::Cancel => return Some(None),
             Action::Windows => self.load(Tab::Windows),
@@ -270,19 +253,7 @@ impl Picker {
             Action::Previous => self.set_page(self.page.saturating_sub(1)),
             Action::Next => self.set_page(self.page + 1),
             Action::Tile(i) if i < self.visible().len() => self.selection = Some(i),
-            Action::Silent => {
-                if let Tab::Sound(video) = self.tab {
-                    return Some(Some(Selection { video, audio: None }));
-                }
-            }
-            Action::Confirm => {
-                let source = self.chosen()?;
-                if self.sound && self.tab == Tab::Displays {
-                    self.load(Tab::Sound(source));
-                } else {
-                    return Some(Some(self.select(source)));
-                }
-            }
+            Action::Confirm => return Some(Some(self.chosen()?)),
             _ => {}
         }
         None

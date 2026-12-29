@@ -18,7 +18,8 @@ export function nativeScreen(settings) {
   const c=document.createElement('canvas'), ctx=c.getContext('2d')
   c.width=320;c.height=180
   const stream=c.captureStream(12), track=stream.getVideoTracks()[0]
-  track.audioApproved=settings.sound===true
+  track.audioUnavailable=!!window.noLoopback
+  track.audioApproved=settings.sound===true && !track.audioUnavailable
   const stop=track.stop.bind(track)
   let i=0
   const timer=setInterval(()=>{ctx.fillStyle='navy';ctx.fillRect(0,0,320,180)
@@ -167,15 +168,14 @@ async function scenario(browser,direct) {
   assert.equal(await a.evaluate(()=>relayTest.posts.length>0),!direct)
   stage=mode+' запуск'
   await call(a,'screen')
-  assert.equal(await a.isChecked('#shareAudio'),false)
+  assert.equal(await a.locator('#shareAudio,#screenOptions input[type=checkbox]').count(),0)
   const fps=direct?60:20
   await a.check('#screenOptions input[name=height][value="480"]')
   await a.check('#screenOptions input[name=fps][value="'+fps+'"]')
   await a.setViewportSize({width:400,height:570})
   assert.ok(await a.locator('#dialog').evaluate(el=>el.clientHeight>=el.scrollHeight && el.clientWidth>=el.scrollWidth),
-    'Выбор качества и звука должен помещаться в узком окне')
+    'Выбор качества должен помещаться в узком окне')
   await a.setViewportSize({width:1360,height:840})
-  await a.check('#shareAudio')
   await a.click('#screenStart')
   await a.waitForFunction(()=>window.sendingSound)
   const slider=b.locator('.video-tile:not(.video-self) .stream-volume input[type=range]').first()
@@ -183,6 +183,15 @@ async function scenario(browser,direct) {
   await slider.waitFor({state:'attached'})
   stage=mode+' звук 100%'
   const normal=await levels(b,true,true)
+  stage=mode+' смена источника с недоступным звуком и обратно'
+  const change=a.locator('#videos .video-self .video-switch')
+  for(const blocked of [true,false]) {
+    await change.evaluate((button,value)=>{window.noLoopback=value;button.click()},blocked)
+    await a.waitForFunction(value=>window.sendingSound===!value,blocked)
+    // Switching keeps the tile alive. Its controls follow the announced source.
+    await b.locator('.video-tile:not(.video-self) .stream-volume'+(blocked?'[hidden]':':not([hidden])')).first().waitFor({state:'attached'})
+    await levels(b,true,!blocked)
+  }
   await a.click('#videos .video-settings')
   assert.ok(await a.isChecked('#screenOptions input[name=height][value="480"]'))
   assert.ok(await a.isChecked('#screenOptions input[name=fps][value="'+fps+'"]'))
@@ -197,6 +206,18 @@ async function scenario(browser,direct) {
   const picture=b.locator('.video-focus .video-view')
   const fill=b.locator('.view-fill')
   await picture.press('KeyF')
+  assert.equal(await fill.getAttribute('aria-pressed'),'true')
+  assert.ok(await b.locator('#channels').isHidden())
+  assert.ok(await b.locator('.view-phone').isVisible())
+  if(process.argv.includes('--preview') && direct) {
+    const path=require('node:path'), fs=require('node:fs')
+    const dir=fs.mkdtempSync(path.resolve(__dirname,'..','target','full-view-'))
+    await b.screenshot({path:path.join(dir,'full.png'),animations:'disabled'})
+  }
+  await picture.press('Escape')
+  assert.equal(await fill.getAttribute('aria-pressed'),'false')
+  assert.ok(await b.locator('#channels').isVisible())
+  await picture.press('F11')
   assert.equal(await fill.getAttribute('aria-pressed'),'true')
   await picture.press('KeyF')
   assert.equal(await fill.getAttribute('aria-pressed'),'false')

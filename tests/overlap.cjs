@@ -134,6 +134,38 @@ function firstClick(hz) {
   assert.ok(remaining<.08 && kept>.96,'Первый клик на фоне речи')
 }
 
+// Same energy in two distant bins. Keep the phase-locked one, suppress
+// the simultaneous broadband attack. Never reopen a muted frequency.
+function transientBins(hz) {
+  globalThis.sampleRate=hz
+  const mic=new Mic({processorOptions:{reset:true,enabled:true,noise:true,neural:true}})
+  const net=mic.filter.neural, desk=net.desk
+  net.strikeAge=Math.round(.012*hz)
+  net.wideStrike=true
+  desk.bands.fill(.0001)
+  net.current.fill(1)
+  net.result.fill(1)
+  const steady=Math.round(2800/desk.step), hit=Math.round(5150/desk.step)
+  net.coherence[steady]=1
+  net.previous[steady]=net.future[steady]=1
+  net.result[steady+1]=0
+  desk.transients(net,true)
+  assert.ok(net.result[steady]>.99 && net.result[hit]<.1,'Удар и устойчивая гармоника')
+  assert.equal(net.result[steady+1],0)
+  assert.ok(net.result.every(x=>x>=0 && x<=1))
+  assert.equal(desk.transient.length,21)
+  assert.ok(desk.transient.every(Number.isFinite) && desk.transient.some(Boolean))
+  // An upper-mid consonant starting just after the hit must still pass.
+  desk.bands[9]=.0006
+  desk.bands[10]=.0004
+  desk.upper=.00055
+  net.result.fill(1)
+  desk.transients(net,true)
+  assert.ok(net.result[hit]>.98,'После удара теряется шипящая')
+  net.reset()
+  assert.ok(!net.wideStrike && desk.transient.every(x=>x===0))
+}
+
 // All three frames have the same power. Only the phase advance differs.
 function phaseContinuity(hz) {
   globalThis.sampleRate=hz
@@ -278,8 +310,10 @@ function rapidClicks(hz,limited) {
   const result=measureRelease(voice,keys,up,.024)
   const level=10*Math.log10(result.power)
   console.log('Быстрые клики',hz,limited?'8k':'full',level.toFixed(2),result.voice.toFixed(3))
-  assert.ok(level < (limited ? -8 : -10),'Щелчки слышны поверх шипящей')
-  assert.ok(result.voice>.79 && result.clean>.82,'Теряется шипящая')
+  const [ceiling,minimum]=hz===48000 ? (limited ? [-14,.85] : [-12.7,.92]) :
+    (limited ? [-8.7,.96] : [-10.5,.94])
+  assert.ok(level<ceiling,'Щелчки слышны поверх шипящей')
+  assert.ok(result.voice>minimum && result.clean>.82,'Теряется шипящая')
 }
 
 function mouseRelease(hz,limited=false) {
@@ -322,6 +356,7 @@ for(const row of run('../web/mic.js')) {
   assert.ok(row.tapDb < -12 && row.errorDb < -6,'Стук или искажения поверх речи')
   assert.ok(row.clean>.98 && row.retained>.96 && row.hiss>.82,'Потеря речи при печати')
 }
+for(const hz of [32000,44100,48000,96000,192000]) transientBins(hz)
 for(const hz of [32000,44100,48000,96000]) {
   firstClick(hz)
   phaseContinuity(hz)
