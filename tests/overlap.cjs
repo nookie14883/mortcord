@@ -151,6 +151,79 @@ function phaseContinuity(hz) {
   assert.ok(net.coherence.every(x=>x===0),'Ложное совпадение в тишине')
 }
 
+// Два последовательных провала маски на гласной. Нельзя возвращать
+// одиночный всплеск или переносить усиление через тишину и смену входа.
+function continuity(hz) {
+  globalThis.sampleRate=hz
+  const mic=new Mic({processorOptions:{reset:true,enabled:true,noise:true,neural:true}})
+  const net=mic.filter.neural, desk=net.desk
+  const bin=Math.round(620/desk.step)
+  function frame(open,spike=false) {
+    desk.count=4
+    desk.keys=.12
+    desk.last=currentTime
+    desk.level=.0001
+    desk.profile[bin]=.000001/desk.scale
+    net.current[bin]=.00012/desk.scale
+    net.previous[bin]=net.future[bin]=spike ? 0 : net.current[bin]
+    net.coherence[bin]=spike ? 0 : 1
+    net.result.fill(open ? 1 : 0)
+    desk.apply(net)
+    globalThis.currentTime+=desk.hop
+    return net.result[bin]
+  }
+  assert.ok(frame(true)>.9)
+  assert.ok(frame(false)>.75 && frame(false)>.7,'Речь прерывается между нажатиями')
+  assert.ok(frame(false,true)<.01,'Восстановлен одиночный щелчок')
+  assert.ok(desk.contour[bin]>0)
+  net.reset(true)
+  assert.ok(desk.contour.every(v=>v===0),'Осталось усиление после тишины')
+  frame(true)
+  net.reset()
+  assert.ok(desk.contour.every(v=>v===0),'Осталось усиление после сброса')
+}
+
+// Проверяем отдельно тихий обратный ход кнопки поверх меняющейся речи.
+// Из оценки щелчка исключаем проекцию на тот же голос без шума.
+function mouseRelease(hz) {
+  globalThis.sampleRate=hz
+  const voice=scene(hz).voice, taps=new Float32Array(voice.length)
+  const up=[]
+  let seed=7348
+  const noise=()=>((seed=Math.imul(seed,1664525)+1013904223>>>0)/2147483648)-1
+  for(let k=0;k<13;k++) {
+    const down=Math.round((.17+.173*k)*hz)
+    const release=down+Math.round((.076+.042*noise())*hz)
+    const pitch=3800+1500*noise()
+    up.push(release)
+    for(const at of [down,release]) {
+      const level=at===down ? .15 : .045+.02*noise()
+      for(let i=0;i<.03*hz;i++) {
+        const t=i/hz
+        taps[at+i]+=level*(noise()*Math.exp(-1050*t)+.65*wave(pitch*t)*Math.exp(-380*t)+
+          .34*wave(1250*t)*Math.exp(-175*t))
+      }
+    }
+  }
+  const ref=render(voice), mix=render(voice.map((v,i)=>v+taps[i]))
+  let residue=0,raw=0,original=0,retained=0
+  for(const start of up) {
+    let aa=0,ab=0,ax=0,bx=0,xx=0
+    for(let i=start;i<start+.028*hz;i++) {
+      const a=ref[i], b=mix[i], x=taps[i]
+      aa+=a*a; ab+=a*b; ax+=a*x; bx+=b*x; xx+=x*x
+    }
+    residue+=(bx-ab*ax/aa)**2/(xx-ax*ax/aa)
+    raw+=xx
+    original+=aa
+    retained+=ab
+  }
+  const level=10*Math.log10(residue/raw)
+  console.log('Отпускание',hz,level.toFixed(2),(retained/original).toFixed(3))
+  assert.ok(level < -12,'Слышен обратный щелчок кнопки мыши')
+  assert.ok(retained/original>.97,'С обратным щелчком теряется голос')
+}
+
 function run(file) {
   require(file)
   const rows=[]
@@ -170,4 +243,6 @@ for(const row of run('../web/mic.js')) {
 for(const hz of [32000,44100,48000,96000]) {
   firstClick(hz)
   phaseContinuity(hz)
+  continuity(hz)
+  mouseRelease(hz)
 }

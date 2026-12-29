@@ -515,6 +515,9 @@ if (typeof registerProcessor === 'function') {
       this.hop = size / (2 * sampleRate);
       this.scale = 4 / (size * size);
       this.profile = new Float32Array(size/2+1);
+      // Remember gains only, never replay audio from an earlier syllable.
+      this.contour = new Float32Array(Math.ceil(1900/this.step));
+      this.decay = Math.exp(-this.hop/.16);
       this.x = new Float32Array(16);
       this.envelope = new Float32Array(26);
       this.hidden = new Float32Array(16);
@@ -524,6 +527,7 @@ if (typeof registerProcessor === 'function') {
 
     reset() {
       this.profile.fill(0);
+      this.contour.fill(0);
       this.level = this.low = this.mid = this.count = 0;
       this.keys = this.thump = this.voice = this.stable = 0;
       this.last = this.match = this.lastKnock = -Infinity;
@@ -562,7 +566,7 @@ if (typeof registerProcessor === 'function') {
       x[24] = ratio(high, power);
       x[25] = ratio(crest, high);
       const confidence = net.predict(x, this.hidden, this.output, switchWeights);
-      return Math.min(1, Math.max(0, (confidence-.5)/.46));
+      return Math.min(1, Math.max(0, (confidence-.33)/.57));
     }
 
     apply(net) {
@@ -668,7 +672,16 @@ if (typeof registerProcessor === 'function') {
       const ringTail = metal && !net.body && body < .0002 && bass > body &&
         middle < early && middle > late && hiss < earlyHiss && hiss > nextHiss;
       const nearby = this.keys || this.thump || metal || fading;
-      if (!nearby && !this.snap) return;
+      // A quiet switch release can hide under a sustained "s". Check for
+      // a separate midrange spike while the surrounding treble continues.
+      const maskedClick = !net.sibilant && air > .38*hiss &&
+        Math.min(earlyHiss,nextHiss) > Math.max(1e-6,.09*hiss) &&
+        hiss > .13*middle && middle > 2.5*Math.max(1e-7,Math.min(early,late)) &&
+        low+body < .4*middle;
+      if (!nearby && !this.snap && !maskedClick) {
+        this.contour.fill(0);
+        return;
+      }
       for (let i=0; i<net.steady.length; i++) {
         net.steady[i] = Math.min(previous[i], current[i], future[i]);
       }
@@ -788,7 +801,7 @@ if (typeof registerProcessor === 'function') {
         if (this.snap && hz > 470) {
           const flank = Math.min(previous[i], future[i]) + .022*Math.max(previous[i], future[i]);
           const peak = Math.max(0, 1 - 1.1*flank/(current[i]+1e-10));
-          const depth = hz < 1050 ? .62 : hz > 3200 && (broadHiss || fricative) ? .34 : .97;
+          const depth = hz < 820 ? .62 : hz > 3200 && (broadHiss || fricative) ? .27 : .99;
           const tail = hz > 680 ? ringing*profile[i]*8/(profile[i]*8+current[i]+1e-10) : 0;
           keep *= 1 - this.snap*depth*Math.max(peak,tail);
         }
@@ -796,8 +809,8 @@ if (typeof registerProcessor === 'function') {
           const continuous = Math.max(0,net.coherence[i]);
           const p = current[i], min = net.steady[i], ref = profile[i]+1e-10;
           // Protect sustained consonants while cutting the short click.
-          if (hz > 1050 && !broadHiss && this.snap) {
-            keep *= 1-.8*this.snap*(1-continuous);
+          if (hz > 810 && !broadHiss && this.snap) {
+            keep *= 1-.95*this.snap*(1-continuous);
           }
           // Only recover low harmonics through a strike when a vowel is already present.
           if (hz < 480 && this.voice && carried && continuous > .24) {
@@ -817,7 +830,35 @@ if (typeof registerProcessor === 'function') {
             if (hz < 1000) keep *= 1-.62*(1-continuous)*keyLevel*Math.min(1,3*ref/(p+1e-10));
           }
         }
+        if (maskedClick && hz > 620 && hz < 8300) {
+          const side = Math.min(previous[i],future[i]) + .015*Math.max(previous[i],future[i]);
+          keep *= 1-.96*Math.max(0, 1-2*side/(current[i]+1e-10));
+        }
         result[i] *= keep;
+        // A series of short strikes can drive independent masks to zero
+        // on alternating frames. Bridge only energy present on both sides.
+        if (hz < 90 || hz >= 5200) continue;
+        const prior = i < this.contour.length ? this.contour[i] : 0;
+        if (learned && this.keys && !this.thump && !metal) {
+          const min = net.steady[i], strength = min/(current[i]+1e-10);
+          const phase = Math.max(0,net.coherence[i]);
+          // Keep consonants only during a vowel, below the strength of a new strike.
+          if (this.voice && hz > 700) {
+            const above = Math.min(1,min/(.16*profile[i]+2e-8/scale));
+            const stable = Math.min(1,1.4*strength)*Math.min(1,.5+.9*phase);
+            result[i] = Math.max(result[i],.64*above*stable*(1-.65*keyLevel));
+          }
+          if (prior && (this.voice || net.support >= 2 || this.stable)) {
+            const above = Math.min(1, min/(1.25*profile[i]+6e-7/scale));
+            const stable = Math.min(1, 1.2*strength+.34*phase);
+            const support = above*stable*Math.min(1,.4+phase);
+            const strike = keyLevel*(1-phase);
+            result[i] = Math.max(result[i], Math.min(1,1.25*prior*support*(1-.55*strike)));
+          }
+        }
+        if (i < this.contour.length) {
+          this.contour[i] = Math.max(prior*this.decay,.85*result[i]+.15*prior);
+        }
       }
     }
   }
@@ -877,8 +918,10 @@ if (typeof registerProcessor === 'function') {
       this.beforeTap.fill(0);
       // Some input devices insert exact zeros between key presses. Keep
       // only the short-lived estimate, never across mute or device reset.
-      if (silentFrame) this.desk.clang = this.desk.stable = this.desk.voice = this.desk.keys = this.desk.thump = 0;
-      else this.desk.reset();
+      if (silentFrame) {
+        this.desk.clang = this.desk.stable = this.desk.voice = this.desk.keys = this.desk.thump = 0;
+        this.desk.contour.fill(0);
+      } else this.desk.reset();
       this.tap = this.remaining = 0;
       this.ahead.fill(0);
       this.past.fill(0);
@@ -1643,7 +1686,7 @@ if (typeof registerProcessor === 'function') {
     // over both sides of the click. No second delay line or new audio block.
     smoothAttack(start, length, high, overlap, fade) {
       const {delay, smoothed} = this, size = delay.length;
-      const radius = Math.max(1,Math.round(sampleRate*(overlap ? .00018 : .0006)));
+      const radius = Math.max(1,Math.round(sampleRate*(overlap ? .00042 : .0006)));
       const reach = Math.max(1,Math.round(sampleRate*.00035));
       let sum = 0, energy = 0, floor = 0;
       for (let j=start-radius; j<start+radius; j++) sum += delay[j%size];
@@ -1655,7 +1698,7 @@ if (typeof registerProcessor === 'function') {
         for (let j=start-4*fade; j<start; j++) {
           prior += (delay[(j+size)%size]-delay[(j+size-1)%size])**2;
         }
-        floor = 1.7*(2*reach+1)*Math.max(prior/(4*fade),high/(sampleRate/48000)**2,1e-12);
+        floor = .87*(2*reach+1)*Math.max(prior/(4*fade),high/(sampleRate/48000)**2,1e-12);
       }
       for (let i=0; i<length; i++) {
         const j = start+i;
@@ -1799,7 +1842,7 @@ if (typeof registerProcessor === 'function') {
           smoothed[i] += (prior - smoothed[i]) * mix;
         }
         if (isolated) smoothed[i] *= this.tailGain;
-        delay[k] += (smoothed[i] - delay[k]) * weight * (overlap ? .96 : 1);
+        delay[k] += (smoothed[i] - delay[k]) * weight;
       }
       if (isolated) for (let i=1; i<=radius; i++) delay[(position + size - i) % size] *= this.tailGain;
     }
