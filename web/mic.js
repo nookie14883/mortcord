@@ -704,13 +704,19 @@ if (typeof registerProcessor === 'function') {
       const isolatedClick = this.impulse && (limited || low+body > middle) &&
         hiss > (limited ? .001 : .008)*middle && hiss < .8*middle;
       const switchClick = !net.sibilant && (burst || release || isolatedClick);
-      if (!nearby && !this.snap && !maskedClick && !switchClick) {
+      // A quick second click can be buried in a sustained "s" or "sh".
+      // Require treble on both flanks and a separate hint of an impact.
+      const underHiss = (earlyHiss > 1.35*early || nextHiss > 1.35*late) &&
+        hiss > Math.max(1e-6,.16*middle) && Math.min(earlyHiss,nextHiss) > .18*hiss &&
+        (this.impulse || this.snap || (sinceStrike > 0 && sinceStrike < .15));
+      if (!nearby && !this.snap && !maskedClick && !switchClick && !underHiss) {
         this.contour.fill(0);
         return;
       }
       for (let i=0; i<net.steady.length; i++) {
         net.steady[i] = Math.min(previous[i], current[i], future[i]);
       }
+      const hissGuard = net.sibilant || air > .025*hiss ? 1.15 : 4.5;
       const consonant = fricative || hissBand || hiss > Math.max(.36*middle, 2e-6);
       const speech = consonant || (this.voice && (!this.thump || bass < 4*body));
       // Keep speech above the rumble if it spans both neighbouring frames.
@@ -859,6 +865,15 @@ if (typeof registerProcessor === 'function') {
         if ((maskedClick || switchClick) && hz > (switchClick ? 580 : 620) && hz < 8300) {
           const side = Math.min(previous[i],future[i]) + .015*Math.max(previous[i],future[i]);
           keep *= 1-.96*Math.max(0, 1-(switchClick ? 1.32 : 2)*side/(current[i]+1e-10));
+        }
+        if (underHiss && hz > 620 && hz < 3800) {
+          // Pool neighbouring bins so a moving speech peak does not
+          // look like three separate impulses. Leave the treble intact.
+          const a = previous[i-1]+previous[i]+previous[i+1];
+          const b = future[i-1]+future[i]+future[i+1];
+          const side = Math.min(a,b)+.08*Math.max(a,b);
+          const here = current[i-1]+current[i]+current[i+1];
+          keep *= 1-.97*Math.max(0,1-hissGuard*side/(here+1e-10));
         }
         result[i] *= keep;
         // A series of short strikes can drive independent masks to zero

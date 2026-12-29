@@ -145,6 +145,12 @@ function message({data}) {
   const [_,op,id,...fields] = data.split(':');
   const s = pending.get(Number(id));
   if (!s) return;
+  // A checkbox expresses intent. Only the native picker can bind a process.
+  if (!s.started && s.wantSound && !fields.length) {
+    if (op==='app-audio') s.track.audioApproved=true;
+    if (op==='unavailable') s.track.audioUnavailable=true;
+    return;
+  }
   if (op==='pcm' || op==='audio-error') {
     if (!s.audio || s.audio.epoch!==Number(fields[0])) return;
     if (op==='audio-error') return s.audio.fail();
@@ -176,7 +182,7 @@ export function nativeScreen({width,height,fps,sound}) {
     return Promise.reject(new DOMException('Обновите WebView2','NotSupportedError'));
   return new Promise((resolve,reject)=>{
     const track = new MediaStreamTrackGenerator({kind:'video'});
-    const s = {id:++sequence,track,writer:track.writable.getWriter(),resolve,reject,generation:0,timestamp:0};
+    const s = {id:++sequence,track,writer:track.writable.getWriter(),resolve,reject,generation:0,timestamp:0,wantSound:!!sound};
     tracks.set(track,s);
     pending.set(s.id,s);
     s.timer = setTimeout(()=>finish(s,'cancel'),120000);
@@ -186,7 +192,7 @@ export function nativeScreen({width,height,fps,sound}) {
 
 export function connectSound(track,push,fail) {
   const s = tracks.get(track);
-  if (!s || s.paused) return null;
+  if (!s?.started || !s.wantSound || !track.audioApproved || s.paused) return null;
   const epoch=++soundSequence;
   s.audio={epoch,push,fail};
   send('sound',s.id,epoch);

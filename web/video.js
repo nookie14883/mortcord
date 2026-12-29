@@ -100,7 +100,7 @@ function choose(modal, prefix, count, start, mixed, live, audio=false) {
     <p aria-live="polite"></p>
     ${canShareAudio ? `<label class="screen-audio">
       <input type="checkbox" id="shareAudio" autocomplete="off">
-      <span>${icon('volume',19)}<b>Звук всех приложений</b><small>Кроме Mortcord, даже при показе одного окна</small></span>
+      <span>${icon('volume',19)}<b>Звук приложения</b><small>Только выбранная игра или программа</small></span>
     </label>` : ''}
     <button type="button" class="primary" id="screenStart">${live ? icon('check',18)+'Применить' : icon('screen',18)+'Выбрать экран или окно'}</button>
     ${live || canShareAudio ? '' : '<small>Без системного звука</small>'}
@@ -531,7 +531,7 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
     context().voice?.streamAudio?.send(sending ? source : null,sending ? viewers() : [],()=>{
       if (!source || sharing!==source) return;
       source.sound=false;
-      notify('Не удалось передать звук приложений. Показ продолжается без звука.');
+      notify('Звук приложения недоступен. Показ продолжается без звука.');
       changed();
     });
     videoRelay?.sync(peers, sending ? sharing : null, show, remove, cancel);
@@ -662,6 +662,10 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
 
   function attach(intent,track) {
     captureRevision++;
+    if (intent.sound && track.audioApproved!==true) {
+      intent.sound=false;
+      if (track.audioUnavailable) notify('Не удалось выделить звук приложения. Показ начат без звука.');
+    }
     intent.track = track;
     track.enabled = false;
     track.onended = () => { if (sharing === intent && intent.track === track) stop(); };

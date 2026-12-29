@@ -223,20 +223,63 @@ function releaseMetrics(hz,limited,trial=0) {
     voice=lowPass(voice,8000)
     taps=lowPass(taps,8000)
   }
+  return measureRelease(voice,taps,up,.028)
+}
+
+function measureRelease(voice,taps,up,duration) {
   const ref=render(voice), mix=render(voice.map((v,i)=>v+taps[i]))
-  let residue=0,raw=0,original=0,retained=0
+  let residue=0,raw=0,original=0,retained=0,dry=0,clean=0
   for(const start of up) {
     let aa=0,ab=0,ax=0,bx=0,xx=0
-    for(let i=start;i<start+.028*hz;i++) {
+    for(let i=start;i<start+duration*sampleRate;i++) {
       const a=ref[i], b=mix[i], x=taps[i]
       aa+=a*a; ab+=a*b; ax+=a*x; bx+=b*x; xx+=x*x
+      dry+=voice[i]**2
+      clean+=voice[i]*a
     }
     residue+=(bx-ab*ax/aa)**2/(xx-ax*ax/aa)
     raw+=xx
     original+=aa
     retained+=ab
   }
-  return {power:residue/raw,voice:retained/original}
+  return {power:residue/raw,voice:retained/original,clean:clean/dry}
+}
+
+// Короткие нажатия мыши на фоне шипящих. Отдельно проверяем
+// сохранность согласной с кликом и без него.
+function rapidClicks(hz,limited) {
+  globalThis.sampleRate=hz
+  const {voice}=scene(hz)
+  let seed=97735
+  const noise=()=>((seed=Math.imul(seed,1664525)+1013904223>>>0)/2147483648)-1
+  const white=voice.map(noise), bass=lowPass(white,3700)
+  const hiss=lowPass(white,limited ? 7600 : 12000)
+  const taps=new Float32Array(voice.length), up=[]
+  for(let k=0;k<11;k++) {
+    const centre=Math.round((.205+.203*k)*hz)
+    for(let j=-Math.round(.085*hz);j<.085*hz;j++) {
+      const i=centre+j, mix=Math.min(1,(.085-Math.abs(j/hz))/.03)
+      voice[i]+=mix*((hiss[i]-bass[i])*.057-voice[i])
+    }
+    const down=centre-Math.round((.024+.013*noise())*hz)
+    const release=down+Math.round((.036+.013*noise())*hz)
+    up.push(release)
+    const pitch=3100+1380*noise()
+    for(const at of [down,release]) {
+      const level=at===down ? .115 : .055+.021*noise()
+      for(let j=0;j<.024*hz;j++) {
+        const t=j/hz
+        taps[at+j]+=level*(noise()*Math.exp(-990*t)+.72*wave(pitch*t)*Math.exp(-366*t)+
+          .4*wave(1380*t)*Math.exp(-180*t))
+      }
+    }
+  }
+  const keys=limited ? lowPass(taps,7800) : taps
+  const result=measureRelease(voice,keys,up,.024)
+  const level=10*Math.log10(result.power)
+  console.log('Быстрые клики',hz,limited?'8k':'full',level.toFixed(2),result.voice.toFixed(3))
+  assert.ok(level < (limited ? -6.5 : -9),'Щелчки слышны поверх шипящей')
+  assert.ok(result.voice>.79 && result.clean>.82,'Теряется шипящая')
 }
 
 function mouseRelease(hz,limited=false) {
@@ -288,3 +331,7 @@ for(const hz of [32000,44100,48000,96000]) {
 }
 longPress(false)
 longPress(true)
+for(const hz of [44100,48000]) {
+  rapidClicks(hz,false)
+  rapidClicks(hz,true)
+}

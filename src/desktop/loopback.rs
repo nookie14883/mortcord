@@ -1,5 +1,5 @@
-//! WASAPI process loopback. Only the virtual device which excludes our
-//! entire process tree may be opened. Never fall back to endpoint loopback.
+//! WASAPI loopback for one explicitly selected application. Never capture
+//! the desktop mix: a WebView audio worker can live outside the host tree.
 use std::{
     mem::{ManuallyDrop, size_of},
     sync::{
@@ -39,20 +39,140 @@ const FORMAT: WAVEFORMATEX = WAVEFORMATEX {
     cbSize: 0,
 };
 
-pub(super) fn supported() -> bool {
+pub(super) fn build() -> u32 {
     let mut version = OSVERSIONINFOW {
         dwOSVersionInfoSize: size_of::<OSVERSIONINFOW>() as u32,
         ..Default::default()
     };
-    unsafe { RtlGetVersion(&mut version).is_ok() && version.dwBuildNumber >= 20348 }
+    if unsafe { RtlGetVersion(&mut version) }.is_ok() {
+        version.dwBuildNumber
+    } else {
+        0
+    }
+}
+
+pub(super) fn supported() -> bool {
+    build() >= 20348
+}
+
+// Keep the process object alive across pauses. A reused window handle
+// or PID must never switch an existing share to a different application.
+pub(super) struct Application {
+    hwnd: usize,
+    pid: u32,
+    process: usize,
+}
+
+impl Drop for Application {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.process as _);
+        }
+    }
+}
+
+fn related(parents: &std::collections::HashMap<u32, u32>, mut pid: u32, other: u32) -> bool {
+    for _ in 0..64 {
+        if pid == other {
+            return true;
+        }
+        let Some(&parent) = parents.get(&pid) else {
+            return false;
+        };
+        if parent == 0 {
+            return false;
+        }
+        pid = parent;
+    }
+    true // invalid or cyclic chain
+}
+
+// Also reject launchers that are parents of Mortcord. Only retain IDs
+// during this check. No process names or window titles leave the picker.
+fn isolated(pid: u32) -> bool {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
+        System::Diagnostics::ToolHelp::*,
+    };
+    let own = std::process::id();
+    if pid == 0 || pid == own {
+        return false;
+    }
+    let mut parents = std::collections::HashMap::new();
+    let mut allowed = false;
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return false;
+        }
+        let mut item = PROCESSENTRY32W {
+            dwSize: size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut more = Process32FirstW(snapshot, &mut item);
+        while more != 0 {
+            parents.insert(item.th32ProcessID, item.th32ParentProcessID);
+            if item.th32ProcessID == pid {
+                let len = item
+                    .szExeFile
+                    .iter()
+                    .position(|&v| v == 0)
+                    .unwrap_or_default();
+                let name = String::from_utf16_lossy(&item.szExeFile[..len]).to_ascii_lowercase();
+                allowed = !matches!(
+                    name.as_str(),
+                    "" | "mortcord.exe"
+                        | "msedgewebview2.exe"
+                        | "explorer.exe"
+                        | "applicationframehost.exe"
+                        | "shellexperiencehost.exe"
+                );
+            }
+            more = Process32NextW(snapshot, &mut item);
+        }
+        CloseHandle(snapshot);
+    }
+    allowed
+        && parents.contains_key(&own)
+        && !related(&parents, pid, own)
+        && !related(&parents, own, pid)
+}
+
+impl Application {
+    pub(super) fn open(hwnd: usize, pid: u32) -> Option<Arc<Self>> {
+        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+        let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+        if process.is_null() {
+            return None;
+        }
+        let app = Arc::new(Self {
+            hwnd,
+            pid,
+            process: process as usize,
+        });
+        (app.current() && isolated(pid)).then_some(app)
+    }
+
+    fn current(&self) -> bool {
+        use windows_sys::Win32::{
+            System::Threading, UI::WindowsAndMessaging::GetWindowThreadProcessId,
+        };
+        let mut owner = 0;
+        unsafe {
+            Threading::WaitForSingleObject(self.process as _, 0) == WAIT_TIMEOUT.0
+                && GetWindowThreadProcessId(self.hwnd as _, &mut owner) != 0
+                && owner == self.pid
+        }
+    }
 }
 
 pub(super) fn start(
+    app: Arc<Application>,
     live: Arc<AtomicBool>,
     mut emit: impl FnMut(&[u8]) -> bool + Send + 'static,
     ended: impl FnOnce() + Send + 'static,
 ) -> std::result::Result<(), ()> {
-    if !supported() || !live.load(Ordering::Acquire) {
+    if !supported() || !app.current() || !live.load(Ordering::Acquire) {
         return Err(());
     }
     thread::Builder::new()
@@ -62,7 +182,7 @@ pub(super) fn start(
                 return;
             }
             let result = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.and_then(|_| {
-                let result = capture(&live, &mut emit);
+                let result = capture(&live, &app, &mut emit);
                 unsafe { RoUninitialize() };
                 result
             });
@@ -86,20 +206,20 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for Ready_Impl {
     }
 }
 
-fn exclusion() -> AUDIOCLIENT_ACTIVATION_PARAMS {
+fn inclusion(pid: u32) -> AUDIOCLIENT_ACTIVATION_PARAMS {
     AUDIOCLIENT_ACTIVATION_PARAMS {
         ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
         Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
             ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
-                TargetProcessId: std::process::id(),
-                ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+                TargetProcessId: pid,
+                ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
             },
         },
     }
 }
 
-fn activate(live: &AtomicBool) -> Result<IAudioClient> {
-    let mut params = exclusion();
+fn activate(live: &AtomicBool, pid: u32) -> Result<IAudioClient> {
+    let mut params = inclusion(pid);
     // Both the union field and its containing variant must be non-owning.
     // windows-rs drops PROPVARIANT with PropVariantClear, which would try
     // to free our stack-backed activation parameters as a COM allocation.
@@ -181,8 +301,8 @@ impl Packets {
     }
 }
 
-fn prepare(live: &AtomicBool) -> Result<(IAudioClient, IAudioCaptureClient)> {
-    let client = activate(live)?;
+fn prepare(live: &AtomicBool, pid: u32) -> Result<(IAudioClient, IAudioCaptureClient)> {
+    let client = activate(live, pid)?;
     let flags = AUDCLNT_STREAMFLAGS_LOOPBACK
         | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
         | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM;
@@ -191,10 +311,17 @@ fn prepare(live: &AtomicBool) -> Result<(IAudioClient, IAudioCaptureClient)> {
     Ok((client, input))
 }
 
-fn capture(live: &AtomicBool, emit: &mut impl FnMut(&[u8]) -> bool) -> Result<()> {
+fn capture(
+    live: &AtomicBool,
+    app: &Application,
+    emit: &mut impl FnMut(&[u8]) -> bool,
+) -> Result<()> {
     // Declare the event first so the client never outlives its event handle.
     let event = unsafe { Owned::new(CreateEventW(None, false, false, None)?) };
-    let (client, input) = prepare(live)?;
+    if !app.current() {
+        return Err(E_FAIL.into());
+    }
+    let (client, input) = prepare(live, app.pid)?;
     let mut scratch = Vec::with_capacity(PACKET * 2);
     let mut packets = Packets::new();
     if !live.load(Ordering::Acquire) {
@@ -206,6 +333,9 @@ fn capture(live: &AtomicBool, emit: &mut impl FnMut(&[u8]) -> bool) -> Result<()
     }
     let result = (|| {
         while live.load(Ordering::Acquire) {
+            if !app.current() {
+                return Err(E_FAIL.into());
+            }
             match unsafe { WaitForSingleObject(*event, 50) } {
                 WAIT_TIMEOUT => continue,
                 WAIT_OBJECT_0 => {}
@@ -265,7 +395,7 @@ mod tests {
         let result = (|| -> Result<()> {
             for _ in 0..3 {
                 let event = unsafe { Owned::new(CreateEventW(None, false, false, None)?) };
-                let (client, _input) = prepare(&AtomicBool::new(true))?;
+                let (client, _input) = prepare(&AtomicBool::new(true), std::process::id())?;
                 unsafe {
                     client.SetEventHandle(*event)?;
                 }
@@ -293,18 +423,33 @@ mod tests {
     }
 
     #[test]
-    fn excludes_the_mortcord_process_tree() {
-        let params = exclusion();
+    fn includes_only_the_chosen_process_tree() {
+        let params = inclusion(8129);
         assert_eq!(
             params.ActivationType,
             AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK
         );
         let request = unsafe { params.Anonymous.ProcessLoopbackParams };
-        assert_eq!(request.TargetProcessId, std::process::id());
+        assert_eq!(request.TargetProcessId, 8129);
         assert_eq!(
             request.ProcessLoopbackMode,
-            PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE
+            PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE
         );
+    }
+
+    #[test]
+    fn call_host_renderers_and_launchers_are_not_audio_sources() {
+        let tree = [(10, 0), (11, 10), (12, 11), (13, 12), (21, 10)]
+            .into_iter()
+            .collect();
+        assert!(related(&tree, 11, 11));
+        assert!(related(&tree, 13, 11));
+        assert!(related(&tree, 13, 10));
+        assert!(!related(&tree, 21, 11));
+        assert!(!related(&tree, 11, 21));
+        assert!(!isolated(0));
+        assert!(!isolated(std::process::id()));
+        assert!(Application::open(0, std::process::id()).is_none());
     }
 
     #[test]

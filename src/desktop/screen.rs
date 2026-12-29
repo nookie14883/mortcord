@@ -1,6 +1,6 @@
 //! Native screen sharing. COM and the shared WebView2 buffer stay on the
 //! window thread. The capture thread has one bounded, reusable frame slot.
-use super::{call_active, capture, loopback, webview, window};
+use super::{call_active, capture, loopback, picker, webview, window};
 use std::{
     cell::RefCell,
     sync::{
@@ -182,6 +182,7 @@ fn scale_rows<'a>(
 struct Slot {
     target: Arc<Target>,
     sound_allowed: bool,
+    application: Option<Arc<loopback::Application>>,
     sound: Option<Sound>,
     buffer: Option<webview::Shared>,
     used: usize,
@@ -209,13 +210,14 @@ fn sound_error(id: u32, epoch: u32) {
     webview::post_screen(&format!("screen:audio-error:{id}:{epoch}"));
 }
 
-fn start_sound(target: Arc<Target>, epoch: u32) -> Option<Sound> {
+fn start_sound(target: Arc<Target>, epoch: u32, app: Arc<loopback::Application>) -> Option<Sound> {
     let live = Arc::new(AtomicBool::new(true));
     let (send, packets) = std::sync::mpsc::sync_channel(3);
     let done = Arc::clone(&target);
     let enabled = Arc::clone(&live);
     let stopped = Arc::clone(&live);
     loopback::start(
+        app,
         Arc::clone(&live),
         move |bytes| {
             if !enabled.load(Ordering::Acquire) || !target.active() {
@@ -286,6 +288,7 @@ fn notify(id: u32, why: &str) {
 }
 
 fn remove(id: u32) {
+    picker::dismiss(Some(id));
     SLOTS.with_borrow_mut(|slots| {
         slots.retain(|slot| slot.target.id != id);
         if slots.is_empty() {
@@ -297,6 +300,7 @@ fn remove(id: u32) {
 }
 
 pub(super) fn clear() {
+    picker::dismiss(None);
     SLOTS.with_borrow_mut(Vec::clear);
     if !window().is_null() {
         unsafe {
@@ -399,6 +403,7 @@ pub(super) fn command(message: &str) {
             slots.push(Slot {
                 target,
                 sound_allowed: *op == "pick-sound" && loopback::supported(),
+                application: None,
                 sound: None,
                 buffer: None,
                 used: 0,
@@ -423,8 +428,9 @@ pub(super) fn command(message: &str) {
                     && call_active()
                     && slot.target.active()
                     && !slot.target.paused()
+                    && let Some(app) = slot.application.clone()
                 {
-                    slot.sound = start_sound(Arc::clone(&slot.target), epoch);
+                    slot.sound = start_sound(Arc::clone(&slot.target), epoch, app);
                 }
                 if slot.sound.is_none() {
                     sound_error(id, epoch);
@@ -477,17 +483,58 @@ pub(super) fn command(message: &str) {
 }
 
 pub(super) fn pick(id: u32) {
-    let Some(target) = SLOTS.with_borrow(|slots| {
+    let Some((target, sound)) = SLOTS.with_borrow(|slots| {
         slots
             .iter()
-            .find(|s| s.target.id == id)
-            .map(|s| Arc::clone(&s.target))
+            .find(|s| s.target.id == id && s.sequence == 0)
+            .map(|s| (Arc::clone(&s.target), s.sound_allowed))
     }) else {
         return;
     };
     if !visible() {
         target.ended("cancel");
-    } else if capture::pick(window(), Arc::clone(&target)).is_err() {
+    } else if loopback::build() == 17763 {
+        if capture::legacy_pick(window(), Arc::clone(&target)).is_err() {
+            target.ended("error");
+        }
+    } else if !capture::available() || picker::show(id, sound).is_err() {
+        target.ended("error");
+    }
+}
+
+// Called only by the foreground Win32 picker. The WebView may request
+// a picker but cannot name a source or opt into another audio process.
+pub(super) fn selected(id: u32, selection: Option<picker::Selection>) {
+    let Some((target, sound)) = SLOTS.with_borrow(|slots| {
+        slots
+            .iter()
+            .find(|s| s.target.id == id && s.sequence == 0 && s.target.active())
+            .map(|s| (s.target.clone(), s.sound_allowed))
+    }) else {
+        return;
+    };
+    let Some(choice) = selection.filter(|_| call_active()) else {
+        target.ended("cancel");
+        return;
+    };
+    let Some(item) = choice.video.item() else {
+        target.ended("error");
+        return;
+    };
+    if sound {
+        let app = choice.audio.and_then(|source| source.application());
+        if app.is_some() {
+            webview::post_screen(&format!("screen:app-audio:{id}"));
+        } else if choice.audio.is_some() {
+            webview::post_screen(&format!("screen:unavailable:{id}"));
+        }
+        SLOTS.with_borrow_mut(|slots| {
+            if let Some(slot) = slots.iter_mut().find(|s| s.target.id == id) {
+                slot.application = app;
+            }
+        });
+    }
+    if capture::start(item, target.clone()).is_err() {
         target.ended("error");
     }
 }
@@ -708,6 +755,7 @@ mod tests {
             slots.push(Slot {
                 target: Arc::clone(&target),
                 sound_allowed: false,
+                application: None,
                 sound: None,
                 buffer: None,
                 used: 0,

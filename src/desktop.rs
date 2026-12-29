@@ -7,6 +7,7 @@ mod invites;
 mod loopback;
 mod mini;
 mod options;
+mod picker;
 mod ptt;
 mod screen;
 mod tray;
@@ -38,6 +39,7 @@ const ACCESS_TIMER: usize = 0x4d44;
 thread_local! {
     static WINDOW: Cell<HWND> = const { Cell::new(null_mut()) };
     static IN_CALL: Cell<bool> = const { Cell::new(false) };
+    static LIGHT: Cell<bool> = const { Cell::new(false) };
     static UPDATING: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -118,6 +120,7 @@ fn close_after_update() -> bool {
 }
 
 fn caption_theme(light: bool) {
+    LIGHT.set(light);
     let hwnd = window();
     if hwnd.is_null() {
         return;

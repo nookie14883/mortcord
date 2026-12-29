@@ -1,5 +1,5 @@
-// The microphone never enters this graph. The native source excludes Mortcord
-// and exists only while a consenting presenter has a compatible viewer.
+// The microphone never enters this graph. Capture only the selected app
+// while a consenting presenter has a compatible viewer.
 import {connectSound} from './native-media.js';
 import {streamEncoder,streamDecoder} from './streamcodec.js';
 import {icon} from './icons.js';

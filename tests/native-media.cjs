@@ -163,6 +163,7 @@ const origin = 'http://127.0.0.1:45939/';
     const pcm=await page.evaluate(async()=>{
       const start=media.nativeScreen({width:1280,height:720,fps:30,sound:true});
       if(messages.at(-1)!=='screen:pick-sound:6:1280:720:30') throw Error('explicit sound selection');
+      signal('screen:app-audio:6');
       buffer(6,1);
       signal('screen:frame:6:1:1:16:16');
       const track=(await start).getVideoTracks()[0];
@@ -180,6 +181,21 @@ const origin = 'http://127.0.0.1:45939/';
       return {got,ack,end};
     });
     assert.deepEqual(pcm,{got:[[1920,-1,32767]],ack:'screen:heard:6:1',end:'screen:sound:6:0'});
+    await page.evaluate(async()=>{
+      for(const [id,sound] of [[7,true],[8,false],[9,true]]) {
+        const start=media.nativeScreen({width:1280,height:720,fps:30,sound});
+        signal('screen:app-audio:6');
+        if(id===8) signal('screen:app-audio:8');
+        if(id===9) signal('screen:unavailable:9');
+        buffer(id,1);
+        signal('screen:frame:'+id+':1:1:16:16');
+        const track=(await start).getVideoTracks()[0];
+        signal('screen:app-audio:'+id);
+        if(track.audioApproved || !!track.audioUnavailable!==(id===9) ||
+          media.connectSound(track,()=>{},()=>{})!==null) throw Error('unbound audio');
+        media.stopCapture(track);
+      }
+    });
     assert.deepEqual(errors,[]);
     console.log('OK native media: device dialogs, pixels, ACK, pause, resize, cancel, close, solo, switch');
   } finally { await browser.close(); }

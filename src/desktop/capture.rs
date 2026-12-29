@@ -1,5 +1,5 @@
-//! Windows Graphics Capture. Only a source returned by the system picker may
-//! start a session. Neither the HWND of the source nor its title goes to JS.
+//! Windows Graphics Capture. Only the native picker can supply an item.
+//! Neither the HWND of the source nor its title goes to JS.
 use super::screen::Target;
 use std::{
     sync::{
@@ -29,6 +29,7 @@ use windows::{
         },
         System::WinRT::{
             Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess},
+            Graphics::Capture::IGraphicsCaptureItemInterop,
             RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize,
         },
         UI::Shell::IInitializeWithWindow,
@@ -39,7 +40,34 @@ use windows::{
 const FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
 const CHECK_STOP: Duration = Duration::from_millis(80);
 
-pub(super) fn pick(
+pub(super) fn available() -> bool {
+    GraphicsCaptureSession::IsSupported().unwrap_or(false)
+}
+
+pub(super) fn interop() -> Result<IGraphicsCaptureItemInterop> {
+    windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
+}
+
+pub(super) fn start(item: GraphicsCaptureItem, target: Arc<Target>) -> std::result::Result<(), ()> {
+    thread::Builder::new()
+        .name("screen".into())
+        .spawn(move || {
+            if unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_err() {
+                target.ended("error");
+                return;
+            }
+            let result = capture(item, &target);
+            unsafe { RoUninitialize() };
+            if target.active() {
+                target.ended(if result.is_ok() { "ended" } else { "error" });
+            }
+        })
+        .map(|_| ())
+        .map_err(|_| ())
+}
+
+// Only Windows 10 1809 lacks CreateForWindow and CreateForMonitor.
+pub(super) fn legacy_pick(
     hwnd: windows_sys::Win32::Foundation::HWND,
     target: Arc<Target>,
 ) -> std::result::Result<(), ()> {

@@ -1,6 +1,6 @@
 [package]
 name = "mortcord"
-version = "0.62.0"
+version = "0.63.0"
 edition = "2024"
 publish = false
 license-file = "LICENSE.txt"
@@ -22,6 +22,7 @@ windows = { version = "=0.62.2", features = [
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
     "Win32_Media_Audio",
     "Win32_Security",
     "Win32_System_Com_StructuredStorage",
@@ -29,6 +30,7 @@ windows = { version = "=0.62.2", features = [
     "Win32_System_Threading",
     "Win32_System_Variant",
     "Win32_System_WinRT_Direct3D11",
+    "Win32_System_WinRT_Graphics_Capture",
     "Win32_UI_Shell",
 ] }
 windows-sys = { version = "=0.61.2", features = [
@@ -41,6 +43,7 @@ windows-sys = { version = "=0.61.2", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",
     "Win32_System_Services",
