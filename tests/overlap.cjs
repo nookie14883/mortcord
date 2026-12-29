@@ -120,6 +120,37 @@ function firstClick(hz) {
   assert.ok(remaining<.08 && kept>.96,'Первый клик на фоне речи')
 }
 
+// All three frames have the same power. Only the phase advance differs.
+function phaseContinuity(hz) {
+  globalThis.sampleRate=hz
+  const mic=new Mic({processorOptions:{reset:true,enabled:true,noise:true,neural:true}})
+  const net=mic.filter.neural, desk=net.desk
+  const bin=Math.round(3200/desk.step)
+  const real=new Float32Array(net.size), imag=new Float32Array(net.size)
+  function gain(phase) {
+    net.reset()
+    // 1 → i → -1 is a steady quarter turn per frame.
+    net.prevRe[bin]=1
+    imag[bin]=1
+    net.nextRe[bin]=phase
+    net.previous[bin]=net.current[bin]=net.future[bin]=1
+    net.trackPhase(real,imag)
+    assert.equal(net.coherence[bin],-phase)
+    desk.snap=1
+    net.result.fill(1)
+    desk.apply(net)
+    return net.result[bin]
+  }
+  const steady=gain(-1), broken=gain(1)
+  assert.ok(steady>.98 && broken<.35,'На щелчке погасла и устойчивая частота')
+  net.reset(true)
+  for(const field of ['prevRe','prevIm','nextRe','nextIm','coherence','steady']) {
+    assert.ok(net[field].every(x=>x===0),'Сохранилась фаза после паузы')
+  }
+  net.trackPhase(real,imag)
+  assert.ok(net.coherence.every(x=>x===0),'Ложное совпадение в тишине')
+}
+
 function run(file) {
   require(file)
   const rows=[]
@@ -136,4 +167,7 @@ for(const row of run('../web/mic.js')) {
   assert.ok(row.tapDb < -12 && row.errorDb < -6,'Стук или искажения поверх речи')
   assert.ok(row.clean>.98 && row.retained>.96 && row.hiss>.82,'Потеря речи при печати')
 }
-for(const hz of [32000,44100,48000,96000]) firstClick(hz)
+for(const hz of [32000,44100,48000,96000]) {
+  firstClick(hz)
+  phaseContinuity(hz)
+}

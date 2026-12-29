@@ -450,31 +450,31 @@ if (typeof registerProcessor === 'function') {
 
   // tools/train-clatter.py. Clean power fraction during repeated typing.
   const clatterWeights = [
-    [0.32164,0.21892,0.57268,0.13974,0.01143,-0.29344,0.68969,-0.08241,-1.36347,-0.11275,0.87615,0.52213,0.47615,0.17055,1.01162],
-    [-0.67443,0.06121,0.07995,0.00404,0.50789,-0.54385,0.01587,0.27071,-0.32328,-0.40629,-0.17745,0.38526,1.09203,-0.62243,0.53205],
-    [0.12548,0.11402,0.60851,0.04848,0.49446,-0.01982,0.38153,-0.3694,-0.50062,-0.82634,-0.73402,1.03632,-0.76487,-0.04822,0.155],
-    [-0.01754,-0.2012,-0.10172,0.58445,-1.27147,0.43029,0.4214,-1.37992,-0.2447,0.00066,0.16619,-0.26957,0.70631,0.07988,-0.73216],
-    [-0.3452,-0.00096,0.10823,0.52012,-0.04905,-0.09384,0.17539,1.67704,-0.01863,0.1676,-0.07659,2.02057,0.14235,-0.06014,-0.17862],
-    [0.17143,0.16402,0.43248,-0.13101,0.83548,0.03726,-0.52331,-0.43901,-0.17041,-0.10629,-2.25258,0.4527,-0.675,0.18836,0.82532],
-    [-0.12395,0.59616,0.26937,0.14175,2.83248,-0.46646,-0.19589,-0.03272,-0.24253,0.0887,0.30905,-0.28748,0.73671,0.19849,-0.1593],
-    [0.20354,0.01602,-0.10981,0.15136,0.56805,0.84975,0.3325,-0.1173,0.15987,-0.88096,0.85511,-0.0373,0.32784,-0.04742,-0.50717],
-    [-0.16291,0.50711,0.17972,0.12191,0.09474,0.91037,0.49763,-0.13253,-0.23813,-0.12984,-0.80607,-0.15127,-0.00835,-0.38166,0.39422],
-    [0.33995,0.21718,-0.0821,-0.11526,0.33894,-0.11365,-0.09135,-0.27416,-0.10903,1.08394,1.03813,0.15756,-0.79372,0.02506,0.19919],
-    [0.12371,-0.32837,0.0148,0.11049,1.25573,0.22252,1.27443,1.36718,0.55185,-0.51857,-1.37709,-0.07377,-0.5665,-0.41711,0.18116],
-    [-0.24357,-0.35662,-0.76989,0.07964,-0.19684,-0.13554,-1.57358,0.13784,0.9507,0.01171,-1.21326,0.3918,-0.28814,-0.10157,-0.81144],
-    [0.79396,-0.31994,-0.00924,0.62462,-0.5844,-0.20747,-0.32271,0.52129,-0.28353,-0.36798,-0.10321,0.43755,-0.31715,0.11522,0.67425],
-    [0.79548,-0.24808,0.24799,0.57888,-0.11546,0.74783,-0.39328,1.04354,0.01245,-0.30105,0.00228,-0.00861,-0.00927,0.36172,-0.28841],
-    [-0.11445,-0.08401,-0.27202,-1.46197,-0.16767,0.29742,0.2859,1.17561,-0.08406,-0.14206,0.00288,0.13969,0.11013,-0.00527,0.02986],
-    [0.26273,-0.24947,0.10763,0.12833,0.28901,0.37949,0.18649,-0.20432,0.01526,-1.32529,-0.17334,0.45447,-0.67452,0.44862,-0.30808],
-    [-0.49216,0.32063,0.09565,-0.67152,-0.50886,0.09568,-0.21714,1.86158,0.74209,-0.53892,0.22833,-0.92687,0.31415,0.78181,0.28151,0.48451,-0.3523],
-    [-0.32158,0.69046,-0.7221,1.05322,-1.5051,1.12142,-0.59056,0.28047,0.73922,0.12324,0.05403,-0.9706,0.81031,-1.36705,-0.32495,0.07784,-0.27158],
-    [-0.60178,-0.22278,1.35902,-0.09079,0.37881,-1.03051,0.13944,0.07583,0.34123,0.76842,0.05324,-0.32776,-0.10598,-0.38827,0.14059,0.72542,-0.64369],
-    [0.88237,-0.77285,-1.05472,-2.02558,0.60482,-0.53412,-0.55129,0.19127,-0.06817,-0.7731,1.10297,0.68244,-0.56561,-0.46071,-1.73873,0.5585,0.29976],
-    [-2.00422,-0.01715,0.80977,-1.11039,0.32949,0.1924,-0.09102,-0.46735,-0.37095,-0.51053,0.01969,-0.31784,-0.22654,0.97803,0.39492,-0.26395,-1.12667],
-    [-0.1909,-0.14907,-0.24902,0.02511,-0.0149,-0.14836,-0.28765,0.07416,-0.25569,-0.27449,-0.08736,-0.0933,-0.11842,-0.01098,-0.27521,-0.14718,0.02507],
-    [-0.16759,0.49842,-0.23793,-0.08354,-0.84607,-0.3674,1.41244,-0.43422,0.04825,0.48626,0.13515,-1.28046,0.21697,0.844,0.6231,0.86436,0.10831],
-    [-0.58338,0.31363,-0.06946,-0.7508,-0.16847,0.94553,-1.93218,1.53486,0.28605,-0.52803,0.27586,-0.61888,0.04339,0.11313,-0.02793,0.20993,-0.41772],
-    [1.23636,1.09363,1.35995,-1.41261,1.47775,-0.17022,1.07647,0.83004,-0.81614],
+    [-0.29218,0.27234,0.61258,-0.1676,0.18106,0.04848,1.2512,-0.53173,-0.25287,0.02256,0.35508,-0.34053,0.43322,0.26279,0.15129,0.2054,0.55218],
+    [-0.12862,0.002,-0.11669,-0.55015,-0.80223,0.10139,-0.22081,0.07238,-0.11955,0.3469,0.62542,-0.80962,0.55541,-0.00513,0.38899,0.25796,1.04706],
+    [-0.46038,-0.2463,-0.57213,0.0327,-0.17974,-0.00756,-1.9146,0.22802,0.56854,0.02236,-1.46889,-0.20266,-0.1894,-0.1658,0.04365,0.09969,-0.85492],
+    [-0.13217,0.18993,0.62715,-0.06389,-0.63154,-0.32777,-0.50455,0.39001,-0.18154,-0.91598,-1.781,0.40074,0.06751,-0.21072,-0.01844,0.41512,-0.03228],
+    [-0.63942,0.29233,0.22511,-0.64641,0.01394,-0.55322,-0.01403,-1.06164,-0.2063,0.03701,-0.32275,-0.25244,0.17421,-0.14977,-0.18109,0.03938,1.16275],
+    [-0.14066,-0.14775,0.35221,0.10487,-0.11437,0.04334,0.36498,-0.2806,0.15296,0.11994,-0.89539,0.44559,-1.37807,0.43635,-0.13215,0.06722,0.04675],
+    [-0.04105,-0.07628,0.3589,0.26635,-0.14053,0.01147,0.10077,1.38324,-0.04244,0.24395,-0.09223,2.4861,0.09376,0.0791,0.02984,0.07814,0.12208],
+    [-0.30654,0.80404,0.26478,0.10827,0.09249,-0.05123,0.25127,-0.00714,-0.2344,1.23221,-0.99692,-0.24062,0.13202,-0.61686,0.05783,0.29334,0.6821],
+    [-0.70711,-0.32395,0.23775,0.20312,0.19126,0.38546,0.3449,-1.31436,-0.0721,0.0015,0.21502,0.06956,1.74333,0.18175,0.02358,0.16915,-0.63223],
+    [-0.51896,-0.31314,0.21364,0.14512,-0.09429,-0.13418,0.50099,0.79703,0.34005,-0.91136,0.27967,-1.04963,-0.46495,-0.0789,-0.04011,-0.27806,0.81581],
+    [-0.12597,0.22561,-0.03366,-0.70161,1.45872,-0.20328,-0.12226,1.5266,0.52599,-0.12421,0.08482,0.73141,0.15978,0.03258,0.03712,-0.33207,0.40709],
+    [-0.28901,-0.11994,0.44761,-0.027,-0.43657,0.21252,0.69447,-0.32844,0.06353,-0.09837,0.44999,1.36737,-0.3929,-0.1331,0.23208,0.26695,-0.57244],
+    [0.68993,-0.23441,0.26371,1.28498,-0.7563,-0.07455,-0.40926,0.04183,-0.26432,-0.19747,0.32948,-0.11701,-0.50506,0.1017,-0.14327,0.1188,0.22723],
+    [0.04921,0.57485,0.36349,-0.01644,3.18798,-0.58688,-0.13021,0.04053,-0.13934,-0.02485,0.04335,-0.53035,-0.10755,0.0312,-0.40479,0.04408,-0.68414],
+    [-0.31625,0.058,-0.36848,0.26849,0.08399,0.17238,0.43655,-0.55091,0.0083,-1.03208,-0.45364,-0.07935,0.44877,-0.44002,0.07988,-0.02181,-0.13473],
+    [0.56748,0.33816,-0.02845,0.06145,0.18232,1.03382,0.3437,-0.2614,-0.01368,-1.08401,-0.28989,-0.05981,-0.13953,0.16681,-0.00452,-0.15398,0.0858],
+    [0.8799,-0.71915,0.22621,0.23855,-0.8938,-0.47991,0.81521,0.25961,-0.92596,0.7907,-0.0971,-1.03825,-0.3385,-1.40262,-0.76777,-0.28235,0.5531],
+    [-0.40004,0.12503,-2.41013,0.54602,-0.31184,0.16704,-1.15273,0.58875,1.08255,0.37528,0.24752,0.09816,0.36557,0.22557,0.89712,0.50566,-0.77534],
+    [-0.26043,-0.22939,-0.21635,-0.13225,-0.2075,0.12801,-0.14051,-0.20676,-0.22711,-0.02449,-0.01013,0.18609,-0.11801,0.01024,-0.04239,-0.18123,-0.22672],
+    [0.25149,-1.10596,-0.8046,0.12291,0.60928,0.70878,-0.05234,-0.30381,0.1839,-0.22697,0.38694,0.57966,-1.30731,-1.73212,-0.13265,-0.50838,0.22852],
+    [-0.21625,0.33932,-1.58673,0.60631,0.02148,0.97154,-0.38761,0.41182,-0.26754,0.01427,0.59258,0.52725,-0.09232,1.14997,0.58111,0.44598,-0.66267],
+    [-1.18729,-0.07986,0.39708,-0.64146,-1.43885,0.64255,-0.07497,-0.03341,1.70713,0.56565,0.91753,-0.45444,-1.24558,1.68413,0.52636,-0.32798,-0.11867],
+    [-0.31767,0.6431,-0.92488,0.76702,0.20445,0.65737,-0.62139,0.80048,-0.14722,-0.07796,1.05845,0.41083,0.10686,0.22439,-0.19807,0.07675,-0.38653],
+    [-0.1026,-0.10623,-0.38996,0.96017,0.39469,0.40556,-0.0623,-0.47093,0.50031,-0.10258,1.02498,-0.0197,0.72974,0.18649,-0.27043,0.63599,-0.45194],
+    [-1.29919,1.5174,-0.11475,-1.05181,0.72464,-1.93053,0.65445,0.82658,-0.47834],
   ];
 
   // Local 26→16→8→1 detector, generated by tools/train-switches.py.
@@ -515,7 +515,7 @@ if (typeof registerProcessor === 'function') {
       this.hop = size / (2 * sampleRate);
       this.scale = 4 / (size * size);
       this.profile = new Float32Array(size/2+1);
-      this.x = new Float32Array(14);
+      this.x = new Float32Array(16);
       this.envelope = new Float32Array(26);
       this.hidden = new Float32Array(16);
       this.output = new Float32Array(8);
@@ -562,7 +562,7 @@ if (typeof registerProcessor === 'function') {
       x[24] = ratio(high, power);
       x[25] = ratio(crest, high);
       const confidence = net.predict(x, this.hidden, this.output, switchWeights);
-      return Math.min(1, Math.max(0, (confidence-.71)/.26));
+      return Math.min(1, Math.max(0, (confidence-.5)/.46));
     }
 
     apply(net) {
@@ -669,6 +669,9 @@ if (typeof registerProcessor === 'function') {
         middle < early && middle > late && hiss < earlyHiss && hiss > nextHiss;
       const nearby = this.keys || this.thump || metal || fading;
       if (!nearby && !this.snap) return;
+      for (let i=0; i<net.steady.length; i++) {
+        net.steady[i] = Math.min(previous[i], current[i], future[i]);
+      }
       const consonant = fricative || hissBand || hiss > Math.max(.36*middle, 2e-6);
       const speech = consonant || (this.voice && (!this.thump || bass < 4*body));
       // Keep speech above the rumble if it spans both neighbouring frames.
@@ -683,6 +686,8 @@ if (typeof registerProcessor === 'function') {
       const overlap = this.keys && learned && speech;
       const keyLevel = Math.min(1, middle/(this.level*.55+1e-10));
       const ringing = learned && !net.sibilant ? keyLevel*.92 : 0;
+      const loudKey = Math.min(1, Math.max(0, (this.level-.00025)*5100));
+      const broadHiss = net.sibilant || (hiss > .22*middle && Math.max(earlyHiss,nextHiss) > .15*hiss);
       // Look for tone energy above the learned key profile in all three
       // frames. Require more evidence outside an already recognised vowel.
       let carried = 0;
@@ -710,7 +715,7 @@ if (typeof registerProcessor === 'function') {
 
       for (let i=0; i<result.length; i++) {
         const hz = step*i;
-        let keep = 1;
+        let keep = 1, clean = 0;
         if (this.thump && bass > 2*body) {
           if (hz < 145) keep = .012;
           else if (hz < 240) keep = .12;
@@ -721,7 +726,7 @@ if (typeof registerProcessor === 'function') {
           const voiced = current[i] + .24*Math.min(previous[i],future[i]);
           const mask = voiced / (voiced + noise + 1e-12);
           const minimum = hz < 400 ? .77 : hz < 1000 ? .45 : consonant && hz > 2800 ? .85 : .025;
-          if (overlap && hz >= 400 && hz < 8000) {
+          if (overlap && i >= 2 && hz < 8000) {
             const local = around(current,i);
             x[0] = net.pitch[i];
             x[1] = ratio(current[i],profile[i]);
@@ -732,13 +737,15 @@ if (typeof registerProcessor === 'function') {
             x[6] = ratio(local,around(previous,i));
             x[7] = ratio(local,around(future,i));
             x[8] = ratio(current[i],middle/(scale*net.size));
-            const clean = net.predict(x, net.a, net.b, clatterWeights);
+            x[14] = net.coherence[i];
+            x[15] = ratio(net.steady[i],around(net.steady,i)*.25);
+            clean = net.predict(x, net.a, net.b, clatterWeights);
             // A stronger new peak on a matched strike needs a deeper cut.
             // Ease the static profile for bins with very clear speech.
             const weight = matched && hz > 620 && hz < 4500 ?
               Math.min(1, .14 + .6*previous[i]/(current[i]+1e-10)) : 1;
             const restored = mask + (1-mask)*clean**8*.6;
-            keep *= Math.max(minimum, restored*clean*clean*weight);
+            keep *= Math.max(minimum, hz < 400 ? mask : restored*clean*clean*weight);
           } else keep *= Math.max(minimum,mask);
           if (overlap && !this.thump && hz >= 500 && hz < 8000) {
             // A key adds a narrow peak to an ongoing vowel. Give one-sided
@@ -781,9 +788,34 @@ if (typeof registerProcessor === 'function') {
         if (this.snap && hz > 470) {
           const flank = Math.min(previous[i], future[i]) + .022*Math.max(previous[i], future[i]);
           const peak = Math.max(0, 1 - 1.1*flank/(current[i]+1e-10));
-          const depth = hz < 1050 ? .62 : hz > 4000 && net.sibilant ? .48 : .97;
+          const depth = hz < 1050 ? .62 : hz > 3200 && (broadHiss || fricative) ? .34 : .97;
           const tail = hz > 680 ? ringing*profile[i]*8/(profile[i]*8+current[i]+1e-10) : 0;
           keep *= 1 - this.snap*depth*Math.max(peak,tail);
+        }
+        if (hz >= 85 && hz < 8000 && !this.thump && !metal) {
+          const continuous = Math.max(0,net.coherence[i]);
+          const p = current[i], min = net.steady[i], ref = profile[i]+1e-10;
+          // Protect sustained consonants while cutting the short click.
+          if (hz > 1050 && !broadHiss && this.snap) {
+            keep *= 1-.8*this.snap*(1-continuous);
+          }
+          // Only recover low harmonics through a strike when a vowel is already present.
+          if (hz < 480 && this.voice && carried && continuous > .24) {
+            const balance = Math.min(1,1.8*min/(p+1e-10));
+            const harmonic = Math.min(1, min/(2*ref));
+            const tone = Math.min(1,(continuous+balance*.4)*harmonic*1.62);
+            keep = Math.max(tone,keep);
+            result[i] = Math.max(result[i],tone);
+          }
+          if (overlap && !net.sibilant && i >= 2 && min < p*.85 && ref > 1e-9) {
+            const noiseScore = (1-clean)*(1-continuous*.55)*(1-min/(p*.9+1e-10));
+            keep *= 1-.93*keyLevel*noiseScore;
+            if (hz < 400) {
+              const spike = Math.max(0,1-1.65*min/(p+1e-10));
+              keep *= 1-.98*loudKey*keyLevel*spike;
+            }
+            if (hz < 1000) keep *= 1-.62*(1-continuous)*keyLevel*Math.min(1,3*ref/(p+1e-10));
+          }
         }
         result[i] *= keep;
       }
@@ -799,6 +831,14 @@ if (typeof registerProcessor === 'function') {
       this.current = new Float32Array(bins);
       this.previous = new Float32Array(bins);
       this.future = new Float32Array(bins);
+      // Three half-overlapping spectra, no extra FFT or audio buffering.
+      const count = Math.min(bins, Math.ceil(8000*size/sampleRate)+2);
+      this.prevRe = new Float32Array(count);
+      this.prevIm = new Float32Array(count);
+      this.nextRe = new Float32Array(count);
+      this.nextIm = new Float32Array(count);
+      this.coherence = new Float32Array(count);
+      this.steady = new Float32Array(count);
       this.beforeTap = new Float32Array(bins);
       this.desk = new Percussion(size);
       this.firstHigh = Math.ceil(13500 * size / sampleRate);
@@ -828,6 +868,12 @@ if (typeof registerProcessor === 'function') {
       this.previous.fill(0);
       this.current.fill(0);
       this.future.fill(0);
+      this.prevRe.fill(0);
+      this.prevIm.fill(0);
+      this.nextRe.fill(0);
+      this.nextIm.fill(0);
+      this.coherence.fill(0);
+      this.steady.fill(0);
       this.beforeTap.fill(0);
       // Some input devices insert exact zeros between key presses. Keep
       // only the short-lived estimate, never across mute or device reset.
@@ -938,6 +984,20 @@ if (typeof registerProcessor === 'function') {
       }
     }
 
+    trackPhase(real, imag) {
+      const {prevRe,prevIm,nextRe,nextIm,current,previous,future,coherence} = this;
+      for (let i=0; i<coherence.length; i++) {
+        // A steady sinusoid advances by the same phase on both sides.
+        // Evaluate Re(previous * future * conj(current)^2) without atan2.
+        const a = prevRe[i]*nextRe[i] - prevIm[i]*nextIm[i];
+        const b = prevRe[i]*nextIm[i] + prevIm[i]*nextRe[i];
+        const r = real[i], s = imag[i];
+        coherence[i] = 2*(a*(r*r-s*s)+2*b*r*s)/(current[i]*(previous[i]+future[i])+1e-20);
+        prevRe[i] = r;
+        prevIm[i] = s;
+      }
+    }
+
     apply(real, imag, floor, gain, key, impact, isolated, keys) {
       const {size, band, current, previous, mask, result, energy, ambient, past, x} = this;
       energy.fill(0);
@@ -947,6 +1007,7 @@ if (typeof registerProcessor === 'function') {
         energy[band[i]] += current[i];
         ambient[band[i]] += floor[i];
       }
+      this.trackPhase(real, imag);
       // Avoid colouring clean input and wait for an actual room estimate.
       const total = energy[0] + energy[1] + energy[2];
       if (ambient[0] + ambient[1] + ambient[2] < size * size * 5e-8) {
@@ -1137,6 +1198,10 @@ if (typeof registerProcessor === 'function') {
       imag.fill(0);
       this.fft(-1);
       neural.ahead.fill(0);
+      for (let i=0; i<neural.nextRe.length; i++) {
+        neural.nextRe[i] = real[i];
+        neural.nextIm[i] = imag[i];
+      }
       for (let i=0; i<neural.future.length; i++) {
         neural.future[i] = real[i]*real[i] + imag[i]*imag[i];
         neural.ahead[neural.band[i]] += neural.future[i];
