@@ -49,14 +49,18 @@ function scene(hz) {
   return {voice,taps,starts,hiss}
 }
 
+function lowPass(x,cutoff) {
+  const f=cutoff/sampleRate
+  const fir=Array.from({length:65},(_,i)=>i===32 ? 2*f :
+    wave((i-32)*f)/(Math.PI*(i-32))*(.5-.5*Math.cos(Math.PI*i/32)))
+  return x.map((_,i)=>fir.reduce((sum,c,j)=>sum+c*(x[i+j-32]||0),0))
+}
+
 function measure({voice,taps,starts,hiss},limited) {
-  const hz=sampleRate, f=7600/hz
+  const hz=sampleRate
   if(limited) {
-    const fir=Array.from({length:65},(_,i)=>i===32 ? 2*f :
-      wave((i-32)*f)/(Math.PI*(i-32))*(.5-.5*Math.cos(Math.PI*i/32)))
-    const lowpass=x=>x.map((_,i)=>fir.reduce((sum,c,j)=>sum+c*(x[i+j-32]||0),0))
-    voice=lowpass(voice)
-    taps=lowpass(taps)
+    voice=lowPass(voice,7600)
+    taps=lowPass(taps,7600)
   }
   const clean=render(voice), mix=render(voice.map((v,i)=>v+taps[i]))
   let err=0,raw=0,projected=0,ref=0,signal=0,cross=0,fric=0,kept=0
@@ -185,9 +189,9 @@ function continuity(hz) {
 
 // Проверяем отдельно тихий обратный ход кнопки поверх меняющейся речи.
 // Из оценки щелчка исключаем проекцию на тот же голос без шума.
-function mouseRelease(hz) {
+function mouseRelease(hz,limited=false) {
   globalThis.sampleRate=hz
-  const voice=scene(hz).voice, taps=new Float32Array(voice.length)
+  let voice=scene(hz).voice, taps=new Float32Array(voice.length)
   const up=[]
   let seed=7348
   const noise=()=>((seed=Math.imul(seed,1664525)+1013904223>>>0)/2147483648)-1
@@ -205,6 +209,10 @@ function mouseRelease(hz) {
       }
     }
   }
+  if(limited) {
+    voice=lowPass(voice,8000)
+    taps=lowPass(taps,8000)
+  }
   const ref=render(voice), mix=render(voice.map((v,i)=>v+taps[i]))
   let residue=0,raw=0,original=0,retained=0
   for(const start of up) {
@@ -219,8 +227,9 @@ function mouseRelease(hz) {
     retained+=ab
   }
   const level=10*Math.log10(residue/raw)
-  console.log('Отпускание',hz,level.toFixed(2),(retained/original).toFixed(3))
-  assert.ok(level < -12,'Слышен обратный щелчок кнопки мыши')
+  console.log('Отпускание',hz,limited?'8k':'full',level.toFixed(2),(retained/original).toFixed(3))
+  const limit=limited || hz===96000 ? -18 : -12
+  assert.ok(level < limit,'Слышен обратный щелчок кнопки мыши')
   assert.ok(retained/original>.97,'С обратным щелчком теряется голос')
 }
 
@@ -245,4 +254,5 @@ for(const hz of [32000,44100,48000,96000]) {
   phaseContinuity(hz)
   continuity(hz)
   mouseRelease(hz)
+  mouseRelease(hz,true)
 }

@@ -4,7 +4,7 @@
 
 [![Скачать Mortcord для Windows x64](designs/windows.svg)](https://github.com/nookie14883/mortcord/releases/latest/download/Mortcord-Windows-x64.zip)
 
-[Что нового в 0.60.0](https://github.com/nookie14883/mortcord/releases/tag/v0.60.0) · [Помощь](docs/GUIDE.md) · [Новости](https://t.me/VKUP_AUTO) · [Все версии](https://github.com/nookie14883/mortcord/releases)
+[Что нового в 0.61.0](https://github.com/nookie14883/mortcord/releases/tag/v0.61.0) · [Помощь](docs/GUIDE.md) · [Новости](https://t.me/VKUP_AUTO) · [Все версии](https://github.com/nookie14883/mortcord/releases)
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="designs/white.png">

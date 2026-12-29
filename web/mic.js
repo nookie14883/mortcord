@@ -678,7 +678,18 @@ if (typeof registerProcessor === 'function') {
         Math.min(earlyHiss,nextHiss) > Math.max(1e-6,.09*hiss) &&
         hiss > .13*middle && middle > 2.5*Math.max(1e-7,Math.min(early,late)) &&
         low+body < .4*middle;
-      if (!nearby && !this.snap && !maskedClick) {
+      // A switch release produces a second transient after the strike.
+      // On full-band mics require a matching midrange attack. When the
+      // top octave is missing, also use the switch model on isolated clicks.
+      const sinceStrike = net.strikeAge/sampleRate;
+      const limited = air < .16*hiss;
+      const release = sinceStrike > .025 && sinceStrike < .155 && low+body > middle &&
+        hiss < .45*middle && hiss > Math.max(1e-7,7*Math.min(earlyHiss,nextHiss)) &&
+        (limited || middle > 2*Math.min(early,late));
+      const burst = limited && this.snap > .45 && low+body < .6*middle && hiss > .11*middle &&
+        middle > 2.5*Math.max(1e-7,Math.min(early,late));
+      const switchClick = !net.sibilant && (burst || release);
+      if (!nearby && !this.snap && !maskedClick && !switchClick) {
         this.contour.fill(0);
         return;
       }
@@ -830,9 +841,9 @@ if (typeof registerProcessor === 'function') {
             if (hz < 1000) keep *= 1-.62*(1-continuous)*keyLevel*Math.min(1,3*ref/(p+1e-10));
           }
         }
-        if (maskedClick && hz > 620 && hz < 8300) {
+        if ((maskedClick || switchClick) && hz > (switchClick ? 580 : 620) && hz < 8300) {
           const side = Math.min(previous[i],future[i]) + .015*Math.max(previous[i],future[i]);
-          keep *= 1-.96*Math.max(0, 1-2*side/(current[i]+1e-10));
+          keep *= 1-.96*Math.max(0, 1-(switchClick ? 1.32 : 2)*side/(current[i]+1e-10));
         }
         result[i] *= keep;
         // A series of short strikes can drive independent masks to zero
