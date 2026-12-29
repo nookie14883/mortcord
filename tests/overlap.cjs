@@ -1,5 +1,6 @@
 // Работа микрофона поверх меняющейся речи, без устройств и записей.
 const assert=require('node:assert/strict')
+const {disturbance}=require('./quiet.cjs')
 let Mic
 globalThis.AudioWorkletProcessor=class {constructor(){this.port={postMessage(){}}}}
 globalThis.registerProcessor=(name,ctor)=>{if(name==='mortcord-mic') Mic=ctor}
@@ -364,9 +365,51 @@ for(const hz of [32000,44100,48000,96000]) {
   mouseRelease(hz)
   mouseRelease(hz,true)
 }
+// Сравниваем с той же фразой без шороха. В каждом окне исключаем
+// случайную корреляцию шума с речью и проверяем, что голос не исчез.
+function friction(rate,kind) {
+  globalThis.sampleRate=rate
+  const noise=disturbance(rate,kind,91383,3.2)
+  let phase=0
+  const sin=x=>Math.sin(2*Math.PI*x)
+  const voice=noise.map((x,i)=>{
+    const t=i/rate
+    phase+=(138+26*sin(.83*t)+6*sin(2.7*t))/rate
+    const onset=Math.max(0,Math.min(1,(t-.4)/.014,(3.1-t)/.014))
+    const breath=.78+.32*sin(3.14*t)
+    return onset*breath*(.054*sin(phase)+.036*sin(3*phase)+.018*sin(6*phase)+.009*sin(12*phase)+.004*sin(22*phase))
+  })
+  const clean=render(voice)
+  const mixed=render(voice.map((x,i)=>x+noise[i]))
+  let residual=0,power=0,voiceGain=0,voicePower=0,error=0,near=1,total=0
+  for(let at=Math.round(rate*.48);at<rate*2.96;at+=Math.round(rate*.06)){
+    let cc=0,cm=0,nn=0,cn=0,mn=0
+    for(let j=at;j<at+Math.round(rate*.06);j++){
+      const c=clean[j],m=mixed[j],n=noise[j]
+      cc+=c*c;cm+=c*m;nn+=n*n;cn+=c*n;mn+=m*n
+      error+=(c-m)**2
+      total+=voice[j]*voice[j]
+    }
+    near=Math.min(near,cm/(cc+1e-12))
+    voiceGain+=cm
+    voicePower+=cc
+    residual+=(mn-cn*cm/(cc+1e-12))**2/(nn-cn*cn/(cc+1e-12)+1e-12)
+    power+=nn
+  }
+  const db=v=>+(10*Math.log10(v+1e-16)).toFixed(2)
+  return {rate,kind,noise:db(residual/power),error:db(error/voicePower),
+    voice:+(voiceGain/voicePower).toFixed(3),near:+near.toFixed(3),clean:db(voicePower/total)}
+}
+
 longPress(false)
 longPress(true)
 for(const hz of [44100,48000]) {
   rapidClicks(hz,false)
   rapidClicks(hz,true)
+  for(const [kind,limit] of Object.entries({cloth:-11.5,paper:-12,pad:-5,scrape:-15})) {
+    const part=friction(hz,kind)
+    console.log(part)
+    assert.ok(part.noise<limit && part.error<-14,'Слишком громкий шорох '+kind)
+    assert.ok(part.voice>.92 && part.near>.84 && part.clean>-.1,'Теряется речь на фоне '+kind)
+  }
 }

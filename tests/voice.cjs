@@ -1,6 +1,7 @@
 // Запускать отдельно на пустом экземпляре Mortcord. Микрофоны синтетические.
 const { chromium } = require('playwright-core')
 const assert = require('node:assert/strict')
+const { quietCall } = require('./quiet.cjs')
 const { setTimeout: delay } = require('node:timers/promises')
 const host = 'http://127.0.0.1:4142'
 
@@ -76,6 +77,7 @@ function observeAudio(synthetic) {
   }
   const start = AudioBufferSourceNode.prototype.start
   AudioBufferSourceNode.prototype.start = function (...args) {
+    if (this.context===window.testTone?.output.context) return start.apply(this,args)
     const data = this.buffer.getChannelData(0)
     const cue = {duration:Math.round(1000 * this.buffer.duration), peak:data.reduce((peak,x)=>Math.max(peak,Math.abs(x)),0)}
     cue.sink=this.context.sinkId
@@ -148,6 +150,7 @@ function observeAudio(synthetic) {
       tone.start()
       await source.resume()
       window.amplitude = gain.gain
+      window.testTone = {gain,output}
       const track = output.stream.getAudioTracks()[0]
       const stop = track.stop.bind(track)
       track.stop = () => { stop(); source.close() }
@@ -500,6 +503,8 @@ async function checkTransmission(sender,receiver) {
   await sender.check('#micNoise')
   await sender.waitForFunction(()=>window.oldMic.readyState === 'ended' && window.mic.readyState === 'live')
   await audible(receiver,'Смена обработки микрофона во время звонка')
+  await quietCall(sender,receiver)
+  await audible(receiver,'Голос после щелчков и шелеста')
   await sender.click('[data-mode=ptt]')
   await sender.click('#micKey')
   await sender.keyboard.press('Control+Shift+KeyM')

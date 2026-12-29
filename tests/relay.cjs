@@ -1,6 +1,7 @@
 // Отдельный пустой экземпляр --test-ui запускает tests/check.cjs.
 const {chromium} = require('playwright-core')
 const assert = require('node:assert/strict')
+const { quietCall } = require('./quiet.cjs')
 const {setTimeout: delay} = require('node:timers/promises')
 const host = 'http://127.0.0.1:4142'
 let stage = 'Запуск'
@@ -40,6 +41,7 @@ function simulate(hz) {
     tone.frequency.value = hz
     gain.gain.value = .18
     window.testLevel = value => { gain.gain.value = value }
+    window.testTone = {gain,output}
     tone.connect(gain).connect(output)
     tone.start()
     await ctx.resume()
@@ -55,7 +57,7 @@ function simulate(hz) {
   AudioNode.prototype.connect = function (to,...args) {
     if (to !== this.context.destination) return connect.call(this,to,...args)
     if (meter?.context !== this.context) {
-      meter = this.context.createAnalyser()
+      meter = window.playbackMeter = this.context.createAnalyser()
       meter.fftSize = 2048
       meter.smoothingTimeConstant = 0
       connect.call(meter,to)
@@ -289,6 +291,9 @@ async function main() {
       const span = s.posts[7].time-s.posts[0].time
       assert.ok(span>250 && span<3500,'Частота запросов резервного канала')
     }
+    stage = 'Шумы в паузе'
+    await quietCall(peer,owner)
+    await sound()
     stage = 'Личная громкость резервного голоса'
     await owner.locator('#channels .listener').filter({hasText:'Борис'}).click({button:'right'})
     const volume=owner.locator('#listenVolume')

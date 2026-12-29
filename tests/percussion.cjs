@@ -95,7 +95,14 @@ function checkMemory() {
     memory.voiced=memory.remaining=memory.hold=.06
     memory.ready=true
     memory.update(new Float32Array(24).fill(.5))
+    const guard=net.desk.guard
+    for(const key of ['samples','quarters','input','hidden','output']) guard[key].fill(.5)
+    guard.active=guard.recent=true
+    guard.time=guard.lastBand=guard.confidence=1
     action()
+    assert.ok(!guard.active && !guard.recent && !guard.time && !guard.lastBand && !guard.confidence)
+    for(const key of ['samples','quarters','input','hidden','output'])
+      assert.ok(guard[key].every(x=>x===0),'Остались данные детектора речи '+key)
     for(const key of ['history','tones','input','scores','gates'])
       assert.ok(memory[key].every(x=>x===0),'После сброса осталось состояние '+key)
     assert.ok(!memory.ready && !memory.hold && !memory.voiced && !memory.remaining)
