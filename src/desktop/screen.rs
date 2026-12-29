@@ -239,7 +239,8 @@ struct Slot {
 // cannot accumulate a recording. Silence, pause and stream teardown are local.
 struct Sound {
     live: Arc<AtomicBool>,
-    packets: std::sync::mpsc::Receiver<Vec<u8>>,
+    packets: std::sync::mpsc::Receiver<loopback::Packet>,
+    message: webview::AudioMessage,
     epoch: u32,
     waiting: Option<Instant>,
 }
@@ -260,6 +261,7 @@ fn start_sound(target: Arc<Target>, epoch: u32, app: Arc<loopback::Application>)
     let done = Arc::clone(&target);
     let enabled = Arc::clone(&live);
     let stopped = Arc::clone(&live);
+    let message = webview::AudioMessage::new(target.id, epoch);
     loopback::start(
         app,
         Arc::clone(&live),
@@ -267,7 +269,7 @@ fn start_sound(target: Arc<Target>, epoch: u32, app: Arc<loopback::Application>)
             if !enabled.load(Ordering::Acquire) || !target.active() {
                 return false;
             }
-            if bytes.len() == 3840 && send.try_send(bytes.to_vec()).is_ok() {
+            if send.try_send(*bytes).is_ok() {
                 return target.wake(SOUND);
             }
             true
@@ -281,6 +283,7 @@ fn start_sound(target: Arc<Target>, epoch: u32, app: Arc<loopback::Application>)
     Some(Sound {
         live,
         packets,
+        message,
         epoch,
         waiting: None,
     })
@@ -307,8 +310,7 @@ pub(super) fn audio(id: u32) {
         } else if source.waiting.is_none()
             && let Ok(packet) = source.packets.try_recv()
         {
-            let data = crate::files::encode_base64url(&packet);
-            if webview::post_screen(&format!("screen:pcm:{id}:{epoch}:{data}")) {
+            if source.message.send(&packet) {
                 source.waiting = Some(Instant::now());
             } else {
                 slot.sound = None;

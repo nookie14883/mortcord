@@ -278,7 +278,7 @@ function rapidClicks(hz,limited) {
   const result=measureRelease(voice,keys,up,.024)
   const level=10*Math.log10(result.power)
   console.log('Быстрые клики',hz,limited?'8k':'full',level.toFixed(2),result.voice.toFixed(3))
-  assert.ok(level < (limited ? -6.5 : -9),'Щелчки слышны поверх шипящей')
+  assert.ok(level < (limited ? -8 : -10),'Щелчки слышны поверх шипящей')
   assert.ok(result.voice>.79 && result.clean>.82,'Теряется шипящая')
 }
 

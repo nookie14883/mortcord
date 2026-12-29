@@ -7,9 +7,12 @@ function keyLabel(code) {
     code.replace(/^Key|^Digit/,'')
 }
 const toggle=(id,text)=>`<label class="mic-toggle"><span>${text}</span><input id="mic${id}" type="checkbox" role="switch"></label>`
-const range=(id,label,min,max)=>`<div class="mic-range"><label for="mic${id}">${label}</label>
-    <output for="mic${id}" id="read${id}"></output>
+const range=(id,label,min,max,initial=100)=>{
+  const reset=`${label} · вернуть ${initial} ${id==='Threshold'?'дБ':'%'}`
+  return `<div class="mic-range"><label for="mic${id}">${label}</label>
+    <button type="button" class="mic-value" id="read${id}" data-initial="${initial}" title="${reset}" aria-label="${reset}"></button>
     <input id="mic${id}" type="range" min="${min}" max="${max}" step="1"></div>`
+}
 
 const wheelState=new WeakMap()
 export function volumeStep(e,control) {
@@ -168,7 +171,7 @@ export function audioControls(voice,dialog,modal,notify) {
     if(interval) display=setInterval(updateDisplay,interval)
   }
   function updateDisplay() {
-    if(document.hidden) return schedule(0)
+    if(document.hidden || voice.windowHidden) return schedule(0)
     const el=dialog.open && panel()
     if(!el && mic.testing) mic.test(false)
     if(!el && mic.canReplay) mic.dismissReport()
@@ -199,6 +202,12 @@ export function audioControls(voice,dialog,modal,notify) {
   // In background only Windows reports the state of the selected non-text key.
   // Expire a stale press if the host stops reporting while the window is hidden.
   native?.addEventListener('message',e=>{
+    if(e.data==='window:background' || e.data==='window:foreground') {
+      voice.windowHidden=e.data==='window:background'
+      updateDisplay()
+      if(!voice.windowHidden) draw()
+      return
+    }
     if(e.data==='ptt:up') {
       nativeDown=false
       if(!localDown) mic.press(false)
@@ -334,7 +343,7 @@ export function audioControls(voice,dialog,modal,notify) {
   }
   function draw() {
     const el=panel()
-    if(!el || !dialog.open || document.hidden) return
+    if(!el || !dialog.open || document.hidden || voice.windowHidden) return
     const s=mic.settings
     for(const button of el.querySelectorAll('[data-mode]')) button.setAttribute('aria-pressed',String(s.mode===button.dataset.mode))
     byId('micManual').hidden=!!s.calibrate
@@ -342,7 +351,9 @@ export function audioControls(voice,dialog,modal,notify) {
     byId('pttOptions').hidden=s.mode!=='ptt'
     drawKey()
     for(const id of ['Noise','Agc','Echo','Global','Calibrate']) byId('mic'+id).checked=s[id.toLowerCase()]
-    byId('micTone').value=s.tone
+    const tone=byId('micTone')
+    tone.value=s.tone
+    tone.title=tone.selectedOptions[0]?.title || ''
     byId('micBalance').checked=voice.balance!==false
     for(const id of ['Threshold','Gain']) {
       const val=s[id.toLowerCase()]
@@ -494,36 +505,39 @@ export function audioControls(voice,dialog,modal,notify) {
       </label>
       <div id="micManual">
         <div class="mic-levels">
-          <div id="voiceGate">${range('Threshold','Порог активации',-70,-15)}</div>
+          <div id="voiceGate">${range('Threshold','Порог активации',-70,-15,-45)}</div>
           ${range('Gain','Усиление',0,200)}
         </div>
         ${toggle('Agc','Автогромкость устройства')}
       </div>
       <div class="mic-filters">
         <label class="mic-toggle mic-noise">
-          <span>Подавление шума<small id="noiseHint">Нейросеть на ПК приглушает стук клавиш и щелчки мыши</small></span>
+          <span>Подавление шума<small id="noiseHint">Нейросеть на ПК · щелчки клавиш и мыши</small></span>
           <input id="micNoise" type="checkbox" role="switch" aria-label="Подавление шума" aria-describedby="noiseHint">
         </label>
         ${toggle('Echo','Подавление эха')}
         <label class="mic-tone">Звучание
           <select id="micTone">
             <optgroup label="Обработка голоса">
-              <option value="natural">Естественный</option>
+              <option value="natural" title="Без изменения тембра">Естественный</option>
               <option value="studio" title="Ровнее громкость и мягче свистящие звуки">Студия</option>
-              <option value="warm">Тёплый</option>
-              <option value="clear">Чёткий</option>
+              <option value="broadcast" title="Больше глубины и ровная громкость">Эфир</option>
+              <option value="soft" title="Смягчает резкий голос и свистящие звуки">Мягкий</option>
+              <option value="focus" title="Меньше баса, отчётливее слова">Фокус</option>
+              <option value="warm" title="Больше низких частот">Тёплый</option>
+              <option value="clear" title="Подчёркивает согласные">Чёткий</option>
             </optgroup>
             <optgroup label="Высота голоса">
-              <option value="lower">Ниже</option>
-              <option value="higher">Выше</option>
+              <option value="lower" title="На три полутона ниже">Ниже</option>
+              <option value="higher" title="На три полутона выше">Выше</option>
             </optgroup>
           </select>
         </label>
       </div>
-      ${toggle('Balance','Выровнять голоса<small>Меньше перепадов громкости между собеседниками</small>')}
+      ${toggle('Balance','Выровнять голоса<small>Меньше перепадов громкости</small>')}
       <div class="output-levels">
         ${range('Voices','Голоса',0,200)}
-        <div class="cue-volume">${range('Cues','Сигналы',0,100)}
+        <div class="cue-volume">${range('Cues','Сигналы',0,100,75)}
           <button type="button" class="secondary" id="cuePreview" title="Послушать звук входа" aria-label="Послушать звук входа">${icon('volume',18)}</button>
         </div>
       </div>
@@ -537,6 +551,14 @@ export function audioControls(voice,dialog,modal,notify) {
       if(!button) return
       if(button.id==='micKey') {capturing=!capturing;drawKey();return}
       cancelCapture()
+      if(button.dataset.initial) {
+        const slider=button.closest('.mic-range').querySelector('input')
+        if(slider.matches(':disabled') || slider.value===button.dataset.initial) return
+        slider.value=button.dataset.initial
+        slider.dispatchEvent(new Event('input',{bubbles:true}))
+        slider.dispatchEvent(new Event('change',{bubbles:true}))
+        return
+      }
       if(button.dataset.mode) await apply({mode:button.dataset.mode})
       if(button.id==='cuePreview') await listen()
       if(button.id==='micFix') {

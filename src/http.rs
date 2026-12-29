@@ -74,6 +74,7 @@ fn asset(path: &str) -> Option<(&'static str, &'static str)> {
         "/style.css" => ("text/css", STYLES),
         "/profile.js" => ("text/javascript", include_str!("../web/profile.js")),
         "/protocol.js" => ("text/javascript", include_str!("../web/protocol.js")),
+        "/base64.js" => ("text/javascript", include_str!("../web/base64.js")),
         "/sealed.js" => ("text/javascript", include_str!("../web/sealed.js")),
         "/files.js" => ("text/javascript", include_str!("../web/files.js")),
         "/roles.js" => ("text/javascript", include_str!("../web/roles.js")),

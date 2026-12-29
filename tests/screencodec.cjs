@@ -17,12 +17,35 @@ async function main() {
     await page.route('**/*',route=>{
       const url = route.request().url()
       if (url === host) return route.fulfill({contentType:'text/html',body:'<!doctype html><title>VP8</title>'})
-      for (const file of ['screencodec.js','screenrelay.js']) if (url === host+file)
+      for (const file of ['screencodec.js','screenrelay.js','base64.js']) if (url === host+file)
         return route.fulfill({contentType:'text/javascript',path:path.resolve(__dirname,'../web',file)})
       errors.push('Внешний запрос')
       return route.abort()
     })
     await page.goto(host)
+    await page.evaluate(async () => {
+      const {base64,unbase64,packet64}=await import('/base64.js')
+      const encode=Uint8Array.prototype.toBase64, decode=Uint8Array.fromBase64
+      try {
+        for(const fallback of [false,true]) {
+          if(fallback) Uint8Array.prototype.toBase64=Uint8Array.fromBase64=undefined
+          for(const n of [0,1,2,3,512,3840,8191,8192,8193,32784,44528]) {
+            const bytes=Uint8Array.from({length:n+7},(_,i)=>i*37).subarray(5,5+n)
+            const expected=btoa(String.fromCharCode(...bytes))
+            for(const url of [false,true]) {
+              const wire=url ? expected.replaceAll('+','-').replaceAll('/','_').replace(/=+$/,'') : expected
+              const result=unbase64(wire,url)
+              if(base64(bytes,url)!==wire || result.length!==n || !result.every((b,i)=>b===bytes[i]))
+                throw Error('Base64 round trip '+n)
+            }
+            if(packet64(bytes.subarray(0,12),bytes.slice(12).buffer)!==expected) throw Error('Packet header '+n)
+          }
+        }
+      } finally {
+        Uint8Array.prototype.toBase64=encode
+        Uint8Array.fromBase64=decode
+      }
+    })
     const result = await page.evaluate(async () => {
       const {screenCodecAvailable,encodeScreen,decodeScreen,SCREEN_FPS} = await import('/screencodec.js')
       const {publisher,createScreenRelay} = await import('/screenrelay.js')
@@ -219,7 +242,8 @@ async function main() {
             emit(new Uint8Array(32),false)
             check(applied===intent.profile && !tx.take(1024,performance.now()),'Остаток прежнего кадра или дельты')
             emit(new Uint8Array(64),true)
-            check(tx.take(1024,performance.now())?.length===82,'Новый ключевой кадр не отправлен')
+            const packet=tx.take(44500,performance.now())
+            check(packet?.length===82 && packet.buffer.byteLength===82,'Лишняя память под малый кадр')
             tx.close()
 
             // Hold one exchange carrying stream audio. Neither a stale

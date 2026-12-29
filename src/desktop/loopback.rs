@@ -29,6 +29,7 @@ use windows::{
 const RATE: u32 = 48_000;
 const ALIGN: usize = 4;
 const PACKET: usize = RATE as usize / 50 * ALIGN; // 20 ms, interleaved stereo PCM16
+pub(super) type Packet = [u8; PACKET];
 const FORMAT: WAVEFORMATEX = WAVEFORMATEX {
     wFormatTag: WAVE_FORMAT_PCM as u16,
     nChannels: 2,
@@ -169,7 +170,7 @@ impl Application {
 pub(super) fn start(
     app: Arc<Application>,
     live: Arc<AtomicBool>,
-    mut emit: impl FnMut(&[u8]) -> bool + Send + 'static,
+    mut emit: impl FnMut(&Packet) -> bool + Send + 'static,
     ended: impl FnOnce() + Send + 'static,
 ) -> std::result::Result<(), ()> {
     if !supported() || !app.current() || !live.load(Ordering::Acquire) {
@@ -264,7 +265,7 @@ fn activate(live: &AtomicBool, pid: u32) -> Result<IAudioClient> {
 }
 
 struct Packets {
-    bytes: [u8; PACKET],
+    bytes: Packet,
     used: usize,
 }
 
@@ -276,7 +277,12 @@ impl Packets {
         }
     }
 
-    fn push(&mut self, mut bytes: &[u8], flags: u32, mut emit: impl FnMut(&[u8]) -> bool) -> bool {
+    fn push(
+        &mut self,
+        mut bytes: &[u8],
+        flags: u32,
+        mut emit: impl FnMut(&Packet) -> bool,
+    ) -> bool {
         if flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0 {
             self.used = 0;
         }
@@ -314,7 +320,7 @@ fn prepare(live: &AtomicBool, pid: u32) -> Result<(IAudioClient, IAudioCaptureCl
 fn capture(
     live: &AtomicBool,
     app: &Application,
-    emit: &mut impl FnMut(&[u8]) -> bool,
+    emit: &mut impl FnMut(&Packet) -> bool,
 ) -> Result<()> {
     // Declare the event first so the client never outlives its event handle.
     let event = unsafe { Owned::new(CreateEventW(None, false, false, None)?) };

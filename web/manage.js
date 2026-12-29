@@ -87,6 +87,19 @@ export function management({context,dialog,modal,api,refresh,notify,escape,actio
     </div>`
   }
   let origin,trigger,signature
+  // An automatic read receipt can arrive while the pointer is on its
+  // way to another action. Keep the layout stable until the next open.
+  // Permission, channel and session changes still invalidate the menu.
+  function showRead(action,unread) {
+    if(menu.hidden) return unread
+    const button=menu.querySelector('[data-action="'+action+'"]')
+    if(button && button.disabled===!!unread) {
+      const focused=document.activeElement===button
+      button.disabled=!unread
+      if(focused) menu.querySelector('button:enabled')?.focus({preventScroll:true})
+    }
+    return !!button
+  }
   function close(focus=false) {
     if(menu.hidden) return
     menu.hidden=true
@@ -113,7 +126,7 @@ export function management({context,dialog,modal,api,refresh,notify,escape,actio
       sid=current.id
       const r=access(current,state.me)
       heading=current.name
-      if(mentions.server(sid).unread) rows+=item('readServer','check','Всё прочитано',sid)
+      if(showRead('readServer',mentions.server(sid).unread)) rows+=item('readServer','check','Всё прочитано',sid)
       if(r.allowed('invite')) rows+=item('invite','invite','Пригласить друзей')
       if(r.allowed('avatar')) rows+=item('avatar','image','Изменить аватар')+item('serverBanner','cover','Изменить шапку')
       if(r.allowed('channels')) rows+=item('channel','hash','Создать канал','text')+item('section','folder','Создать раздел')
@@ -172,7 +185,7 @@ export function management({context,dialog,modal,api,refresh,notify,escape,actio
         if(!rights.member.voiceMuted && !voice.mic.listener) rows=item('voice','volume','Подключиться',id)
         rows+=item('listenVoice','headphones','Войти слушателем',id)
       }
-      if(mentions.channel(id).unread) rows+=item('readChannel','check','Отметить прочитанным',id)
+      if(showRead('readChannel',mentions.channel(id).unread)) rows+=item('readChannel','check','Отметить прочитанным',id)
       if(c.canManage) {
         rows+=item('editChannel','settings','Настроить канал',id)+item('accessChannel','shield','Доступ по ролям',id)
         if(c.kind==='voice' && admin(rights)) rows+=item('magicSettings','magic','Настроить Магию',id)
@@ -265,7 +278,7 @@ export function management({context,dialog,modal,api,refresh,notify,escape,actio
     if(['Escape','Tab','ArrowDown','ArrowUp','Home','End'].includes(e.key)) {
       e.preventDefault();e.stopPropagation()
       if(e.key==='Escape') return close(true)
-      const buttons=[...menu.querySelectorAll('button,input')]
+      const buttons=[...menu.querySelectorAll('button:enabled,input:enabled')]
       const i=buttons.indexOf(document.activeElement)
       if(e.key==='Tab') {
         const next=buttons[i+(e.shiftKey?-1:1)]

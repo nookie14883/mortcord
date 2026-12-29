@@ -41,6 +41,7 @@ if (typeof registerProcessor === 'function') {
       this.watch = false;
       this.channels = Array.from({length:SLOTS}, () => channel(0));
       this.port.onmessage = ({data}) => {
+        if (data === 'stop') { this.closed = true; return; }
         if (typeof data.watch === 'boolean') {
           this.watch = data.watch;
           this.frames = this.energy = this.speech = this.hold = 0;
@@ -80,6 +81,10 @@ if (typeof registerProcessor === 'function') {
       if (talking !== (this.hold > 0)) this.port.postMessage(this.hold > 0);
     }
     process(inputs, outputs) {
+      if (this.closed) {
+        this.port.postMessage('stopped');
+        return false;
+      }
       const mix = outputs[0][0];
       let energy = 0;
       let active = false;
@@ -224,12 +229,16 @@ export async function playback(context, balance) {
       input?.disconnect();
     },
     balance(value) {node.port.postMessage({balance:value});},
-    close() {
+    close(retire) {
       node.onprocessorerror = null;
       node.port.onmessage = null;
-      node.disconnect();
-      node.port.close();
+      listener = null;
+      for (const input of sources.keys()) input.disconnect(node);
       sources.clear();
+      if (!failed && retire) return retire(node);
+      node.port.postMessage('stop');
+      node.port.close();
+      node.disconnect();
     }
   };
 }

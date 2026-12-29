@@ -18,6 +18,15 @@ const PARTIAL_TTL: u64 = 15 * 60;
 const HEADER: usize = 72;
 const MAGIC: &[u8; 8] = b"MCFILE01";
 const BASE64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+const DIGITS: [u8; 256] = {
+    let mut table = [u8::MAX; 256];
+    let mut i = 0;
+    while i < BASE64.len() {
+        table[BASE64[i] as usize] = i as u8;
+        i += 1;
+    }
+    table
+};
 const BAD: &str = "Некорректный фрагмент вложения";
 const MISSING: &str = "Вложение недоступно или срок хранения истёк";
 const STORAGE: &str = "Не удалось записать вложение";
@@ -42,45 +51,60 @@ fn decode(value: &str, expected: usize) -> Result<Vec<u8>, &'static str> {
     if value.len() != (8 * expected).div_ceil(6) {
         return Err(BAD);
     }
-    let mut bytes = Vec::with_capacity(expected);
-    let (mut bits, mut count) = (0u16, 0);
-    for c in value.bytes() {
-        let n = match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'-' => 62,
-            b'_' => 63,
-            _ => return Err(BAD),
-        };
-        bits = bits << 6 | u16::from(n);
-        count += 6;
-        if count >= 8 {
-            count -= 8;
-            bytes.push((bits >> count) as u8);
+    let mut bytes = vec![0; expected];
+    let (input, tail) = value.as_bytes().as_chunks::<4>();
+    let (output, last) = bytes.as_chunks_mut::<3>();
+    let digit = |n: u8| DIGITS[n as usize];
+    for (&[a, b, c, d], dest) in input.iter().zip(output) {
+        let (a, b, c, d) = (digit(a), digit(b), digit(c), digit(d));
+        if a | b | c | d > 63 {
+            return Err(BAD);
         }
+        *dest = [a << 2 | b >> 4, b << 4 | c >> 2, c << 6 | d];
     }
-    if bits & ((1 << count) - 1) != 0 {
-        return Err(BAD);
+    if !tail.is_empty() {
+        let a = digit(tail[0]);
+        let b = digit(tail[1]);
+        let c = tail.get(2).copied().map_or(0, digit);
+        if a | b | c > 63 || (last.len() == 1 && b & 15 != 0) || c & 3 != 0 {
+            return Err(BAD);
+        }
+        last[0] = a << 2 | b >> 4;
+        if last.len() == 2 {
+            last[1] = b << 4 | c >> 2;
+        }
     }
     Ok(bytes)
 }
 
-pub(crate) fn encode_base64url(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity((8 * bytes.len()).div_ceil(6));
-    let (mut bits, mut count) = (0usize, 0);
-    for &byte in bytes {
-        bits = bits << 8 | usize::from(byte);
-        count += 8;
-        while count >= 6 {
-            count -= 6;
-            out.push(BASE64[(bits >> count) & 63] as char);
+// Encode into the final byte string or directly into a WebView2 UTF-16 message.
+pub(crate) fn encode_into<T: From<u8>>(bytes: &[u8], out: &mut [T]) {
+    assert_eq!(out.len(), (8 * bytes.len()).div_ceil(6));
+    let digit = |n: u8| T::from(BASE64[(n & 63) as usize]);
+    let (input, tail) = bytes.as_chunks::<3>();
+    let (output, last) = out.as_chunks_mut::<4>();
+    for (&[a, b, c], dest) in input.iter().zip(output) {
+        *dest = [
+            digit(a >> 2),
+            digit(a << 4 | b >> 4),
+            digit(b << 2 | c >> 6),
+            digit(c),
+        ];
+    }
+    if let Some(&a) = tail.first() {
+        let b = tail.get(1).copied().unwrap_or(0);
+        last[0] = digit(a >> 2);
+        last[1] = digit(a << 4 | b >> 4);
+        if tail.len() == 2 {
+            last[2] = digit(b << 2);
         }
     }
-    if count > 0 {
-        out.push(BASE64[(bits << (6 - count)) & 63] as char);
-    }
-    out
+}
+
+pub(crate) fn encode_base64url(bytes: &[u8]) -> String {
+    let mut out = vec![0; (8 * bytes.len()).div_ceil(6)];
+    encode_into(bytes, &mut out);
+    String::from_utf8(out).expect("ASCII alphabet")
 }
 
 pub(crate) fn linked(meta: &fs::Metadata) -> bool {
@@ -573,6 +597,31 @@ mod tests {
         for size in [1, 2, 3, 17, CHUNK + TAG] {
             let bytes: Vec<_> = (0..size).map(|i| i as u8).collect();
             assert_eq!(decode(&encode(&bytes), size).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn canonical_tail_bits_and_alphabet_in_every_position() {
+        for (raw, encoded) in [
+            ("", ""),
+            ("f", "Zg"),
+            ("fo", "Zm8"),
+            ("foo", "Zm9v"),
+            ("foob", "Zm9vYg"),
+            ("fooba", "Zm9vYmE"),
+            ("foobar", "Zm9vYmFy"),
+        ] {
+            assert_eq!(encode(raw.as_bytes()), encoded);
+            assert_eq!(decode(encoded, raw.len()).unwrap(), raw.as_bytes());
+            for at in 0..encoded.len() {
+                let mut bad = encoded.to_owned();
+                bad.replace_range(at..at + 1, "/");
+                assert!(decode(&bad, raw.len()).is_err());
+            }
+        }
+        for (n, &ch) in BASE64.iter().enumerate() {
+            assert_eq!(decode(&format!("A{}", ch as char), 1).is_ok(), n & 15 == 0);
+            assert_eq!(decode(&format!("AA{}", ch as char), 2).is_ok(), n & 3 == 0);
         }
     }
 

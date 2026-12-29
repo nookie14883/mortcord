@@ -84,7 +84,7 @@ for(const row of rows) {
   const quiet=row.level<1
   assert.ok(row.tapDb < (quiet ? -23 : -20),'Слышны нажатия после долгой печати')
   assert.ok(row.errorDb < (quiet ? -11 : -7.5),'Искажения при наложении клавиш на речь')
-  assert.ok(row.clean>.98 && row.voice>.79 && row.min>.21,'При печати теряются фрагменты голоса')
+  assert.ok(row.clean>.98 && row.voice>(quiet ? .824 : .873) && row.min>.21,'При печати теряются фрагменты голоса')
 }
 
 // Длительная речь без совпадений не должна удерживать старый профиль.

@@ -326,7 +326,7 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
   const speakers = new Set();
   const samples = new Float32Array(2048);
   const speechEnergy = samples.length * SPEECH_POWER;
-  let stream, session, timeout, options, selfId, meterTimer, generation = 0;
+  let stream, session, timeout, options, selfId, meterTimer, generation = 0, windowHidden = false;
   let relay, report, codecs, videoRelay, joinCue, lastLink, fastUntil = 0;
   let lastPeerCue = -Infinity;
   const sounds = createSounds(storagePrefix);
@@ -350,6 +350,13 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
     mic: capture.mic,
     channelId: null, connecting: false, muted: false, deafened: false, serverMuted: false,
     get session() { return session ?? null; },
+    get windowHidden() { return windowHidden; },
+    set windowHidden(hidden) {
+      if (windowHidden === hidden) return;
+      windowHidden = hidden;
+      localSpeech(capture.mic.speaking);
+      syncMeters();
+    },
     get status() { return voice.deafened ? 'deaf' : voice.muted ? 'mic' : 'on'; },
     get balance() { return balance; },
     setBalance,
@@ -515,7 +522,7 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
   }
 
   function localSpeech(speaking) {
-    highlight(selfId, speaking && !document.hidden);
+    highlight(selfId, speaking && !document.hidden && !windowHidden);
     voice.onLocalSpeech?.();
   }
 
@@ -623,10 +630,22 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
   // the loudspeakers or the local capture output, so playback stays single-path.
   function syncMeters() {
     let active = false;
-    const visible = !voice.deafened && !document.hidden;
+    const visible = !voice.deafened && !document.hidden && !windowHidden;
     for (const peer of peers.values()) {
-      if (visible && peer.meter && !peer.serverMuted && !silentForMe(peer.id) && (peer.route || peer.pc.connectionState === 'connected')) active = true;
-      else {
+      if (visible && peer.source && !peer.serverMuted && !silentForMe(peer.id) &&
+          (peer.route || peer.pc?.connectionState === 'connected')) {
+        if (!peer.meter) {
+          peer.meter = capture.context.createAnalyser();
+          peer.meter.fftSize = samples.length;
+          peer.source.connect(peer.meter);
+        }
+        active = true;
+      } else {
+        // Disconnect only the visual branch. Playback and tray speech stay live.
+        if (peer.meter) {
+          peer.source.disconnect(peer.meter);
+          peer.meter = null;
+        }
         peer.until = 0;
         highlight(peer.id, false);
       }
@@ -680,6 +699,10 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
         audio.srcObject = null;
       }
     }
+    // Failed peers can stay in the room until a retry or a new session.
+    // Keep their routing metadata, release the closed WebRTC graph now.
+    peer.pc = peer.audio = peer.starting = null;
+    peer.voiceSender = peer.soundSlot = null;
     peer.route?.close();
     peer.route = null;
     highlight(peer.id, false);
@@ -703,13 +726,12 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
     videoRelay = null;
     for (const id of peers.keys()) closePeer(id);
     streamAudio.monitor(null);
-    mixer?.close();
-    mixer = null;
     relay?.close();
     relay = null;
     capture.context?.removeEventListener('statechange', resumeAudio);
     const tail = notify && session && !voice.deafened ? sounds.play(capture.context, 'leave') : null;
-    capture.stop(tail);
+    capture.stop(tail, mixer);
+    mixer = null;
     highlight(selfId, false);
     selfId = stream = session = options = null;
     report = null;
@@ -869,7 +891,7 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
 
   function watchAudio(peer, source) {
     peer.source?.disconnect();
-    peer.meter?.disconnect();
+    peer.meter = null;
     if (mixer) mixer.release(peer.output);
     else peer.output?.disconnect();
     peer.source = source;
@@ -879,9 +901,6 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
     source.connect(peer.output);
     if (mixer) mixer.connect(peer.output,level);
     else peer.output.connect(capture.context.destination);
-    peer.meter = capture.context.createAnalyser();
-    peer.meter.fftSize = samples.length;
-    source.connect(peer.meter);
     syncMeters();
   }
 
@@ -1095,7 +1114,7 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
         peer.soundMid=mids[2];
       }
       await peer.pc.setRemoteDescription({type, sdp:filtered});
-      if (answering && peers.get(peer.id) === peer) {
+      if (answering && peers.get(peer.id) === peer && !peer.failed) {
         // Reuse the offered transceiver. Adding another produces a second m=video.
         if (peer.v5) {
           const slot = peer.pc.getTransceivers().find(t => t.receiver.track.kind === 'video');

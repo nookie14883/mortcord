@@ -109,7 +109,7 @@ fn set_call(active: bool) {
     if IN_CALL.replace(active) != active {
         let hwnd = window();
         let visible = unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 };
-        webview::resize(visible || active);
+        webview::resize(visible);
     }
 }
 
@@ -202,14 +202,12 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
         match msg {
-            WM_SIZE => webview::resize(
-                call_active() || (wp as u32 != SIZE_MINIMIZED && IsWindowVisible(hwnd) != 0),
-            ),
+            WM_SIZE => webview::resize(wp as u32 != SIZE_MINIMIZED && IsWindowVisible(hwnd) != 0),
             WM_SHOWWINDOW => {
                 if wp != 0 {
                     tray::shown(hwnd);
                 }
-                webview::resize(call_active() || wp != 0);
+                webview::resize(wp != 0 && IsIconic(hwnd) == 0);
                 return DefWindowProcW(hwnd, msg, wp, lp);
             }
             WM_SYSCOMMAND if wp as u32 & 0xfff0 == SC_MAXIMIZE && mini::active() => {

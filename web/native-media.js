@@ -4,7 +4,7 @@ import {icon} from './icons.js';
 // preview has no host and keeps its browser-managed device permissions.
 const host = window.chrome?.webview;
 export const desktopCapture = !!host;
-let prompt;
+let prompt, background = false;
 
 function ask(id,device) {
   const mic = device === 'mic';
@@ -34,7 +34,7 @@ function ask(id,device) {
   dialog.addEventListener('close',()=>finish('deny'));
   dialog.querySelector('.icon').onclick = dialog.querySelector('.secondary').onclick = ()=>finish('deny');
   dialog.querySelector('.primary').onclick = e=>{
-    if (e.isTrusted && !document.hidden && dialog.open) finish('allow');
+    if (e.isTrusted && !document.hidden && !background && dialog.open) finish('allow');
   };
   document.body.append(dialog);
   try { dialog.showModal(); } catch { finish('deny'); }
@@ -138,10 +138,15 @@ async function receive(s,notice) {
 
 function message({data}) {
   if (typeof data !== 'string') return;
+  if (data==='window:background' || data==='window:foreground') {
+    background = data==='window:background';
+    if (background) prompt?.finish('deny');
+    return;
+  }
   if (data==='screen:loopback') {window.__mortcordLoopback=true;return;}
   const access = /^access:ask:([1-9]\d{0,9}):(mic|camera)$/.exec(data);
   if (access) {
-    if (document.hidden || prompt) return host.postMessage('access:reply:'+access[1]+':deny');
+    if (document.hidden || background || prompt) return host.postMessage('access:reply:'+access[1]+':deny');
     return ask(access[1],access[2]);
   }
   if (prompt && data === 'access:close:'+prompt.id) return prompt.finish();

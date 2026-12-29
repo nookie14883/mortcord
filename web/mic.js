@@ -230,14 +230,18 @@ if (typeof registerProcessor === 'function') {
       this.shift = tone === 'lower' || tone === 'higher';
       if (this.shift) this.pitch ??= new PitchShift();
       this.pitch?.reset(tone === 'higher');
-      this.studio = tone === 'studio';
-      this.active = this.shift || this.studio || tone === 'warm' || tone === 'clear';
+      this.studio = tone === 'studio' || tone === 'broadcast' || tone === 'soft';
+      this.active = this.shift || this.studio || tone === 'warm' || tone === 'clear' || tone === 'focus';
       if (this.studio) {
         this.dynamics ??= new Studio();
         this.ess ??= {};
-        this.peak(this.low, 185, .9, .8);
-        this.peak(this.high, 2600, .85, 1.4);
-        this.peak(this.ess, Math.min(6200, sampleRate*.33), .8, -7.5);
+        const air = tone === 'broadcast', soft = tone === 'soft';
+        this.peak(this.low, air ? 150 : 185, .9, air ? 2.5 : .8);
+        this.peak(this.high, soft ? 3400 : 2600, .85, soft ? -2.5 : air ? 2.35 : 1.4);
+        this.peak(this.ess, Math.min(6200, sampleRate*.33), .8, soft ? -8.6 : -7.5);
+      } else if (tone === 'focus') {
+        this.peak(this.low, 210, .78, -3.6);
+        this.peak(this.high, 1850, .8, 2.4);
       } else if (tone === 'warm') {
         this.peak(this.low, 200, .9, 1.8);
         this.peak(this.high, 3800, .8, -1.1);
@@ -983,14 +987,17 @@ if (typeof registerProcessor === 'function') {
           const side = Math.min(previous[i],future[i]) + .015*Math.max(previous[i],future[i]);
           keep *= 1-.96*Math.max(0, 1-(switchClick ? 1.32 : 2)*side/(current[i]+1e-10));
         }
-        if (underHiss && hz > 620 && hz < 3800) {
+        if (underHiss && hz > 520 && hz < 3800) {
           // Pool neighbouring bins so a moving speech peak does not
           // look like three separate impulses. Leave the treble intact.
           const a = previous[i-1]+previous[i]+previous[i+1];
           const b = future[i-1]+future[i]+future[i+1];
           const side = Math.min(a,b)+.08*Math.max(a,b);
           const here = current[i-1]+current[i]+current[i+1];
-          keep *= 1-.97*Math.max(0,1-hissGuard*side/(here+1e-10));
+          // Keep the high band of a consonant, but cut the lower ringing
+          // of a switch even when the next strike is already audible.
+          const guard = hz < 2500 ? .45*hissGuard : hissGuard;
+          keep *= 1-.97*Math.max(0,1-guard*side/(here+1e-10));
         }
         result[i] *= keep;
         if (rumble && hz < 340) {
@@ -1029,6 +1036,14 @@ if (typeof registerProcessor === 'function') {
         if (learned && this.keys && !this.thump && !metal) {
           const min = net.steady[i], strength = min/(current[i]+1e-10);
           const phase = Math.max(0,net.coherence[i]);
+          // The per-bin network and the keyboard profile can attenuate
+          // the same harmonic twice. Restore only phase-stable speech
+          // present before and after the strike, never the new peak.
+          if (overlap && hz < 1450 && clean > .35 && phase > .2) {
+            const stable = Math.min(1, 1.7*strength) * Math.min(1, 1.8*phase);
+            const above = Math.min(1,min/(.65*profile[i]+1e-7/scale));
+            result[i] = Math.max(result[i],stable*above*Math.min(1,clean*1.45));
+          }
           // Keep consonants only during a vowel, below the strength of a new strike.
           if (this.voice && hz > 700) {
             const above = Math.min(1,min/(.16*profile[i]+2e-8/scale));
@@ -1736,7 +1751,10 @@ if (typeof registerProcessor === 'function') {
         this.expires = data.native ? currentTime + 0.65 : Infinity;
         this.params = data;
       };
-      this.port.onmessage = ({data}) => configure(data);
+      this.port.onmessage = ({data}) => {
+        if (data === 'stop') this.closed = true;
+        else if (!this.closed) configure(data);
+      };
       if (options?.processorOptions?.reset) configure(options.processorOptions);
     }
 
@@ -2060,6 +2078,10 @@ if (typeof registerProcessor === 'function') {
     }
 
     process(inputs, outputs) {
+      if (this.closed) {
+        this.port.postMessage('stopped');
+        return false;
+      }
       let input = inputs[0][0];
       const output = outputs[0][0], p = this.params;
       if (p?.enabled && currentTime >= this.expires) {
@@ -2441,7 +2463,7 @@ const stopTracks = stream => stream?.getTracks().forEach(track => {
 function normalize(current, patch) {
   const next = {...current};
   if (['voice','ptt'].includes(patch?.mode)) next.mode = patch.mode;
-  if (['natural','studio','warm','clear','lower','higher'].includes(patch?.tone)) next.tone = patch.tone;
+  if (['natural','studio','broadcast','soft','focus','warm','clear','lower','higher'].includes(patch?.tone)) next.tone = patch.tone;
   for (const [k,min,max] of [['threshold',-70,-15], ['gain',0,200]]) {
     if (Number.isFinite(patch?.[k])) next[k] = Math.min(max, Math.max(min, Math.round(patch[k])));
   }
@@ -2557,9 +2579,9 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
     if (!active?.phase) sync();
   }
 
-  function stop(tail) {
+  function stop(tail, mixer) {
     dismissReport();
-    closeCapture(tail);
+    closeCapture(tail, mixer);
   }
 
   function stopSilence(c) {
@@ -2569,27 +2591,50 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
     c.silence = null;
   }
 
-  function closeCapture(tail) {
+  function closeCapture(tail, mixer) {
     const c = active;
     active = null;
     held = allowed = transmitting = false;
     level = -100;
     speech(false);
-    if (!c) return;
+    if (!c) return mixer?.close();
     if (c.switching) window.chrome?.webview?.postMessage('access:cancel:mic');
     clearPreview(c);
     stopSilence(c);
     stopTracks(c.output?.stream);
     stopTracks(c.raw);
     c.source?.disconnect();
-    c.node?.disconnect();
-    c.node?.port.close();
-    // A final local sound may finish after both capture tracks have stopped.
-    const close = () => c.context.close().catch(() => {});
-    if (tail?.context === c.context && c.context.state === 'running') {
-      const timer = setTimeout(close, 400);
-      tail.addEventListener('ended', () => { clearTimeout(timer); close(); }, {once:true});
-    } else close();
+    // Chromium can retain a live processor even after context.close(). All
+    // tracks are already stopped. Allow one final silent rendering quantum.
+    const nodes = [];
+    let waiting = 0, timer, closed = false;
+    function finish() {
+      if (closed) return;
+      closed = true;
+      clearTimeout(timer);
+      for (const node of nodes) {
+        node.port.onmessage = node.onprocessorerror = null;
+        node.port.close();
+        node.disconnect();
+      }
+      c.context.close().catch(() => {});
+    }
+    function done() { if (--waiting === 0) finish(); }
+    function retire(node) {
+      nodes.push(node);
+      waiting++;
+      node.onprocessorerror = done;
+      node.port.onmessage = ({data}) => { if (data === 'stopped') done(); };
+      node.port.postMessage('stop');
+    }
+    if (c.node) retire(c.node);
+    mixer?.close(retire);
+    if (tail?.context === c.context) {
+      waiting++;
+      tail.addEventListener('ended',done,{once:true});
+    }
+    if (waiting && c.context.state === 'running') timer = setTimeout(finish,400);
+    else finish();
   }
 
   function fail(c) {

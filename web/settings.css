@@ -52,7 +52,7 @@
 #micOptions:disabled {opacity:.68}
 .mic-readout {flex:1;min-width:0}
 .mic-readout div {gap:4px;font-size:12px;color:var(--soft);margin-bottom:6px}
-#micLevel,#micPanel output {white-space:nowrap;font-variant-numeric:tabular-nums}
+#micLevel,#micPanel .mic-value {white-space:nowrap;font-variant-numeric:tabular-nums}
 #micMeter,#micProgress {height:9px;width:100%;display:block;appearance:none;background:var(--line);border-radius:8px;overflow:hidden}
 #micMeter[hidden],#micProgress[hidden] {display:none}
 #micProgress::-webkit-progress-bar {background:var(--line)}
@@ -65,7 +65,8 @@
 .mic-modes button {font-size:14px;min-height:36px;font-weight:600;color:var(--muted);gap:5px}
 .mic-modes [aria-pressed=true] {background:var(--active);color:var(--accent)}
 .mic-range {display:grid;grid-template-columns:1fr auto;margin:16px 0 2px;align-items:center;row-gap:5px}
-#micPanel output {color:var(--accent);font-weight:600}
+#micPanel .mic-value {color:var(--accent);font-weight:600;padding:2px 6px;margin:-2px -6px;border-radius:6px}
+#micPanel .mic-value:enabled:is(:hover,:focus-visible) {background:var(--active);text-decoration:underline;text-underline-offset:3px}
 #micPanel input[type=range] {display:block;grid-column:1/-1;width:100%;padding:0;height:19px;border:0;background:transparent;accent-color:var(--accent);cursor:pointer;margin:0}
 #pttOptions {margin-top:12px}
 #pttOptions small {margin-top:4px}

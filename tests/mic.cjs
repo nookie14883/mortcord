@@ -35,7 +35,7 @@ async function checkMeter(browser) {
     window.db=-100
     const mic={
       settings:{mode:'voice',key:'F8',gain:100,threshold:-45,noise:true,tone:'natural'},
-      speaking:false,devices:async()=>[],press(){},
+      speaking:false,canRoute:true,devices:async()=>[],press(){},
       async configure(patch) {this.dismissReport();Object.assign(this.settings,patch)},
       dismissReport(){this.testReport=null;this.canReplay=false},
       async replay(){this.testPhase='playing'},
@@ -45,6 +45,9 @@ async function checkMeter(browser) {
       async test(enable){this.testPhase=enable?'recording':''}
     }
     window.voice={mic,sounds:{volume:75,setVolume(){}},setVolume(){},channelId:null,connecting:false}
+    window.chrome ??= {}
+    window.chrome.webview=Object.assign(new EventTarget(),{postMessage(){}})
+    window.nativeWindow=data=>chrome.webview.dispatchEvent(new MessageEvent('message',{data:'window:'+data}))
     window.ui=audioControls(voice,dialog,(title,html)=>{
       dialog.innerHTML='<header><h2>'+title+'</h2><button class="icon">×</button></header>'+html
       dialog.showModal()
@@ -71,9 +74,10 @@ async function checkMeter(browser) {
   const click=id=>page.evaluate(id=>document.querySelector(id).click(),id)
   assert.equal(await page.inputValue('#micTone'),'natural')
   assert.ok(await page.isHidden('#micReplay'))
-  for (const tone of ['lower','higher']) {
+  for (const tone of ['lower','higher','broadcast','soft','focus']) {
     await page.selectOption('#micTone',tone)
     assert.equal(await page.evaluate(()=>voice.mic.settings.tone),tone)
+    assert.ok(await page.getAttribute('#micTone','title'))
   }
   assert.equal(await page.locator('#micNeural').count(),0)
   assert.ok(await page.getByRole('switch',{name:'Подавление шума',exact:true}).isChecked())
@@ -106,6 +110,9 @@ async function checkMeter(browser) {
   await click('[data-mode=voice]')
   await click('#micCalibrate')
   for (const id of ['#micGain','#micThreshold','#micAgc']) assert.equal(await page.isVisible(id),false)
+  await page.setViewportSize({width:380,height:760})
+  assert.ok(await fits(),'Настройки с автокалибровкой помещаются при ширине 380')
+  await page.setViewportSize({width:1280,height:720})
   await page.evaluate(()=>{voice.mic.calibration={gain:4,threshold:-41};ui.sync()})
   assert.equal(await page.textContent('#autoHint'),'Порог -37 дБ · Усиление +4 дБ')
   assert.equal(await page.locator('#micGate').evaluate(el=>el.style.left),'63%')
@@ -119,6 +126,8 @@ async function checkMeter(browser) {
   const capture=()=>page.locator('#micKey').evaluate(button=>{button.focus();button.click()})
   await capture()
   assert.ok(await page.locator('#dialog').evaluate(el=>el.clientWidth>=el.scrollWidth),'Горизонтальная прокрутка на узком экране')
+  await page.keyboard.press('Tab')
+  assert.equal(await page.evaluate(()=>document.activeElement.id),'micGlobal')
   await page.keyboard.press('Tab')
   assert.equal(await page.evaluate(()=>document.activeElement.id),'micCalibrate')
   await capture()
@@ -154,6 +163,10 @@ async function checkMeter(browser) {
   await page.fill('#micGain','0')
   assert.ok(await page.isDisabled('#micTest'))
   assert.match(await page.textContent('#micHint'),/выше 0 %/)
+  await click('#readGain')
+  assert.equal(await page.inputValue('#micGain'),'100')
+  assert.equal(await page.evaluate(()=>voice.mic.settings.gain),100)
+  await page.fill('#micGain','0')
   await click('#micCalibrate')
   assert.ok(await page.isEnabled('#micTest'))
   await click('#micCalibrate')
@@ -177,6 +190,10 @@ async function checkMeter(browser) {
   assert.equal(await page.textContent('#micStatus'),'Связь не со всеми')
   assert.equal(await page.locator('#micMeter.sending').count(),1)
   await page.evaluate(()=>{voice.link='ready';ui.sync()})
+  await page.evaluate(()=>nativeWindow('background'))
+  assert.deepEqual(await measure(),idle)
+  await page.evaluate(()=>{window.db=-39;nativeWindow('foreground')})
+  assert.equal(await page.textContent('#micLevel'),'-39 дБ')
   await page.evaluate(()=>hidden(true))
   assert.deepEqual(await measure(),idle)
   await page.evaluate(()=>{window.db=-45;hidden(false)})

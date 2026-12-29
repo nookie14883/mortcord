@@ -1,3 +1,5 @@
+import {base64, packet64, unbase64} from './base64.js'
+
 const utf8 = new TextEncoder()
 const decoder = new TextDecoder('utf-8', {fatal:true, ignoreBOM:true})
 const noKey = 'Нет ключа сервера. Войдите по полному приглашению.'
@@ -54,16 +56,15 @@ const magicContext=(id,user,pub)=>'mortcord-magic1:'+id+':'+user+':'+pub
 async function encrypt(key, context, bytes) {
   const iv = crypto.getRandomValues(new Uint8Array(12))
   const params = {name:'AES-GCM', iv, additionalData:utf8.encode(context), tagLength:128}
-  const sealed = new Uint8Array(await crypto.subtle.encrypt(params,key,bytes))
-  return 'mc1.' + btoa(String.fromCharCode(...iv,...sealed))
+  const sealed = await crypto.subtle.encrypt(params,key,bytes)
+  return 'mc1.' + packet64(iv,sealed)
 }
 
 async function decrypt(key, context, envelope) {
   if(typeof envelope !== 'string' || envelope.length > 8200 || !envelope.startsWith('mc1.')) throw new Error(invalid)
   const encoded = envelope.slice(4)
-  const raw = atob(encoded)
-  if(raw.length <= 28 || btoa(raw) !== encoded) throw new Error(invalid)
-  const bytes = Uint8Array.from(raw, c=>c.charCodeAt(0))
+  const bytes = unbase64(encoded)
+  if(bytes.length <= 28 || base64(bytes) !== encoded) throw new Error(invalid)
   const params = {name:'AES-GCM', iv:bytes.subarray(0,12), additionalData:utf8.encode(context), tagLength:128}
   return new Uint8Array(await crypto.subtle.decrypt(params,key,bytes.subarray(12)))
 }

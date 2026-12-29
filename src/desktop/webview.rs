@@ -188,6 +188,7 @@ static PROFILE: Handler<Event> = handler!(
 thread_local! {
     static ENV:Cell<Raw>=const {Cell::new(null_mut())};
     static ACTIVE: Cell<Raw> = const { Cell::new(null_mut()) };
+    static BACKGROUND_CALL: Cell<bool> = const { Cell::new(false) };
 }
 
 fn check(hr: HRESULT) -> Result<(), HRESULT> {
@@ -639,7 +640,17 @@ fn with_controller(f: impl FnOnce(Raw, &Controller)) {
         }
     }
 }
-pub(super) fn resize(visible: bool) {
+// Keep the media clock alive during a call. WebView2's document.hidden
+// no longer reflects the actual window in that case, so tell the meters.
+fn visibility(shown: bool, in_call: bool) -> (bool, bool) {
+    (shown || in_call, !shown && in_call)
+}
+
+pub(super) fn resize(shown: bool) {
+    let (visible, background) = visibility(shown, super::call_active());
+    if !shown {
+        permissions::cancel_prompt();
+    }
     with_controller(|ptr, api| unsafe {
         let mut rect = RECT::default();
         if visible && GetClientRect(window(), &mut rect) != 0 && rect.right > 0 && rect.bottom > 0 {
@@ -647,6 +658,15 @@ pub(super) fn resize(visible: bool) {
         }
         (api.visible)(ptr, visible.into());
     });
+    if BACKGROUND_CALL.get() != background
+        && post(if background {
+            w!("window:background")
+        } else {
+            w!("window:foreground")
+        })
+    {
+        BACKGROUND_CALL.set(background);
+    }
 }
 pub(super) fn moved() {
     with_controller(|ptr, api| unsafe {
@@ -694,6 +714,53 @@ pub(super) fn post_screen(command: &str) -> bool {
     let message = wide(command.as_ref());
     post(message.as_ptr())
 }
+
+// One reusable, NUL-terminated message per sound session. The host sends the
+// next packet only after WebView acknowledges the preceding one.
+pub(super) struct AudioMessage {
+    text: Vec<u16>,
+    start: usize,
+}
+
+impl AudioMessage {
+    pub(super) fn new(id: u32, epoch: u32) -> Self {
+        let mut text: Vec<_> = format!("screen:pcm:{id}:{epoch}:").encode_utf16().collect();
+        let start = text.len();
+        text.resize(
+            start + (8 * size_of::<super::loopback::Packet>()).div_ceil(6) + 1,
+            0,
+        );
+        Self { text, start }
+    }
+
+    fn fill(&mut self, packet: &super::loopback::Packet) {
+        let end = self.text.len() - 1;
+        crate::files::encode_into(packet, &mut self.text[self.start..end]);
+    }
+
+    pub(super) fn send(&mut self, packet: &super::loopback::Packet) -> bool {
+        self.fill(packet);
+        post(self.text.as_ptr())
+    }
+}
+
+#[test]
+fn pcm_message_reuses_storage_and_overwrites_every_sample() {
+    let mut message = AudioMessage::new(42, u32::MAX);
+    let address = message.text.as_ptr();
+    for value in [255, 83, 0] {
+        let packet = [value; 3840];
+        message.fill(&packet);
+        assert_eq!(message.text.as_ptr(), address);
+        let encoded = crate::files::encode_base64url(&packet);
+        assert_eq!(encoded.len(), 5120);
+        assert_eq!(
+            String::from_utf16(&message.text).unwrap(),
+            format!("screen:pcm:42:4294967295:{encoded}\0")
+        );
+    }
+}
+
 pub(super) fn close() {
     super::screen::clear();
     permissions::clear();
@@ -713,6 +780,14 @@ pub(super) fn shutdown() {
             ((**env.cast::<*const Environment>()).base.Release)(env);
         }
     }
+}
+
+#[test]
+fn background_call_keeps_media_only() {
+    assert_eq!(visibility(false, false), (false, false));
+    assert_eq!(visibility(false, true), (true, true));
+    assert_eq!(visibility(true, true), (true, false));
+    assert_eq!(visibility(true, false), (true, false));
 }
 
 #[test]

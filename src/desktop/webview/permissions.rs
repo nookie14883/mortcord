@@ -3,7 +3,7 @@ use super::super::ACCESS_TIMER;
 use super::*;
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
-use windows_sys::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
+use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible, KillTimer, SetTimer};
 
 const ALLOW: i32 = 1;
 const DENY: i32 = 2;
@@ -177,7 +177,11 @@ unsafe extern "system" fn requested(_: Raw, view: Raw, args: Raw) -> HRESULT {
             return (event.set_state)(args, ALLOW);
         }
         let hwnd = window();
-        if hwnd.is_null() || PENDING.with_borrow(Option::is_some) {
+        if hwnd.is_null()
+            || IsWindowVisible(hwnd) == 0
+            || IsIconic(hwnd) != 0
+            || PENDING.with_borrow(Option::is_some)
+        {
             return S_OK;
         }
         let mut deferral = null_mut();
@@ -217,7 +221,11 @@ fn finish(allow: bool) {
             KillTimer(hwnd, ACCESS_TIMER);
         }
         let event = &**pending.args.cast::<*const Args>();
-        pending.approved = allow && !hwnd.is_null() && (event.set_state)(pending.args, ALLOW) >= 0;
+        pending.approved = allow
+            && !hwnd.is_null()
+            && IsWindowVisible(hwnd) != 0
+            && IsIconic(hwnd) == 0
+            && (event.set_state)(pending.args, ALLOW) >= 0;
         if !pending.approved {
             let close = wide(format!("access:close:{}", pending.prompt.id).as_ref());
             post(close.as_ptr());
@@ -248,6 +256,12 @@ pub(super) fn timeout() {
     {
         finish(false);
     }
+}
+
+// Hiding the window cancels an unanswered prompt without revoking the
+// current call's previously approved devices.
+pub(super) fn cancel_prompt() {
+    finish(false);
 }
 
 pub(super) fn clear() {

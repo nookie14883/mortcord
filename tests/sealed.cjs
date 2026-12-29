@@ -15,7 +15,7 @@ globalThis.fetch = () => {throw new Error('В тесте сеть недосту
 const randomKey = () => randomBytes(32).toString('hex')
 const moduleUrl = file => {
   const source=readFileSync(join(__dirname,'..','web',file),'utf8')
-    .replace(/from '\.\/(profile|icons)\.js'/g,(_,name)=>"from '"+moduleUrl(name+'.js')+"'")
+    .replace(/from '\.\/(profile|icons|base64)\.js'/g,(_,name)=>"from '"+moduleUrl(name+'.js')+"'")
   return 'data:text/javascript;base64,'+Buffer.from(source).toString('base64')
 }
 const webModule=file=>import(moduleUrl(file))

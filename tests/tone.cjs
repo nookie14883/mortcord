@@ -98,8 +98,7 @@ function shifted(tone) {
   assert.equal(m.tone.sample(-.123456),-.123456)
 }
 
-function studio(quiet) {
-  const tone='studio'
+function studio(quiet,tone='studio') {
   const sine=(hz,amp)=>Float32Array.from(quiet,(_,i)=>amp*Math.sin(i*2*Math.PI*hz/sampleRate))
   const start=quiet.length-sampleRate/20
   function level(samples,hz) {
@@ -119,7 +118,9 @@ function studio(quiet) {
   const room=sine(2600,.004)
   assert.deepEqual(render(mic(tone),room),render(mic(),room),'Студия не должна поднимать тихий фон')
   const body=change(185,.08), presence=change(2600,.08), loud=change(900,.70)
-  assert.ok(body>.5 && body<1.2 && presence>1 && presence<1.6,'Умеренный акцент на голосе')
+  if (tone==='broadcast') assert.ok(body>1.8 && presence>1.8,'Эфир должен подчеркнуть бас и разборчивость')
+  else if (tone==='soft') assert.ok(body>.5 && presence < -1.4,'Мягкий голос должен ослабить резонанс')
+  else assert.ok(body>.5 && body<1.2 && presence>1 && presence<1.6,'Умеренный акцент на голосе')
   assert.ok(loud < -6 && loud > -9,'Компрессия громкого голоса')
   assert.ok(Math.abs(change(900,.35,2)-loud)<.05,'Компрессор должен учитывать усиление')
 
@@ -129,7 +130,7 @@ function studio(quiet) {
   const vowel=sine(200,.06), hiss=sine(high,.135)
   const mixed=render(mic(tone),vowel.map((x,i)=>x+hiss[i]))
   const top=20*Math.log10(level(mixed,high)/.135)
-  assert.ok(top < -2.5 && top > -7.5,'Умеренное подавление резких согласных')
+  assert.ok(top < (tone==='soft' ? -4 : -2.5) && top > (tone==='soft' ? -10 : -7.5),'Умеренное подавление резких согласных')
   assert.ok(Math.abs(20*Math.log10(level(mixed,200)/.06))<1,'Сохранить основную частоту')
 
   const m=mic(tone), pulse=quiet.slice()
@@ -151,6 +152,10 @@ for(const rate of [16000,44100,48000,96000,192000]) {
   shifted('higher')
   const quiet=new Float32Array(128*Math.ceil(rate/1280))
   studio(quiet)
+  studio(quiet,'broadcast')
+  studio(quiet,'soft')
+  const focus=response(mic('focus'),quiet)
+  assert.ok(focus(210)<-3 && focus(1850)>2 && focus(1850)<2.6)
   const speech=Float32Array.from(quiet,(_,i)=>.18*Math.sin(i*2*Math.PI*220/rate)+.05*Math.cos(i*2*Math.PI*2700/rate))
   const natural=mic('natural'), legacy=mic()
   assert.deepEqual(render(natural,speech),render(legacy,speech))

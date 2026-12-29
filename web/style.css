@@ -408,6 +408,17 @@ dialog input:not([type=checkbox],[type=radio],[type=range]):focus {background:va
   .pop,.controls .off svg {animation:pop .21s var(--ease)}
   .pop {transform-origin:left center}
   .send:enabled svg {animation:send .16s var(--ease)}
+  /* Keep animated transitions off the audio meter and video surface. */
+  @keyframes reveal-options {from {opacity:0;transform:translateY(-4px)}}
+  #micManual:not([hidden]),#pttOptions:not([hidden]),#micReplay:not([hidden]),
+  #micFix:not([hidden]),.peek-tools,.stream-panel:not([hidden]) {animation:reveal-options .15s var(--ease)}
+  #screenOptions label span,.mic-modes button,.role-presets button,.mic-value,.stream-toggle {
+    transition:background-color .16s,border-color .16s,color .16s,scale .13s var(--ease)
+  }
+  #screenOptions label:active input:enabled+span,.mic-modes button:enabled:active,
+  .mic-value:enabled:active,.stream-toggle:active,.role-presets button:enabled:active {scale:.96}
+  .role-check:has(:checked) svg,.stream-toggle[aria-pressed=true] svg {animation:pop .18s var(--ease)}
+  .stream-duck input::before {transition:translate .16s var(--ease)}
   button>svg,.themes .swatch,.role-check svg,#emoji button,.choices button {transition:transform .2s var(--ease),color .16s}
   .row.option:hover>svg:last-child,.role-row:hover>svg:last-child,.send:enabled:hover>svg {transform:translateX(2px)}
   .cover:hover>svg {transform:translateY(2px)}

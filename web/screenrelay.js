@@ -1,26 +1,20 @@
 // One VP8 encoder and one upload per call. The service forwards ciphertext
 // and only the recipient's wrapped packet key. No use of the chat/file API.
 import {encodeScreen, decodeScreen, SCREEN_FPS} from './screencodec.js';
+import {packet64, unbase64} from './base64.js';
 export {screenCodecAvailable} from './screencodec.js';
 
 const CAP = 44500, HEADER = 17, MAX_FRAME = 126000;
 const utf8 = new TextEncoder();
-const base64 = bytes => btoa(String.fromCharCode(...bytes));
 function raw(value, min, max) {
   if (typeof value !== 'string' || value.length < min || value.length > max) throw Error();
-  const string = atob(value);
-  const bytes = new Uint8Array(string.length);
-  for (let i=0; i<bytes.length; i++) bytes[i] = string.charCodeAt(i);
-  return bytes;
+  return unbase64(value);
 }
 const aes = bytes => crypto.subtle.importKey('raw', bytes, 'AES-GCM', false, ['encrypt','decrypt']);
 async function encrypt(key, bytes, label) {
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const data = await crypto.subtle.encrypt({name:'AES-GCM', iv, additionalData:utf8.encode(label)}, key, bytes);
-  const sealed = new Uint8Array(12 + data.byteLength);
-  sealed.set(iv);
-  sealed.set(new Uint8Array(data), 12);
-  return base64(sealed);
+  return packet64(iv, data);
 }
 async function decrypt(key, bytes, label) {
   const data = await crypto.subtle.decrypt({name:'AES-GCM', iv:bytes.subarray(0,12),
@@ -106,7 +100,11 @@ export function publisher(intent, fail, encode = encodeScreen, clock = globalThi
         keepLatestKey(queue);
         if (now - queue[0].time > 600) { restart(); return; }
       }
-      const buffer = new Uint8Array(limit);
+      // Small deltas should not retain a full upload budget until encryption.
+      let needed = 1;
+      for (let i=0; i<4 && i<queue.length && needed<limit; i++)
+        needed += HEADER + queue[i].bytes.length - queue[i].offset;
+      const buffer = new Uint8Array(Math.min(limit,needed));
       const view = new DataView(buffer.buffer);
       let pos = 0;
       buffer[pos++] = intent.kind === 'screen' ? 1 : 2;
@@ -127,7 +125,7 @@ export function publisher(intent, fail, encode = encodeScreen, clock = globalThi
       }
       stalled = queue.length > 0 && queue.length >= carry;
       carry = queue.length;
-      return buffer.subarray(0,pos);
+      return pos === buffer.length ? buffer : buffer.subarray(0,pos);
     }
   };
 }

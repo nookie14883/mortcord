@@ -1,8 +1,9 @@
 import {randomHex} from './profile.js'
 import {icon} from './icons.js'
+import {base64,unbase64} from './base64.js'
 
 const limit=5*1024*1024, step=32768, prefix='mc-file-1:'
-const encode=bytes=>btoa(String.fromCharCode(...bytes)).replaceAll('+','-').replaceAll('/','_').replace(/=+$/,'')
+const encode=bytes=>base64(bytes,true)
 function validEncoding(s,expected) {
   if(typeof s!=='string' || s.length!==Math.ceil(expected*8/6) || !/^[A-Za-z0-9_-]+$/.test(s)) return false
   // В последнем символе Base64URL неиспользуемые биты должны быть нулевыми.
@@ -11,9 +12,8 @@ function validEncoding(s,expected) {
 }
 function decode(s,expected) {
   if(!validEncoding(s,expected)) throw new Error(invalid)
-  const raw=atob(s.replaceAll('-','+').replaceAll('_','/'))
-  const bytes=new Uint8Array(expected)
-  for(let i=0;i<expected;i++) bytes[i]=raw.charCodeAt(i)
+  const bytes=unbase64(s,true)
+  if(bytes.length!==expected) throw new Error(invalid)
   return bytes
 }
 const sizeLabel=n=>n<1024? n+' Б' : n<1048576?Math.ceil(n/1024)+' КБ':(n/1048576).toFixed(1)+' МБ'
@@ -84,7 +84,7 @@ function canPreview(type,first,side=0) {
 export function thumbnail(value,side) {
   if(typeof value!=='string' || value.length>(side===96?8192:61440)) return null
   try {
-    const bytes=Uint8Array.from(atob(value),c=>c.charCodeAt(0))
+    const bytes=unbase64(value)
     return canPreview('image/jpeg',bytes.buffer,side)?value:null
   } catch {return null}
 }

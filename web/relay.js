@@ -1,5 +1,6 @@
 // Резервный маршрут для конкретной пары. Вне звонка ключи не сохраняются.
 import {codecAvailable, encodeVoice, decodeVoice} from './codec.js';
+import {packet64, unbase64} from './base64.js';
 
 const curve = {name:'ECDH', namedCurve:'P-256'};
 const utf8 = new TextEncoder();
@@ -36,12 +37,12 @@ function params(iv, channel, from, to, seq) {
 async function seal(key, data, channel, from, to, seq) {
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const bytes = await crypto.subtle.encrypt(params(iv, channel, from, to, seq), key, data);
-  return btoa(String.fromCharCode(...iv, ...new Uint8Array(bytes)));
+  return packet64(iv, bytes);
 }
 
 async function open(key, data, channel, from, to, seq) {
   if (typeof data !== 'string' || data.length < 40 || data.length > 2048) throw new Error();
-  const raw = Uint8Array.from(atob(data), c => c.charCodeAt(0));
+  const raw = unbase64(data);
   return new Uint8Array(await crypto.subtle.decrypt(
     params(raw.subarray(0,12), channel, from, to, seq), key, raw.subarray(12)));
 }

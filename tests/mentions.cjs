@@ -340,11 +340,17 @@ async function main() {
     await send(a,'Для @На связи привет')
     await badge(b,1)
     await b.bringToFront()
+    await room(b).click({button:'right'})
+    const read=b.locator('#actions [data-action=readChannel]')
+    assert.ok(await read.isEnabled())
     await b.evaluate(()=>{
       delete document.hidden
       window.dispatchEvent(new Event('visibilitychange'))
     })
     await hidden(room(b).locator('.mention-badge'))
+    assert.ok(await read.isDisabled())
+    assert.ok(await b.locator('#actions [data-action=favoriteChannel]').isVisible())
+    await b.keyboard.press('Escape')
     await send(b,'Проверка @На связи всем')
     await badge(c,4)
     stage='Снять отметки целого сервера без перехода'

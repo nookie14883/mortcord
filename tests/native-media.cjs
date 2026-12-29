@@ -71,6 +71,17 @@ const origin = 'http://127.0.0.1:45939/';
     await page.evaluate(()=>{signal('access:ask:4:camera');signal('access:close:4');});
     assert.equal(await dialog.count(),0);
     assert.deepEqual(await page.evaluate(()=>messages.splice(0)),['access:reply:2:deny','access:reply:1:allow','access:reply:3:deny']);
+    await page.evaluate(()=>{
+      signal('access:ask:5:camera');
+      signal('window:background');
+      signal('access:ask:6:mic');
+      signal('window:foreground');
+    });
+    assert.equal(await dialog.count(),0);
+    assert.deepEqual(await page.evaluate(()=>messages.splice(0)),['access:reply:5:deny','access:reply:6:deny']);
+    await page.evaluate(()=>signal('access:ask:7:mic'));
+    await page.getByRole('button',{name:'Разрешить'}).click();
+    assert.deepEqual(await page.evaluate(()=>messages.splice(0)),['access:reply:7:allow']);
     const result = await page.evaluate(async()=>{
       const settings = {width:1280,height:720,fps:30};
       const start = media.nativeScreen(settings);
