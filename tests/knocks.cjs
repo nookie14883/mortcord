@@ -224,3 +224,100 @@ for(const row of results) {
   assert.ok(row.ring && row.ringDb < -25,'Слышен металлический звон')
   assert.ok(!row.hiss && row.hissDb > -2,'Потеряна шипящая согласная')
 }
+
+// Комнатный гул и пары сухих щелчков. Удар по столу приходится на
+// диапазон основного тона. После него диктор говорит и продолжает щёлкать.
+function checkPresence(rate) {
+  globalThis.sampleRate=rate
+  let seed=732
+  const noise=()=>((seed=Math.imul(seed,1664525)+1013904223>>>0)/2147483648)-1
+  const signal=new Float32Array(128*Math.ceil(rate*2.4/128))
+  const words=new Float32Array(signal.length)
+  let fan=0
+  for(let i=0;i<signal.length;i++) {
+    const t=i/rate
+    fan=.975*fan+.025*noise()
+    signal[i]=.034*fan+.003*wave(255*t)+.0004*noise()
+    if(t>=1.42 && t<2.15) {
+      const phase=124*t+6*t*t
+      words[i]=Math.min(1,(t-1.42)/.014,(2.15-t)/.025)*
+        (.078*wave(phase)+.043*wave(3*phase)+.017*wave(8*phase))
+    }
+  }
+  for(const at of [.32,.53,.71,1.48,1.56,1.66,1.81,1.94,2.05]) for(const dt of [0,.041]) {
+    const start=Math.round((at+dt)*rate)
+    for(let j=0;j<.018*rate;j++) {
+      const t=j/rate
+      signal[start+j]+=.054*noise()*Math.exp(-430*t)+.031*wave(5100*t)*Math.exp(-260*t)
+    }
+  }
+  for(const at of [.94,1.19]) {
+    const start=Math.round(at*rate)
+    for(let j=0;j<.18*rate;j++) {
+      const t=j/rate
+      signal[start+j]+=.205*wave((at<1 ? 136 : 157)*t)*Math.exp(-34*t)+
+        .068*wave(442*t)*Math.exp(-78*t)+.019*wave(1390*t)*Math.exp(-147*t)
+    }
+  }
+  const mixed=signal.map((v,i)=>v+words[i])
+  const clean=render(words,false).audio
+  const out=render(mixed,false).audio
+  function ratio(a,b,ref) {
+    let dot=0,power=0
+    for(let i=Math.round(a*rate);i<Math.round(b*rate);i++) {
+      dot+=out[i]*(ref ? ref[i] : out[i])
+      power+=(ref ? ref[i] : signal[i])**2
+    }
+    return ref ? dot/power : 10*Math.log10(dot/power+1e-12)
+  }
+  const clicks=ratio(.29,.84), knocks=ratio(.92,1.38)
+  const start=ratio(1.42,1.55,clean), voice=ratio(1.55,2.14,clean)
+  console.log('На фоне гула',rate,clicks.toFixed(1),knocks.toFixed(1),start.toFixed(3),voice.toFixed(3))
+  assert.ok(clicks < -15,'В паузах слышны пары щелчков')
+  assert.ok(knocks < -30,'Среднечастотный удар открыл передачу')
+  assert.ok(start > .97 && voice > .97,'Съедено начало слова или голос при щелчках')
+}
+for(const rate of [32000,44100,48000,96000]) checkPresence(rate)
+
+// Глухой удар во время речи. Убираем взаимную проекцию голоса
+// и стука, чтобы один сигнал не завышал оценку второго.
+function simultaneous(rate) {
+  globalThis.sampleRate=rate
+  const voice=new Float32Array(128*Math.ceil(rate*2.7/128))
+  const knocks=new Float32Array(voice.length)
+  const hits=[.56,.92,1.31,1.73,2.21]
+  for(let i=0;i<voice.length;i++) {
+    const t=i/rate, phase=147*t+12*t*t
+    if(t>.26 && t<2.52) voice[i]=.045*wave(phase)+.04*wave(3*phase)+.013*wave(9*phase)
+  }
+  for(const [k,start] of hits.entries()) {
+    for(let j=0;j<rate*.19;j++) {
+      const t=j/rate
+      knocks[Math.round(start*rate)+j]=.25*wave((95+9*k)*t)*Math.exp(-35*t)+
+        .047*wave(491*t)*Math.exp(-75*t)+.018*wave(1445*t)*Math.exp(-120*t)
+    }
+  }
+  const clean=render(voice,false).audio
+  const mix=render(voice.map((x,i)=>x+knocks[i]),false).audio
+  let power=0, gain=0, leak=0, total=0
+  for(const at of hits) {
+    let aa=0,bb=0,ab=0,ac=0,bc=0
+    for(let i=Math.round(rate*at);i<rate*(at+.12);i++) {
+      const a=clean[i], b=knocks[i], c=mix[i]
+      aa+=a*a
+      bb+=b*b
+      ab+=a*b
+      ac+=a*c
+      bc+=b*c
+    }
+    power+=aa-ab*ab/bb
+    gain+=ac-bc*ab/bb
+    leak+=(bc-ac*ab/aa)**2/(bb-ab*ab/aa)
+    total+=bb
+  }
+  const residual=10*Math.log10(leak/total)
+  console.log('Стук во время речи',rate,residual.toFixed(1),(gain/power).toFixed(3))
+  assert.ok(residual < -5,'Стук проходит на фоне речи')
+  assert.ok(gain/power > .89 && gain/power < 1.05,'Стук изменил уровень гласной')
+}
+for(const rate of [32000,44100,48000,96000]) simultaneous(rate)

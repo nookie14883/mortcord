@@ -506,6 +506,35 @@ if (typeof registerProcessor === 'function') {
     [0.6661,-0.67231,0.55426,-0.86464,-0.19984,1.69342,-0.67515,0.92689,-0.34972],
   ];
 
+  // Synthetic speech, desk resonances and switches. See tools/train-presence.py.
+  const presenceWeights = [
+    [-0.25963,-0.1526,-0.31507,0.2205,0.0712,0.04845,-0.00233,0.42197,0.55734,-0.11696,0.26037,0.07507,0.04592,0.26041,0.6536,-0.31266,-0.17951,0.06527,0.4111,1.37402,-0.01359,0.58972,0.09116,0.23179,0.21367],
+    [0.11142,1.31147,0.8662,0.20981,-0.01549,-0.03198,-0.08613,0.2963,-0.55121,-0.55314,-0.10658,-0.08652,0.03792,-0.97513,-0.42991,0.26196,0.15692,0.14754,0.28921,0.53289,-0.13354,0.05038,-0.44631,0.0161,-0.70324],
+    [-0.00272,-0.12929,-0.05336,0.11867,0.09336,-0.10393,-0.20578,0.67685,0.06428,-0.43248,-0.27171,0.16307,-0.49102,1.14691,-0.39787,-0.09855,-0.11097,0.18092,0.79074,0.25754,-0.25152,-0.26848,0.17373,-0.02052,-1.1954],
+    [-0.34803,-0.57561,-0.31808,-0.1732,-0.08437,-0.10078,0.50163,-0.25153,-0.46957,0.45348,-0.11965,-0.54792,-0.03675,0.55376,0.83832,0.12486,0.34104,0.50107,-0.87507,0.17569,-0.80732,0.07385,-1.00792,0.2907,0.42589],
+    [0.00055,-0.24759,-0.31013,-0.21039,-0.43264,0.03083,-0.12181,0.12917,0.39977,-0.16012,-0.3948,0.14861,-0.0314,0.02215,0.57935,1.10837,0.27712,-0.09203,0.30363,0.29523,0.04429,0.54091,0.8937,0.63695,-0.06688],
+    [-0.02825,0.87906,0.52165,-0.01237,-0.18742,0.00058,-0.08756,0.32305,0.54417,0.57411,0.105,-0.10272,-0.11821,-0.85607,-1.25815,-0.72588,0.13797,0.11038,-0.055,-0.27285,-0.29121,-0.33818,-0.47841,0.16213,0.00641],
+    [0.32895,0.37604,-0.97918,-0.13709,-0.0981,-0.02243,0.35045,0.57269,-1.09093,0.48432,0.25856,-0.27211,0.27822,0.16035,-0.33677,0.25348,0.03037,-0.08542,0.73402,0.42082,-0.04052,-0.19367,-0.09076,0.05435,0.6211],
+    [0.06215,-0.08999,0.5483,-0.05006,0.08069,-0.05162,0.25307,0.0897,0.19889,-0.28629,-0.14641,-0.05955,0.03294,-0.22298,0.73422,0.20669,-0.41182,-0.19199,-0.06406,0.00681,-1.08039,0.10826,0.40946,0.52481,0.30598],
+    [0.04518,-0.09235,-0.25569,0.55746,0.02133,0.08459,-0.00312,-0.15115,-0.26985,0.58483,-0.05898,-0.08999,0.03425,-0.20499,-0.17107,0.12864,0.08894,-0.10323,-0.15314,-0.08407,0.62466,-0.179,-3.13823,-0.23317,0.17845],
+    [-0.22036,-0.15296,0.37872,-0.0155,0.66142,-0.07243,0.05533,-0.41051,-0.06871,-0.18528,0.50787,-0.45848,-0.02709,-0.49524,-0.57127,-0.58168,1.07267,0.34336,-0.26192,-0.11139,0.52118,0.07887,-0.60445,-0.19708,0.40018],
+    [-0.11592,0.41667,0.54678,-0.04901,-0.02389,0.06461,-0.22657,-0.99828,-0.48086,-0.21848,-0.67165,0.01927,0.3875,-0.67034,0.03724,-0.05262,-0.02009,0.52953,-0.31371,0.18983,-0.135,0.16499,-0.61156,-0.33117,0.37274],
+    [-0.10987,0.03483,0.02969,0.12418,-0.02932,-0.06865,-0.3853,-0.61105,0.21786,0.86938,0.24269,0.23875,-0.26757,-0.98658,0.09811,0.02941,0.05761,-0.01625,0.01798,-0.31104,0.37885,-0.46825,0.87076,-0.14743,0.61137],
+    [0.13758,-0.18637,-0.17912,0.09384,-0.07381,-0.05333,0.00096,-0.12446,1.45898,0.34801,0.0584,0.00997,-0.04654,-0.0457,-0.52175,-0.21894,-0.16178,0.01591,-0.00209,-0.12116,0.88264,0.18157,0.4321,0.01576,-0.97731],
+    [0.26255,0.01305,-0.47304,-0.03424,-0.15009,0.04061,0.19554,1.67859,0.98329,0.10295,-0.02652,-0.14504,-0.42439,-1.2735,-0.92794,-0.42623,0.23717,0.00371,-0.009,-0.72195,0.35448,-0.23395,-0.06207,0.18281,0.26482],
+    [-0.1236,-0.40206,0.90955,0.00249,0.12119,0.11856,0.11472,0.33066,0.10632,-1.08664,-0.37496,-0.07164,0.28779,1.06363,-0.63921,-0.40457,0.19561,-0.0863,0.21704,0.05804,0.21798,0.05722,-0.25105,0.11562,-0.23497],
+    [-0.53428,-1.54118,-0.05306,0.64592,0.2434,-0.34508,-0.36511,-0.13272,0.0922,-0.13894,-0.10393,0.09182,-0.85819,-0.22257,0.76853,0.43092,-0.57722,-0.13152,-0.3217,-1.69533,1.29597,-1.32183,-0.246,-0.86889,-0.06832],
+    [0.34224,-1.29413,1.08251,-0.06101,-0.19973,-1.05981,0.74462,-0.51919,1.26821,1.00882,-0.4546,0.08975,0.10716,-0.84713,0.32757,0.51094,-0.5544],
+    [0.35463,0.95207,0.01574,1.08154,0.17918,-0.73,0.23638,-0.04994,-0.66618,-0.36744,0.84306,0.63972,0.85141,0.4494,-0.14949,0.70855,0.15772],
+    [-0.13554,-0.14536,0.20522,0.05943,-0.11973,-0.15491,-0.19627,-0.19345,-0.21227,-0.2459,-0.22221,0.02196,0.03903,-0.00205,-0.07747,-0.04848,-0.06256],
+    [0.27625,-1.00954,-0.93346,-0.58362,0.22257,1.87796,-0.79754,0.58015,-0.3818,-1.23278,0.21551,-0.35016,-0.63423,-0.63729,-0.07292,0.29827,0.54881],
+    [0.00673,0.35855,-0.32593,0.42841,0.79681,1.21443,-0.00121,-0.13355,0.74358,1.02703,0.30279,-0.50527,-0.48751,0.72818,-1.10526,0.13308,0.05488],
+    [0.33806,1.11334,0.21686,1.09982,0.19088,-0.89173,0.3626,-0.01763,-0.70074,-0.27038,0.81111,0.71502,0.81692,0.26857,-0.00682,0.6776,0.12076],
+    [0.02834,0.38081,-1.04854,-0.52363,0.67117,0.38695,-0.66374,0.27205,0.08985,-0.44245,0.11557,-0.20387,-0.80624,0.21321,-1.07797,0.33311,0.39132],
+    [0.57479,-0.31887,-1.18128,-0.85478,0.33389,0.82362,-0.23851,0.42704,2.08524,-0.54923,0.21094,-0.47423,-1.48807,-0.39719,-0.64835,0.05781,0.42234],
+    [2.18189,-0.88984,0.2009,1.38176,1.71512,-0.82878,1.17633,1.60771,-0.08403],
+  ];
+
   // A key can ring for much longer than its initial click. Estimate the
   // spectrum of repeated, unvoiced impacts from the same lookahead as
   // the speech mask. All state belongs to this microphone session.
@@ -520,6 +549,8 @@ if (typeof registerProcessor === 'function') {
       this.decay = Math.exp(-this.hop/.16);
       this.x = new Float32Array(16);
       this.envelope = new Float32Array(26);
+      this.context = new Float32Array(24);
+      this.bands = new Float64Array(18);
       this.hidden = new Float32Array(16);
       this.output = new Float32Array(8);
       this.reset();
@@ -532,6 +563,7 @@ if (typeof registerProcessor === 'function') {
       this.keys = this.thump = this.voice = this.stable = 0;
       this.last = this.match = this.lastKnock = -Infinity;
       this.clang = 0;
+      this.resetPresence();
       this.snap = 0;
       this.impulse = false;
     }
@@ -580,26 +612,106 @@ if (typeof registerProcessor === 'function') {
       return Math.min(1, Math.max(0, (confidence-.33)/.57));
     }
 
-    apply(net) {
-      if (sampleRate < 32000) return;
-      const {step, hop, scale, profile, x} = this;
-      const {current, previous, future, result} = net;
-      let bass = 0, nextBass = 0, prevBass = 0, low = 0, nextLow = 0, body = 0;
-      let middle = 0, early = 0, late = 0, upper = 0, hiss = 0, air = 0;
-      let prevLow = 0, earlyHiss = 0, nextHiss = 0, harmonic = 0;
+    resetPresence() {
+      this.phrase = this.rumble = this.rattle = this.clack = this.idle = this.bump = 0;
+      this.context.fill(0);
+      this.bands.fill(0);
+      this.harmonic = this.upper = 0;
+    }
+
+    // Same 24 features as tools/train-presence.py. Accumulate the six
+    // bands once for both the classifier and the per-bin keyboard mask.
+    presence(net) {
+      const {step, scale, context:x, bands} = this;
+      const {previous, current, future, coherence} = net;
+      bands.fill(0);
+      x.fill(0,18);
+      this.upper = this.harmonic = 0;
       for (let i=1; i<current.length && i*step<16000; i++) {
         const hz = i*step, p = current[i]*scale;
-        if (hz < 125) { bass += p; nextBass += future[i]*scale; prevBass += previous[i]*scale; }
-        else if (hz < 340) { low += p; nextLow += future[i]*scale; prevLow += previous[i]*scale; }
-        else if (hz < 1050) { body += p; harmonic = Math.max(harmonic,p); }
-        else if (hz < 4500) {
-          middle += p;
-          if (hz > 2450) upper += p;
-          early += previous[i]*scale;
-          late += future[i]*scale;
-        } else if (hz < 9000) { hiss += p; earlyHiss += previous[i]*scale; nextHiss += future[i]*scale; }
-        else air += p;
+        const band = hz < 125 ? 0 : hz < 340 ? 1 : hz < 1050 ? 2 : hz < 4500 ? 3 : hz < 9000 ? 4 : 5;
+        bands[band] += previous[i]*scale;
+        bands[6+band] += p;
+        bands[12+band] += future[i]*scale;
+        if (band === 2) this.harmonic = Math.max(this.harmonic,p);
+        if (band === 3 && hz > 2450) this.upper += p;
+        if (band < 4) {
+          const k = band < 2 ? 18 : band === 2 ? 20 : 22;
+          x[k] = Math.max(x[k],p);
+          x[k+1] += coherence[i]*p;
+        }
       }
+      // Peak share and power-weighted phase continuity below 4.5 kHz.
+      for (let k=18; k<24; k+=2) {
+        const power = (k === 18 ? bands[6]+bands[7] : k === 20 ? bands[8] : bands[9])+1e-10;
+        x[k] /= power;
+        x[k+1] /= power;
+      }
+      for (let i=0; i<18; i++) x[i] = ratio(bands[i],.0001);
+      return net.predict(x, this.hidden, this.output, presenceWeights);
+    }
+
+    // An isolated knock excites the desk above the sub-bass band too.
+    // Only arm a full-band cut from a pause. During speech, attenuate
+    // the short low-frequency rise separately, keeping periodic bins.
+    pauseGain(confidence, sibilant) {
+      const {bands:b, context:x, hop} = this;
+      const prior = b[0]+b[1], root = b[6]+b[7], ahead = b[12]+b[13];
+      const body = b[8], middle = b[9], hiss = b[10], air = b[11];
+      const early = b[3], late = b[15], nextHiss = b[16];
+      const impact = prior > 1e-7 && ahead > Math.max(.001, 34*prior, 2.7*root, 17*late) &&
+        late > 1e-6 && late < .001 && nextHiss < .002*ahead && middle < .00043 && early < .00004 &&
+        (this.impulse || middle > 4*early || late > 18*early) &&
+        (confidence < .75 || ahead > 85*late || (ahead > 10*root && nextHiss > 3*b[4]));
+      this.bump = impact && !this.phrase ? .14 : Math.max(0,this.bump-hop);
+      const tone = body > Math.max(.08*root,1.5e-5) && this.harmonic > .32*body;
+      const periodic = x[19] > .74 && x[21] > .55 && (confidence > .53 || x[23] > .7);
+      const returning = (tone && body > .35*root && confidence > .73) || middle > .2*root || hiss > .05*root;
+      if (periodic || late > Math.max(.001,4*middle) || (this.bump < .115 && returning)) this.bump = 0;
+      const underVoice = this.phrase && root > Math.max(.0035,4.4*prior,1.6*body) &&
+        ahead > 2*prior && (confidence < .65 || this.impulse || this.snap > .55);
+      // Use the lookahead when bass surges under a steady vowel before
+      // the waveform detector has registered a sharp edge.
+      const swell = this.phrase && ahead > Math.max(.004,6*prior,3*root,5*body) &&
+        body > .00004 && middle > 1e-5 && late < 3*middle;
+      this.rumble = underVoice || swell ? .08 : Math.max(0,this.rumble-hop);
+
+      // Keep the release of a switch from starting a new phrase. Require
+      // evidence of speech before treating a train of clicks as a hiss.
+      const quiet = root+body < .00019 && body < 2.5e-5 && middle < 2.2e-5 &&
+        (hiss+air < .000045 || this.snap && this.impulse) && ahead < .0002;
+      const rattling = this.snap > .55 && (this.impulse || this.rattle) && confidence < .6 && !this.phrase;
+      this.rattle = rattling ? .082 : Math.max(0,this.rattle-hop);
+      const clear = !this.rattle || tone && (!this.snap || root+body > .00045 && confidence > .87);
+      const speech = confidence > .78 && (tone || !quiet) && (middle < 1.5*(root+body) || sibilant);
+      this.phrase = clear && speech && !this.bump ? .105 : Math.max(0,this.phrase-hop);
+      const room = quiet && confidence < .5 && !this.phrase && body > 2e-7 && middle > 2e-7;
+      this.idle = room ? Math.min(.12,this.idle+hop) : Math.max(0,this.idle-2*hop);
+      const click = this.rattle && !this.phrase && confidence < .55 && this.impulse && middle > 3*early;
+      this.clack = click ? .045 : Math.max(0,this.clack-hop);
+      if (this.bump) return .005;
+      if (this.phrase) return 1;
+      if (this.clack && confidence < .96 && root < .003 && ahead < .004) return .028;
+      if (this.rattle && (this.snap > .7 || !tone) && confidence < .6) return .04;
+      return this.idle > .035 && quiet && !tone ? .034 : 1;
+    }
+
+    apply(net) {
+      if (sampleRate < 32000) return;
+      const confidence = this.presence(net);
+      const pause = this.pauseGain(confidence,net.sibilant);
+      this.mask(net,confidence);
+      // Apply once, after harmonic recovery, including the early return
+      // when no per-bin work is needed. The existing sine windows crossfade.
+      if (pause < 1) for (let i=0; i<net.result.length; i++) net.result[i] *= pause;
+    }
+
+    mask(net,confidence) {
+      const {step, hop, scale, profile, x, bands:b, upper, harmonic} = this;
+      const {current, previous, future, result} = net;
+      const prevBass = b[0], prevLow = b[1], early = b[3], earlyHiss = b[4];
+      const bass = b[6], low = b[7], body = b[8], middle = b[9], hiss = b[10], air = b[11];
+      const nextBass = b[12], nextLow = b[13], late = b[15], nextHiss = b[16];
       const age = currentTime-this.last;
       if (age > 1.15 && (currentTime-this.match > .62 || age > 6)) this.count = 0;
       // Compare speech to the local keyboard level, not to the microphone gain.
@@ -709,7 +821,7 @@ if (typeof registerProcessor === 'function') {
       const underHiss = (earlyHiss > 1.35*early || nextHiss > 1.35*late) &&
         hiss > Math.max(1e-6,.16*middle) && Math.min(earlyHiss,nextHiss) > .18*hiss &&
         (this.impulse || this.snap || (sinceStrike > 0 && sinceStrike < .15));
-      if (!nearby && !this.snap && !maskedClick && !switchClick && !underHiss) {
+      if (!nearby && !this.rumble && !this.snap && !maskedClick && !switchClick && !underHiss) {
         this.contour.fill(0);
         return;
       }
@@ -748,6 +860,11 @@ if (typeof registerProcessor === 'function') {
         const strike = Math.min(1, middle/(this.level+1e-10));
         carried *= 1-.98*strike*strike;
       }
+      const rumble = this.rumble ? Math.min(1,(bass+low)/(body*4+1e-9)) : 0;
+      const sharp = this.impulse && this.snap && air > 1.5e-6 && !broadHiss;
+      const topClick = sharp && this.snap > .18 && (hiss < .55*middle || air > .48*hiss);
+      const voicedAttack = !this.bump && !this.thump && !metal && !this.keys &&
+        this.phrase && confidence > .72 && body > Math.max(.000035,.8*middle);
       const lowWeight = sustained ? .14 : .9;
       const highWeight = matched ? 18 : 9;
       if (overlap) {
@@ -876,6 +993,35 @@ if (typeof registerProcessor === 'function') {
           keep *= 1-.97*Math.max(0,1-hissGuard*side/(here+1e-10));
         }
         result[i] *= keep;
+        if (rumble && hz < 340) {
+          const depth = hz < 155 ? .97 : .76;
+          const periodic = Math.max(0,net.coherence[i]);
+          result[i] *= 1-depth*rumble*(1-periodic*periodic);
+        }
+        // Cut new broadband peaks without darkening sustained sibilants.
+        if (sharp && hz > 850 && hz < 8000 && !this.thump) {
+          const floor = Math.min(1,1.12*net.steady[i]/(current[i]+1e-10));
+          result[i] *= 1-.98*this.snap*(1-floor)*(1-Math.max(0,net.coherence[i]));
+        }
+        if (topClick && hz > 2500) {
+          const side = Math.min(previous[i],future[i])+.05*Math.max(previous[i],future[i]);
+          result[i] *= 1-.99*Math.max(0,1-1.25*side/(current[i]+1e-10));
+        }
+        // Recover only the part of a vowel present across all three
+        // windows. Leave the dedicated learned keyboard mask in control.
+        if (voicedAttack && hz >= 550 && hz < 4700) {
+          const side = net.steady[i];
+          const balance = Math.min(1,1.9*side/(current[i]+1e-10));
+          const periodic = Math.max(0,net.coherence[i]);
+          const strong = Math.min(1,side/(2e-7/scale + 4*profile[i]));
+          result[i] = Math.max(result[i],balance*Math.min(1,1.6*periodic)*strong*confidence);
+        }
+        // The desk and the fundamental may overlap. Keep the upper
+        // harmonics of the ongoing word if visible on both sides.
+        if (this.rumble && this.phrase && !metal && hz >= 180 && hz < 2600) {
+          const balance = Math.min(1,2*net.steady[i]/(current[i]+1e-10));
+          result[i] = Math.max(result[i],balance*Math.min(1,.5+Math.max(0,net.coherence[i])));
+        }
         // A series of short strikes can drive independent masks to zero
         // on alternating frames. Bridge only energy present on both sides.
         if (hz < 90 || hz >= 5200) continue;
@@ -962,6 +1108,7 @@ if (typeof registerProcessor === 'function') {
       if (silentFrame) {
         this.desk.clang = this.desk.stable = this.desk.voice = this.desk.keys = this.desk.thump = 0;
         this.desk.contour.fill(0);
+        this.desk.resetPresence();
       } else this.desk.reset();
       this.tap = this.remaining = 0;
       this.ahead.fill(0);
