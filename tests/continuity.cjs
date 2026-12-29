@@ -68,12 +68,21 @@ function processMic(signal,events,mode,hint){
     mic.process([[x.subarray(i,i+128)]],[[y.subarray(i,i+128)]])
   }
   assert.ok(y.every(Number.isFinite))
-  const {continuity}=mic.filter.neural.desk
+  const {continuity,guard}=mic.filter.neural.desk
+  assert.equal(continuity.input.length,110)
+  assert.equal(continuity.history.length,24)
+  assert.equal(continuity.gates.length,72)
+  assert.equal(continuity.scores.length,10)
+  assert.ok(continuity.scores.every(p=>p>=0&&p<=1))
   mic.filter.neural.reset()
   assert.equal(continuity.strength,0)
   assert.equal(continuity.stable,0)
   assert.ok(!continuity.formant && !continuity.age && !continuity.body)
-  for(const field of ['input','history','gates','scores','level','floor','contrast']){
+  assert.equal(guard.word,0)
+  assert.equal(guard.rescue,0)
+  assert.equal(continuity.dwell,0)
+  assert.equal(continuity.bridge,0)
+  for(const field of ['input','history','gates','scores','level','floor','contrast','roomBand']){
     assert.ok(continuity[field].every(x=>x===0),'Не очищено состояние '+field)
   }
   return y.subarray(delay,delay+signal.length)
@@ -111,7 +120,7 @@ for(globalThis.sampleRate of [32000,44100,48000,96000]){
       const out=processMic(voice.map((x,i)=>x+noise[i]),events,mode,hint)
       const row=metrics(voice,noise,out,sampleRate)
       assert.ok(row.worst<.00001,'Продление фразы в паузе '+[sampleRate,mode,seed])
-      assert.ok(row.kept>.5,'Пропадает голос '+[sampleRate,mode,seed])
+      assert.ok(row.kept>.82,'Пропадает голос '+[sampleRate,mode,seed])
       rows.push({...row,keys})
     }
   }
@@ -126,8 +135,8 @@ for(const keys of [true,false]){
   assert.ok(sum('active')>4900)
   console.log(keys?'Печать':'Мышь',sum('gaps'),'из',sum('active'),'провалов, подряд до',20*longest,'мс',
     'остаток помех',mean('leak').toFixed(2),'дБ')
-  assert.ok(sum('gaps')<(keys?310:70) && longest<=(keys?12:3),'Провалы речи')
-  assert.ok(sum('missing')<(keys?600:224),'Частые перепады уровня')
-  assert.ok(mean('leak')<(keys?-10.1:-5.8),'Избыточный шум')
-  assert.ok(mean('err')<(keys?-4.95:-7.95),'Искажения речи')
+  assert.ok(sum('gaps')<(keys?245:67) && longest<=(keys?5:2),'Провалы речи')
+  assert.ok(sum('missing')<(keys?530:220),'Частые перепады уровня')
+  assert.ok(mean('leak')<(keys?-10.35:-5.87),'Избыточный шум')
+  assert.ok(mean('err')<(keys?-5.2:-8),'Искажения речи')
 }

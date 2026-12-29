@@ -12,7 +12,7 @@ function create(mouse,mode='manual') {
     threshold:-60,automatic:mode!=='ptt',calibrate:mode==='auto',tone:'natural',noise:true,neural:true}})
 }
 
-function render(signal,events=[],offset=null,mode='manual') {
+function render(signal,events=[],offset=null,mode='manual',checkGain=false) {
   const mic=create(offset!==null,mode)
   const delay=mic.delay.length
   const data=new Float32Array(128*Math.ceil((signal.length+delay)/128))
@@ -28,6 +28,11 @@ function render(signal,events=[],offset=null,mode='manual') {
     mic.process([[data.subarray(j,j+128)]],[[out.subarray(j,j+128)]])
   }
   assert.ok(out.every(Number.isFinite))
+  if(checkGain){
+    assert.equal(mic.gainDb,0,'Отброшенный шум изменил усиление голоса')
+    assert.equal(mic.calibration.peak,-100,'Стук попал в оценку громкости речи')
+    assert.equal(mic.calibration.spoken,false)
+  }
   return out.subarray(delay,delay+signal.length)
 }
 
@@ -177,12 +182,18 @@ const extra=[
   [32000,'paper',320018,6.8,'ptt'],
   [44100,'scrape',12384604,5.25,'auto',1.5],
   [48000,'hum',7751,6.8,'ptt'],
+  [32000,'cloth',371527448,5.8,'ptt',1.8],
+  [32000,'cloth',9459460,7,'auto',1.6],
+  [32000,'paper',13334931,.45,'auto',1.6],
+  [44100,'cloth',7751,6.8,'ptt'],
+  [48000,'cloth',12498682,5.25,'auto',1.5],
+  [48000,'rapid',371539587,5.8,'auto',1.8],
 ]
 for(const [rate,kind,seed,gain,mode,seconds=1.38] of extra){
   globalThis.sampleRate=rate
   const x=disturbance(rate,kind,seed,seconds)
   const noise=x.map(v=>Math.min(1,Math.max(-1,v*gain)))
-  assert.ok(!render(noise,[],null,mode).some(Boolean),kind+' opened '+mode+' at '+rate)
+  assert.ok(!render(noise,[],null,mode,mode==='auto').some(Boolean),kind+' opened '+mode+' at '+rate)
   const {speech}=trial(rate,602,'air','voice')
   const phrase=new Float32Array(x.length+Math.round(rate*.24))
   phrase.set(noise)
@@ -194,7 +205,8 @@ for(const [rate,kind,seed,gain,mode,seconds=1.38] of extra){
     cross+=speech[i]*mixed[i]
     reference+=speech[i]**2
   }
-  assert.ok(cross/reference>.55,kind+' hid the following syllable at '+rate)
+  const ratio=cross/reference
+  assert.ok(ratio>.75 && ratio<1.35,kind+' изменил громкость следующего слога при '+rate)
 }
 
 if(process.argv.includes('--stress')){
@@ -207,6 +219,8 @@ if(process.argv.includes('--stress')){
     {rates:rates.slice(0,3),seconds:1.8,gains:[1.25,5.8],auto:0,seeds:series(18,371503170,12139)},
     {rates,seconds:1.6,gains:[.45,3.3,7.3],auto:0,seeds:series(9,7513809,970187)},
     {rates:rates.slice(0,3),seconds:1.42,gains:[2.1,5],auto:2,seeds:series(8,501811,75173)},
+    {rates,seconds:1.6,gains:[1,5,7],auto:1,seeds:series(10,9247741,70573)},
+    {rates,seconds:2.1,gains:[1,4,8],auto:1,seeds:series(8,172852,713)},
   ]
   const kinds=['click','quiet','rapid','keys','desk','pad','cloth','paper','scrape','hum']
   let count=0
@@ -223,6 +237,6 @@ if(process.argv.includes('--stress')){
     }
   }
   console.log('Расширенная проверка',count,'ложных открытий',failed.length)
-  assert.equal(count,4720)
+  assert.equal(count,6880)
   assert.deepEqual(failed,[])
 }

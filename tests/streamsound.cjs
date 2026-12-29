@@ -208,6 +208,10 @@ async function scenario(browser,direct) {
   assert.equal(await broadcast.getAttribute('aria-pressed'),'false')
   assert.ok(await a.evaluate(()=>!window.sendingSound))
   await levels(b,true,false)
+  // WASAPI останавливается сразу. Состояние панели приходит отдельно
+  // со следующим снимком канала, иногда уже после тишины в WebRTC.
+  await b.locator('#videos .video-tile:not(.video-self) .stream-volume[hidden]').first()
+    .waitFor({state:'attached',timeout:3000})
   assert.equal(await soundButton.getAttribute('aria-expanded'),'false')
   assert.ok(await b.evaluate(()=>document.activeElement.matches('.video-view')))
   await b.waitForFunction(t=>document.querySelector('#videos .video-tile:not(.video-self) video')?.currentTime>t+.1,time)
