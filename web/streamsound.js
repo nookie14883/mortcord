@@ -124,14 +124,27 @@ export function streamSound(peers, getContext, deaf, prefix, notify) {
   }
 
   let active;
+  function releaseDirect(s) {
+    for (const node of s.playing) {
+      node.onended=null;
+      node.stop();
+      node.disconnect();
+    }
+    s.playing.clear();
+    s.buffers.length=0;
+    s.destination?.stream.getTracks().forEach(t=>t.stop());
+    s.destination=null;
+    s.end=0;
+  }
   function stop() {
     const s=active;
     if (!s) return;
     active=null;
     s.disconnect?.();
     s.encoder?.close();
-    s.destination?.stream.getTracks().forEach(t=>t.stop());
+    releaseDirect(s);
     for (const sender of s.senders) sender.replaceTrack(null).catch(()=>{});
+    s.senders.clear();
   }
   function send(intent,viewers,fail) {
     const direct = new Set(), relay=[];
@@ -143,7 +156,7 @@ export function streamSound(peers, getContext, deaf, prefix, notify) {
     }
     if (!intent?.sound || (!direct.size && !relay.length)) return stop();
     if (active?.track!==intent.track) stop();
-    const s=active ??= {track:intent.track,senders:new Set(),end:0};
+    const s=active ??= {track:intent.track,senders:new Set(),playing:new Set(),buffers:[],end:0};
     function error() {
       if (active!==s) return;
       stop();
@@ -163,6 +176,7 @@ export function streamSound(peers, getContext, deaf, prefix, notify) {
           if (s.senders.has(sender)) error();
         });
       s.senders=direct;
+      if (!direct.size && s.destination) releaseDirect(s);
       if (!s.disconnect) {
         s.disconnect=connectSound(s.track,pcm=>{
           if (active!==s) return;
@@ -171,8 +185,10 @@ export function streamSound(peers, getContext, deaf, prefix, notify) {
           // Small playout cushion for the native/UI thread boundary. Never
           // buffer behind a stalled audio clock or mix into the local output.
           const now=context.currentTime;
-          if (s.end>now+.12) return;
-          const frame=context.createBuffer(2,960,48000);
+          if (s.end>now+.12 || s.playing.size>=8) return;
+          // A source is single-use. Refill its stereo buffer only after
+          // playback has ended, never while another frame is queued.
+          const frame=s.buffers.pop() ?? context.createBuffer(2,960,48000);
           const left=frame.getChannelData(0), right=frame.getChannelData(1);
           for(let i=0;i<960;i++) {
             left[i]=pcm[2*i]/32768;
@@ -181,8 +197,13 @@ export function streamSound(peers, getContext, deaf, prefix, notify) {
           const node=context.createBufferSource();
           node.buffer=frame;
           node.connect(s.destination);
+          node.onended=()=>{
+            node.disconnect();
+            if (s.playing.delete(node)) s.buffers.push(frame);
+          };
           if (s.end<now+.002) s.end=now+.034;
           node.start(s.end);
+          s.playing.add(node);
           s.end+=.02;
         },error);
         if (!s.disconnect) error();

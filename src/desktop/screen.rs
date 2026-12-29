@@ -70,7 +70,7 @@ impl Target {
         unsafe { PostMessageW(self.hwnd as _, message, self.id as usize, 0) != 0 }
     }
 
-    pub(super) fn frame(&self, width: u32, height: u32, bytes: &[u8], stride: usize) {
+    pub(super) fn frame(&self, pixels: &capture::Mapped<'_>) {
         let Ok(mut frame) = self.frame.try_lock() else {
             return;
         };
@@ -78,7 +78,13 @@ impl Target {
             return;
         }
         let profile = frame.profile;
-        let Some(size) = scale(&mut frame.bytes, (width, height), bytes, stride, profile) else {
+        let Some(size) = scale_rows(
+            &mut frame.bytes,
+            pixels.size(),
+            pixels.packed(),
+            |y| pixels.row(y),
+            profile,
+        ) else {
             return;
         };
         frame.size = size;
@@ -114,18 +120,14 @@ fn box_pixel(top: &[u8], bottom: &[u8]) -> [u8; 4] {
 
 // Respect the row pitch of the mapped D3D texture. Never include padding
 // or pixels outside ContentSize, including while a window is shrinking.
-fn scale(
+fn scale_rows<'a>(
     out: &mut Vec<u8>,
     (w, h): (u32, u32),
-    src: &[u8],
-    pitch: usize,
+    packed: Option<&[u8]>,
+    row: impl Fn(usize) -> &'a [u8],
     (mw, mh, fps): Profile,
 ) -> Option<(u32, u32)> {
     if !(2..=16384).contains(&w) || !(2..=16384).contains(&h) {
-        return None;
-    }
-    let row = w as usize * 4;
-    if pitch < row || pitch.checked_mul(h as usize - 1)?.checked_add(row)? > src.len() {
         return None;
     }
     let width = w.min(mw).min(mh * w / h) & !1;
@@ -135,17 +137,22 @@ fn scale(
         return None;
     }
     out.resize(pixels * 4, 0);
-    if (w, h) == (width, height) && pitch == row {
-        out.copy_from_slice(&src[..pixels * 4]);
+    if (w, h) == (width, height) {
+        if let Some(src) = packed {
+            out.copy_from_slice(&src[..pixels * 4]);
+        } else {
+            for (y, dest) in out.chunks_exact_mut(width as usize * 4).enumerate() {
+                dest.copy_from_slice(row(y));
+            }
+        }
     } else if fps <= 30 && mh <= 720 && 3 * width <= 2 * w && 3 * height <= 2 * h {
         // Average the nearest pair of rows and columns around each output
         // centre. At a ratio of at least 1.5 both fit inside ContentSize.
         let step = (u64::from(w) << 20) / u64::from(width);
         for (y, dest) in out.chunks_exact_mut(width as usize * 4).enumerate() {
-            let start =
-                ((2 * y + 1) * h as usize - height as usize) / (2 * height as usize) * pitch;
-            let top = &src[start..start + row];
-            let bottom = &src[start + pitch..start + pitch + row];
+            let start = ((2 * y + 1) * h as usize - height as usize) / (2 * height as usize);
+            let top = row(start);
+            let bottom = row(start + 1);
             let mut x = (step - (1 << 20)) / 2;
             for pixel in dest.as_chunks_mut::<4>().0 {
                 let i = (x >> 20) as usize * 4;
@@ -156,8 +163,7 @@ fn scale(
     } else {
         let step = (u64::from(w) << 20) / u64::from(width);
         for (y, dest) in out.chunks_exact_mut(width as usize * 4).enumerate() {
-            let start = ((2 * y + 1) * h as usize / (2 * height as usize)) * pitch;
-            let line = &src[start..start + row];
+            let line = row((2 * y + 1) * h as usize / (2 * height as usize));
             if w == width {
                 dest.copy_from_slice(line);
                 continue;
@@ -442,6 +448,12 @@ pub(super) fn command(message: &str) {
         match (*op, args) {
             ("pause", ["1"]) => {
                 frame.paused = true;
+                // Discard an unpublished frame even on a fast pause/resume.
+                // A frame already sent to WebView still needs its own ACK.
+                frame.bytes = Vec::new();
+                if slot.sequence == 0 || slot.waiting.is_none() {
+                    frame.queued = false;
+                }
                 slot.sound = None;
             }
             ("pause", ["0"]) => frame.paused = false,
@@ -536,6 +548,27 @@ pub(super) fn deliver(id: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn scale(
+        out: &mut Vec<u8>,
+        size: (u32, u32),
+        src: &[u8],
+        pitch: usize,
+        profile: Profile,
+    ) -> Option<(u32, u32)> {
+        let row = size.0 as usize * 4;
+        if capture::visible_len(row, size.1 as usize, pitch)? > src.len() {
+            return None;
+        }
+        scale_rows(
+            out,
+            size,
+            (pitch == row).then_some(src),
+            |y| &src[y * pitch..y * pitch + row],
+            profile,
+        )
+    }
+
     #[test]
     fn capture_never_copies_outside_source() {
         let source = (0..96).collect::<Vec<u8>>();
@@ -558,6 +591,41 @@ mod tests {
         assert!(scale(&mut out, (4, 4), &source[..87], 24, (4, 4, 30)).is_none());
         assert!(scale(&mut out, (4, 4), &source, 12, (4, 4, 30)).is_none());
         assert!(scale(&mut out, (4, 4), &source, usize::MAX, (4, 4, 30)).is_none());
+    }
+
+    #[test]
+    fn padded_rows_match_packed_pixels_and_skip_unused_lines() {
+        let size = (33, 23);
+        let packed: Vec<u8> = (0..33 * 23 * 4).map(|n| (n % 197) as u8).collect();
+        let mut padded = vec![255; 23 * 160];
+        for (line, data) in padded
+            .as_chunks_mut::<160>()
+            .0
+            .iter_mut()
+            .zip(packed.as_chunks::<132>().0)
+        {
+            line[..132].copy_from_slice(data);
+        }
+        for profile in [(32, 22, 60), (14, 10, 30), (14, 10, 60)] {
+            let mut actual = Vec::new();
+            let mut expected = Vec::new();
+            let dimensions = scale(&mut expected, size, &packed, 132, profile).unwrap();
+            let reads = std::cell::Cell::new(0);
+            let got = scale_rows(
+                &mut actual,
+                size,
+                None,
+                |y| {
+                    reads.set(reads.get() + 1);
+                    &padded[y * 160..y * 160 + 132]
+                },
+                profile,
+            );
+            assert_eq!(got, Some(dimensions));
+            assert_eq!(actual, expected);
+            let lines = if profile.2 == 30 { 2 } else { 1 };
+            assert_eq!(reads.get(), dimensions.1 * lines);
+        }
     }
     #[test]
     fn downsample_keeps_thin_lines_at_both_pixel_phases() {
@@ -652,12 +720,30 @@ mod tests {
             command(&format!("screen:ack:{stale}"));
             assert_eq!(target.request(), None);
         }
+        target.frame.lock().unwrap().bytes.resize(8192, 42);
         command("screen:pause:4:1");
+        {
+            let frame = target.frame.lock().unwrap();
+            assert_eq!(frame.bytes.capacity(), 0);
+            assert!(frame.queued);
+        }
         command("screen:ack:4:2:19");
         assert_eq!(target.request(), None);
         command("screen:size:4:1920:1080:60");
         command("screen:pause:4:0");
         assert_eq!(target.request(), Some((1920, 1080, 60)));
+        for _ in 0..32 {
+            {
+                let mut frame = target.frame.lock().unwrap();
+                frame.queued = true;
+                frame.bytes.resize(8192, 42);
+            }
+            command("screen:pause:4:1");
+            command("screen:pause:4:0");
+            let frame = target.frame.lock().unwrap();
+            assert!(!frame.queued);
+            assert_eq!(frame.bytes.capacity(), 0);
+        }
         command("screen:size:4:854:480:12");
         command("screen:size:4:960:540:120");
         assert_eq!(target.request(), Some((854, 480, 12)));

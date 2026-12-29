@@ -102,6 +102,15 @@ function firstClick(hz) {
   const start=Math.floor(hz*.425-neural.size/2)
   const desk=neural.desk
   assert.equal(desk.detect(neural,speech,start),0,'Срабатывание на гласную')
+  const ring=new Float32Array(2*neural.size)
+  ring[neural.size+4]=.3
+  desk.detect(neural,ring,0)
+  assert.equal(desk.impulse,false,'Будущий щелчок подавил предыдущий звук')
+  desk.detect(neural,ring,neural.size/2)
+  assert.equal(desk.impulse,true,'Пропущен одиночный импульс')
+  ring.fill(0)
+  desk.detect(neural,ring,0)
+  assert.equal(desk.impulse,false,'После щелчка в тишине осталась маска')
   desk.snap=desk.detect(neural,input,start)
   assert.ok(desk.snap>.9,'Модель пропустила первый клик')
   const bin=Math.round(4630/desk.step)
@@ -111,6 +120,7 @@ function firstClick(hz) {
   assert.ok(neural.result[bin]<.15,'Спектральная маска пропустила щелчок')
   desk.reset()
   assert.equal(desk.snap,0)
+  assert.equal(desk.impulse,false)
   const ref=render(speech), current=render(input)
   function projection(a,b) {
     let sum=0
@@ -189,16 +199,16 @@ function continuity(hz) {
 
 // Проверяем отдельно тихий обратный ход кнопки поверх меняющейся речи.
 // Из оценки щелчка исключаем проекцию на тот же голос без шума.
-function mouseRelease(hz,limited=false) {
+function releaseMetrics(hz,limited,trial=0) {
   globalThis.sampleRate=hz
   let voice=scene(hz).voice, taps=new Float32Array(voice.length)
   const up=[]
-  let seed=7348
+  let seed=7348+4001*trial
   const noise=()=>((seed=Math.imul(seed,1664525)+1013904223>>>0)/2147483648)-1
-  for(let k=0;k<13;k++) {
-    const down=Math.round((.17+.173*k)*hz)
-    const release=down+Math.round((.076+.042*noise())*hz)
-    const pitch=3800+1500*noise()
+  for(let k=0;k<(trial ? 5 : 13);k++) {
+    const down=Math.round((trial ? .12+.006*trial+.46*k : .17+.173*k)*hz)
+    const release=down+Math.round((trial ? .25+.08*noise() : .076+.042*noise())*hz)
+    const pitch=trial ? 3600+1650*noise() : 3800+1500*noise()
     up.push(release)
     for(const at of [down,release]) {
       const level=at===down ? .15 : .045+.02*noise()
@@ -226,11 +236,31 @@ function mouseRelease(hz,limited=false) {
     original+=aa
     retained+=ab
   }
-  const level=10*Math.log10(residue/raw)
-  console.log('Отпускание',hz,limited?'8k':'full',level.toFixed(2),(retained/original).toFixed(3))
+  return {power:residue/raw,voice:retained/original}
+}
+
+function mouseRelease(hz,limited=false) {
+  const {power,voice}=releaseMetrics(hz,limited)
+  const level=10*Math.log10(power)
+  console.log('Отпускание',hz,limited?'8k':'full',level.toFixed(2),voice.toFixed(3))
   const limit=limited || hz===96000 ? -18 : -12
   assert.ok(level < limit,'Слышен обратный щелчок кнопки мыши')
-  assert.ok(retained/original>.97,'С обратным щелчком теряется голос')
+  assert.ok(voice>.97,'С обратным щелчком теряется голос')
+}
+
+// После удержания 170–330 мс уже нельзя полагаться на время нажатия.
+// Сдвигаем щелчки относительно слогов и границ окон обработки.
+function longPress(limited) {
+  let power=0,voice=0
+  for(let trial=1;trial<=8;trial++) {
+    const result=releaseMetrics(trial%2 ? 48000 : 44100,limited,trial)
+    power+=result.power
+    voice+=result.voice
+  }
+  const level=10*Math.log10(power/8)
+  console.log('После удержания',limited?'8k':'full',level.toFixed(2),(voice/8).toFixed(3))
+  assert.ok(level < -17,'Пропущено отпускание после удержания')
+  assert.ok(voice/8 > .975,'Провал голоса при отпускании после удержания')
 }
 
 function run(file) {
@@ -256,3 +286,5 @@ for(const hz of [32000,44100,48000,96000]) {
   mouseRelease(hz)
   mouseRelease(hz,true)
 }
+longPress(false)
+longPress(true)

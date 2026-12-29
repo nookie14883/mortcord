@@ -405,6 +405,7 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
     },
     speaking: id => speakers.has(Number(id)),
     onSpeakingChange: null,
+    onLocalSpeech: null,
     join, leave, update, retryFailed, volume, setVolume, previousVolume,
     toggleMute() {
       if (voice.serverMuted) return;
@@ -515,6 +516,7 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
 
   function localSpeech(speaking) {
     highlight(selfId, speaking && !document.hidden);
+    voice.onLocalSpeech?.();
   }
 
   // Verify actual RTP in both directions. Silence is a valid audio frame:

@@ -54,7 +54,18 @@ export function wheelVoices(e,voice) {
 // targets a particular state, never a blind toggle in the next call.
 export function callTray(voice,host,revision,leave) {
   if(!host)return ()=>{}
-  let live,session,status='',key='',video,capture
+  let live,session,status='',key='',video,capture,speaking=false
+  // Only local speech changes the badge. Keep the menu revision stable
+  // across syllables and route the event even when the window is hidden.
+  function speech() {
+    if(!key || status!=='on:on' || voice.session!==session)return
+    const active=!!(voice.mic.speaking && voice.mic.transmitting && !voice.muted &&
+      !voice.deafened && !voice.serverMuted && !voice.mic.testing && !voice.mic.switching)
+    if(speaking===active)return
+    speaking=active
+    host.postMessage('tray:speech:'+key+':'+(active?'1':'0'))
+  }
+  voice.onLocalSpeech=speech
   function sync() {
     const active=!!(voice.connecting||voice.channelId)
     if(active!==live) {
@@ -73,7 +84,9 @@ export function callTray(voice,host,revision,leave) {
     video=source
     capture=generation
     key=state?revision():''
+    speaking=false
     if(active)host.postMessage(state?'tray:'+key+':'+state+(video?':'+video:''):'tray:idle')
+    speech()
   }
   host.addEventListener('message',({data})=>{
     if(typeof data!=='string' || !data.startsWith('tray:'))return

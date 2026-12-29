@@ -29,6 +29,10 @@ export function nativeScreen(settings) {
 export function connectSound(track,push) {
   if (!track.audioApproved || window.sendingSound) throw Error('Unexpected capture')
   window.sendingSound=true
+  if (track.manual) {
+    track.push=push
+    return ()=>{track.push=null;window.sendingSound=false}
+  }
   let n=0
   const timer=setInterval(()=>push(Int16Array.from({length:1920},(_,i)=>
     Math.round(5000*Math.sin(2*Math.PI*1710*Math.floor(n++/2)/48000)))),20)
@@ -92,10 +96,62 @@ const setLevel=(slider,level)=>slider.evaluate((el,v)=>{
   for(const event of ['input','change'])el.dispatchEvent(new Event(event,{bubbles:true}))
 },level)
 
+// Reuse the real sender with a controlled audio clock. Never wait for GC to
+// release a track when switching the last direct viewer to the relay.
+async function checkLifetime(page) {
+  const counts=await page.evaluate(async()=>{
+    const {streamSound}=await import('/streamsound.js')
+    const playing=new Set(), tracks=new Set()
+    let allocated=0,started=0,errors=0
+    const context={
+      currentTime:0,
+      createBuffer(){allocated++;return new AudioBuffer({length:960,numberOfChannels:2,sampleRate:48000})},
+      createMediaStreamDestination(){
+        const t={stop:()=>tracks.delete(t)}
+        tracks.add(t)
+        return {stream:{getTracks:()=>[t],getAudioTracks:()=>[t]}}
+      },
+      createBufferSource(){
+        return {connect(){},start(){started++;playing.add(this)},stop(){this.stopped=true},
+          disconnect(){playing.delete(this)}}
+      }
+    }
+    const fail=()=>errors++
+    const audio=streamSound(new Map(),()=>context,()=>false,'test.',fail)
+    const track={audioApproved:true,manual:true}, intent={track,sound:true}
+    const viewer={v7:true,pc:{connectionState:'connected'},
+      soundSlot:{currentDirection:'sendrecv',sender:{async replaceTrack(){}}}}
+    const relay={v7:true,route:{videoKey:true}}
+    const pcm=new Int16Array(1920)
+    for(let i=0;i<32;i++) {
+      audio.send(intent,[viewer],fail)
+      for(let j=0;j<16;j++) {
+        track.push(pcm)
+        context.currentTime+=.1
+        for(const node of playing) node.onended()
+      }
+      // Suspended audio clock, no ended callbacks.
+      for(let j=0;j<25;j++) track.push(pcm)
+      if(!playing.size || playing.size>8 || tracks.size!==1) errors++
+      const queued=[...playing]
+      if(i%2) audio.send(intent,[relay],fail)
+      else audio.stop()
+      if(playing.size || tracks.size || queued.some(n=>!n.stopped || n.onended)) errors++
+      audio.stop()
+      if(window.sendingSound) errors++
+    }
+    return {errors,started,allocated}
+  })
+  assert.equal(counts.errors,0)
+  assert.ok(counts.started>512 && counts.allocated<=32*8)
+  console.log('32 цикла звука экрана',counts)
+}
+
 async function scenario(browser,direct) {
   const mode=direct?'WebRTC':'резерв'
   stage=mode+' вход'
   const [a,b]=await Promise.all([client(browser,'Алиса',520,direct),client(browser,'Борис',940,direct)])
+  if(direct) await checkLifetime(a)
   await a.click('#home [data-action=create]')
   await enter(a.locator('#edit input[name=name]'),'Студия')
   await a.click('#people [data-action=invite]')

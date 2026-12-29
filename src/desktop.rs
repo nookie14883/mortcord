@@ -87,7 +87,7 @@ fn activate(hwnd: HWND) {
             ShowWindow(hwnd, SW_SHOW);
         }
         if hwnd == window() && IsWindowVisible(hwnd) != 0 {
-            tray::remove(hwnd);
+            tray::shown(hwnd);
         }
         SetForegroundWindow(hwnd);
     }
@@ -203,7 +203,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             ),
             WM_SHOWWINDOW => {
                 if wp != 0 {
-                    tray::remove(hwnd);
+                    tray::shown(hwnd);
                 }
                 webview::resize(call_active() || wp != 0);
                 return DefWindowProcW(hwnd, msg, wp, lp);

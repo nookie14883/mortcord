@@ -1,5 +1,8 @@
 use std::{env, fs, path::PathBuf, process::Command};
 
+#[path = "tools/tray_icons.rs"]
+mod tray_icons;
+
 fn resource_compiler() -> PathBuf {
     let path = env::var_os("PATH").unwrap_or_default();
     if let Some(rc) = env::split_paths(&path)
@@ -53,9 +56,11 @@ fn main() {
     }
     println!("cargo:rerun-if-env-changed=WindowsSdkDir");
     println!("cargo:rerun-if-changed=assets/mortcord.ico");
+    println!("cargo:rerun-if-changed=tools/tray_icons.rs");
     println!("cargo:rerun-if-changed=assets/mortcord.manifest");
 
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    tray_icons::generate(&out);
     let source = out.join("mortcord.rc");
     let resource = out.join("mortcord.res");
     let version = env!("CARGO_PKG_VERSION");
@@ -67,6 +72,10 @@ fn main() {
     );
     let script = format!(
         r#"1 ICON "mortcord.ico"
+2 ICON "tray-quiet.ico"
+3 ICON "tray-speaking.ico"
+4 ICON "tray-muted.ico"
+5 ICON "tray-deaf.ico"
 1 24 "mortcord.manifest"
 1 VERSIONINFO
 FILEVERSION {file_version}
@@ -95,7 +104,9 @@ END
     fs::write(&source, script).expect("Не удалось записать mortcord.rc");
     let status = Command::new(resource_compiler())
         .current_dir("assets")
-        .args(["/nologo", "/fo"])
+        .args(["/nologo", "/i"])
+        .arg(&out)
+        .arg("/fo")
         .arg(&resource)
         .arg(&source)
         .status()

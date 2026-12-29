@@ -106,6 +106,17 @@ fn valid_size(size: SizeInt32) -> bool {
         && size.Width * size.Height <= 8_192 * 4_320
 }
 
+// Size through the last visible pixel. No trailing alignment bytes required.
+pub(super) fn visible_len(row: usize, height: usize, pitch: usize) -> Option<usize> {
+    if row == 0 || pitch < row {
+        return None;
+    }
+    pitch
+        .checked_mul(height.checked_sub(1)?)?
+        .checked_add(row)
+        .filter(|len| *len <= isize::MAX as usize)
+}
+
 fn capture(item: GraphicsCaptureItem, target: &Target) -> Result<()> {
     // The item survives a pause, the session and its pixels do not.
     // On resume Windows supplies a fresh first frame even for a static window.
@@ -197,11 +208,10 @@ fn stream(item: &GraphicsCaptureItem, target: &Target, closed: &AtomicBool) -> R
                     continue;
                 }
                 let source = source_texture(&frame)?;
-                gpu.copy(&source, size, |bytes, stride| {
-                    if running() {
-                        target.frame(size.Width as u32, size.Height as u32, bytes, stride);
-                    }
-                })?;
+                let pixels = gpu.read(&source, size)?;
+                if running() {
+                    target.frame(&pixels);
+                }
             }
             frame.Close()?;
         }
@@ -241,7 +251,49 @@ struct Readback {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     staging: Option<(SizeInt32, ID3D11Texture2D)>,
-    packed: Vec<u8>,
+}
+
+// The mapping borrows the staging texture until the last row has been read.
+// Do not expose the driver's uninitialised padding as part of a byte slice.
+pub(super) struct Mapped<'a> {
+    context: &'a ID3D11DeviceContext,
+    texture: &'a ID3D11Texture2D,
+    map: D3D11_MAPPED_SUBRESOURCE,
+    size: (u32, u32),
+}
+
+impl Drop for Mapped<'_> {
+    fn drop(&mut self) {
+        unsafe { self.context.Unmap(self.texture, 0) };
+    }
+}
+
+impl Mapped<'_> {
+    pub(super) fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
+    pub(super) fn row(&self, y: usize) -> &[u8] {
+        assert!(y < self.size.1 as usize);
+        let offset = y * self.map.RowPitch as usize;
+        // SAFETY: read() checked the pitch and mapped the exact content area.
+        // The shared borrow keeps the texture mapped for the slice's lifetime.
+        unsafe {
+            std::slice::from_raw_parts(
+                self.map.pData.cast::<u8>().add(offset),
+                self.size.0 as usize * 4,
+            )
+        }
+    }
+
+    pub(super) fn packed(&self) -> Option<&[u8]> {
+        if self.map.RowPitch != self.size.0 * 4 {
+            return None;
+        }
+        let len = self.map.RowPitch as usize * self.size.1 as usize;
+        // SAFETY: the rows are contiguous, with no padding between them.
+        Some(unsafe { std::slice::from_raw_parts(self.map.pData.cast::<u8>(), len) })
+    }
 }
 
 fn source_texture(frame: &Direct3D11CaptureFrame) -> Result<ID3D11Texture2D> {
@@ -277,17 +329,11 @@ impl Readback {
                 device,
                 context,
                 staging: None,
-                packed: Vec::new(),
             })
         }
     }
 
-    fn copy(
-        &mut self,
-        source: &ID3D11Texture2D,
-        size: SizeInt32,
-        consume: impl FnOnce(&[u8], usize),
-    ) -> Result<()> {
+    fn read(&mut self, source: &ID3D11Texture2D, size: SizeInt32) -> Result<Mapped<'_>> {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { source.GetDesc(&mut desc) };
         if !valid_size(size)
@@ -330,31 +376,23 @@ impl Readback {
             self.context
                 .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
         }
-        // The D3D read lock covers these rows only until Unmap. Padded
-        // rows may contain uninitialized bytes, so slice each separately.
-        let row = desc.Width as usize * 4;
-        let pitch = map.RowPitch as usize;
-        let len = row * desc.Height as usize;
-        if !map.pData.is_null() && pitch >= row {
-            let ptr = map.pData.cast::<u8>();
-            let bytes = if pitch == row {
-                unsafe { std::slice::from_raw_parts(ptr, len) }
-            } else {
-                self.packed.resize(len, 0);
-                for (i, dst) in self.packed.chunks_exact_mut(row).enumerate() {
-                    dst.copy_from_slice(unsafe {
-                        std::slice::from_raw_parts(ptr.add(i * pitch), row)
-                    });
-                }
-                &self.packed
-            };
-            consume(bytes, row);
-        } else {
-            unsafe { self.context.Unmap(staging, 0) };
+        let pixels = Mapped {
+            context: &self.context,
+            texture: staging,
+            map,
+            size: (desc.Width, desc.Height),
+        };
+        if pixels.map.pData.is_null()
+            || visible_len(
+                desc.Width as usize * 4,
+                desc.Height as usize,
+                pixels.map.RowPitch as usize,
+            )
+            .is_none()
+        {
             return Err(E_FAIL.into());
         }
-        unsafe { self.context.Unmap(staging, 0) };
-        Ok(())
+        Ok(pixels)
     }
 }
 
@@ -432,39 +470,29 @@ mod tests {
                     .unwrap()
             };
             let source = texture.unwrap();
-            let mut copies = 0;
             for _ in 0..2 {
-                reader
-                    .copy(&source, size, |data, pitch| {
-                        copies += 1;
-                        assert_eq!(pitch, 12);
-                        assert_eq!(data, bytes.as_flattened());
-                    })
-                    .unwrap();
+                let data = reader.read(&source, size).unwrap();
+                assert_eq!(data.row(0), bytes[..3].as_flattened());
+                assert_eq!(data.row(1), bytes[3..].as_flattened());
+                if let Some(packed) = data.packed() {
+                    assert_eq!(packed, bytes.as_flattened());
+                }
             }
-            assert_eq!(copies, 2);
             let crop = SizeInt32 {
                 Width: 2,
                 Height: 2,
             };
-            reader
-                .copy(&source, crop, |data, pitch| {
-                    assert_eq!(pitch, 8);
-                    assert_eq!(
-                        data,
-                        [bytes[0], bytes[1], bytes[3], bytes[4]].as_flattened()
-                    );
-                })
-                .unwrap();
+            {
+                let data = reader.read(&source, crop).unwrap();
+                assert_eq!(data.size(), (2, 2));
+                assert_eq!(data.row(0), bytes[..2].as_flattened());
+                assert_eq!(data.row(1), bytes[3..5].as_flattened());
+            }
             let mismatch = SizeInt32 {
                 Width: 4,
                 Height: 2,
             };
-            assert!(
-                reader
-                    .copy(&source, mismatch, |_, _| panic!("Unexpected frame"))
-                    .is_err()
-            );
+            assert!(reader.read(&source, mismatch).is_err());
         }
         unsafe { RoUninitialize() };
     }

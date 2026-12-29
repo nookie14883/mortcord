@@ -189,6 +189,31 @@ async function checkTray(page) {
     return [first,last,stale,screen,stops]
   })
   assert.deepEqual(result,['tray:0000000000000001:on:on:screen','tray:0000000000000004:blocked:off:camera',0,1,2])
+  const badges=await page.evaluate(async()=>{
+    const {callTray}=await import('/audio.js')
+    const host=new EventTarget(), messages=[]
+    host.postMessage=data=>messages.push(data)
+    const mic={speaking:false,transmitting:true}
+    let id=0
+    const voice={session:4,channelId:1,mic}
+    const sync=callTray(voice,host,()=>String(++id).padStart(16,'0'),()=>{})
+    sync()
+    mic.speaking=true
+    for(let i=0;i<100;i++) voice.onLocalSpeech()
+    mic.transmitting=false
+    voice.onLocalSpeech()
+    voice.muted=true
+    sync()
+    mic.transmitting=true
+    voice.onLocalSpeech()
+    voice.channelId=null
+    sync()
+    voice.onLocalSpeech()
+    return messages
+  })
+  assert.deepEqual(badges,['call:active','tray:0000000000000001:on:on',
+    'tray:speech:0000000000000001:1','tray:speech:0000000000000001:0',
+    'tray:0000000000000002:off:on','call:idle'])
 }
 
 async function fold(page,viewer,kind) {

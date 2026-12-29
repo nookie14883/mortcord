@@ -533,6 +533,7 @@ if (typeof registerProcessor === 'function') {
       this.last = this.match = this.lastKnock = -Infinity;
       this.clang = 0;
       this.snap = 0;
+      this.impulse = false;
     }
 
     // Eight short blocks in this frame and four in the existing lookahead.
@@ -540,8 +541,9 @@ if (typeof registerProcessor === 'function') {
     detect(net, delay, at) {
       const x = this.envelope, block = net.size/8;
       let last = delay[at], power = 0, high = 0, crest = 0;
+      let slope = 0, sharpest = 0, total = 0;
       for (let k=0; k<12; k++) {
-        let p = 0, d = 0, peak = 0;
+        let p = 0, d = 0, peak = 0, sharpness = 0;
         for (let i=0; i<block; i++) {
           const s = delay[at], delta = (s-last)*(sampleRate/48000);
           last = s;
@@ -549,15 +551,24 @@ if (typeof registerProcessor === 'function') {
           p += s*s;
           d += delta*delta;
           peak = Math.max(peak, delta*delta);
+          // A click concentrates changes of slope in just a few ms.
+          // The first two samples do not yet define a second difference.
+          const bend = delta-slope;
+          if (k || i >= 2) sharpness += bend*bend;
+          slope = delta;
         }
+        total += sharpness;
         x[k] = p/block;
         x[k+12] = d/block;
         if (k < 8) {
+          sharpest = Math.max(sharpest, sharpness);
           power = Math.max(power, x[k]);
           high = Math.max(high, x[k+12]);
           crest = Math.max(crest, peak);
         }
       }
+      // The lookahead can rule out a sustained sound, never trigger a cut.
+      this.impulse = sharpest > Math.max(1e-8,.0004*power)*block && total < 5.5*sharpest;
       if (high < 1e-9) return 0;
       for (let i=0; i<12; i++) {
         x[i] = ratio(x[i], power);
@@ -688,7 +699,11 @@ if (typeof registerProcessor === 'function') {
         (limited || middle > 2*Math.min(early,late));
       const burst = limited && this.snap > .45 && low+body < .6*middle && hiss > .11*middle &&
         middle > 2.5*Math.max(1e-7,Math.min(early,late));
-      const switchClick = !net.sibilant && (burst || release);
+      // After a long hold the original press is no longer in the buffer.
+      // Require treble relative to the midrange, but spare sustained hiss.
+      const isolatedClick = this.impulse && (limited || low+body > middle) &&
+        hiss > (limited ? .001 : .008)*middle && hiss < .8*middle;
+      const switchClick = !net.sibilant && (burst || release || isolatedClick);
       if (!nearby && !this.snap && !maskedClick && !switchClick) {
         this.contour.fill(0);
         return;

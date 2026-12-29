@@ -1,4 +1,4 @@
-//! Значок существует только пока окно скрыто. Все обращения идут из UI-потока.
+//! Значок виден во время звонка или пока окно скрыто. Все обращения идут из UI-потока.
 use super::{activate, call_active, webview, window};
 use std::{
     cell::Cell,
@@ -21,6 +21,7 @@ thread_local! {
     static PRESENT: Cell<bool> = const { Cell::new(false) };
     static NOTIFIED: Cell<bool> = const { Cell::new(false) };
     static CALL: Cell<Option<Call>> = const { Cell::new(None) };
+    static SPEAKING: Cell<bool> = const { Cell::new(false) };
     static GENERATION: Cell<u64> = const { Cell::new(0) };
 }
 
@@ -49,8 +50,8 @@ const FIRST_CALL_ITEM: usize = 3;
 const MAX_MENU_AGE: Duration = Duration::from_secs(60);
 
 impl Call {
-    fn parse(message: &str) -> Option<Self> {
-        let (revision, state) = message.strip_prefix("tray:")?.split_once(':')?;
+    fn split(message: &str) -> Option<(u64, &str)> {
+        let (revision, state) = message.split_once(':')?;
         if revision.len() != 16
             || !revision
                 .bytes()
@@ -58,6 +59,11 @@ impl Call {
         {
             return None;
         }
+        Some((u64::from_str_radix(revision, 16).ok()?, state))
+    }
+
+    fn parse(message: &str) -> Option<Self> {
+        let (revision, state) = Self::split(message.strip_prefix("tray:")?)?;
         let (state, video) = if let Some(state) = state.strip_suffix(":screen") {
             (state, Some(Video::Screen))
         } else if let Some(state) = state.strip_suffix(":camera") {
@@ -73,7 +79,7 @@ impl Call {
             _ => return None,
         };
         Some(Self {
-            revision: u64::from_str_radix(revision, 16).ok()?,
+            revision,
             audio,
             video,
         })
@@ -119,6 +125,7 @@ fn tooltip() -> String {
         return "Mortcord".into();
     };
     let audio = match call.audio {
+        Audio::Live if SPEAKING.get() => "Вы говорите",
         Audio::Live => "Микрофон включён",
         Audio::Muted => "Микрофон выключен",
         Audio::Blocked => "Микрофон недоступен",
@@ -139,10 +146,70 @@ fn invalidate_menu() {
 }
 
 fn current_menu(generation: u64, visible: bool) -> bool {
-    PRESENT.get() && !visible && generation == GENERATION.get()
+    PRESENT.get()
+        && (!visible || CALL.get().is_some() && call_active())
+        && generation == GENERATION.get()
+}
+
+fn resource() -> usize {
+    match CALL.get().map(|c| c.audio) {
+        None => 1,
+        Some(Audio::Live) if SPEAKING.get() => 3,
+        Some(Audio::Live) => 2,
+        Some(Audio::Muted | Audio::Blocked) => 4,
+        Some(Audio::Deafened) => 5,
+    }
+}
+
+fn image() -> HICON {
+    // Shared module resources are owned by Windows. No GDI objects are
+    // created or destroyed by the application on speech transitions.
+    unsafe {
+        let module = GetModuleHandleW(null());
+        let handle = LoadImageW(
+            module,
+            resource() as PCWSTR,
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+            LR_SHARED,
+        );
+        if handle.is_null() {
+            LoadIconW(module, 1 as PCWSTR)
+        } else {
+            handle as HICON
+        }
+    }
+}
+
+fn refresh(hwnd: HWND) {
+    if !PRESENT.get() || hwnd.is_null() {
+        return;
+    }
+    let mut data = icon(hwnd);
+    data.uFlags = NIF_TIP | NIF_SHOWTIP | NIF_ICON;
+    data.hIcon = image();
+    data.szTip = label(&tooltip());
+    unsafe {
+        Shell_NotifyIconW(NIM_MODIFY, &data);
+    }
 }
 
 pub(super) fn update(message: &str) {
+    if let Some(speech) = message.strip_prefix("tray:speech:") {
+        let Some((revision, flag @ ("0" | "1"))) = Call::split(speech) else {
+            return;
+        };
+        if call_active()
+            && CALL
+                .get()
+                .is_some_and(|call| call.audio == Audio::Live && call.revision == revision)
+            && SPEAKING.replace(flag == "1") != (flag == "1")
+        {
+            refresh(window());
+        }
+        return;
+    }
     let next = match message {
         "tray:idle" => None,
         _ if !call_active() => return,
@@ -156,14 +223,22 @@ pub(super) fn update(message: &str) {
         return;
     }
     invalidate_menu();
+    let was_speaking = SPEAKING.replace(false);
+    let hwnd = window();
+    if hwnd.is_null() {
+        return;
+    }
+    if next.is_some() && !PRESENT.get() {
+        add(hwnd);
+        return;
+    }
+    if next.is_none() && unsafe { IsWindowVisible(hwnd) != 0 } {
+        remove(hwnd);
+        return;
+    }
     let status = |c: Call| (c.audio, c.video);
-    if PRESENT.get() && old.map(status) != next.map(status) {
-        let mut data = icon(window());
-        data.uFlags = NIF_TIP | NIF_SHOWTIP;
-        data.szTip = label(&tooltip());
-        unsafe {
-            Shell_NotifyIconW(NIM_MODIFY, &data);
-        }
+    if was_speaking || old.map(status) != next.map(status) {
+        refresh(hwnd);
     }
 }
 
@@ -196,7 +271,7 @@ fn add(hwnd: HWND) -> bool {
     unsafe {
         let mut data = icon(hwnd);
         data.uCallbackMessage = EVENT;
-        data.hIcon = LoadIconW(GetModuleHandleW(null()), 1 as PCWSTR);
+        data.hIcon = image();
         data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
         data.szTip = label(&tooltip());
         if data.hIcon.is_null() || Shell_NotifyIconW(NIM_ADD, &data) == 0 {
@@ -210,6 +285,14 @@ fn add(hwnd: HWND) -> bool {
     }
     PRESENT.set(true);
     true
+}
+
+pub(super) fn shown(hwnd: HWND) {
+    if CALL.get().is_none() {
+        remove(hwnd);
+    } else {
+        invalidate_menu();
+    }
 }
 
 pub(super) fn remove(hwnd: HWND) {
@@ -229,12 +312,10 @@ pub(super) fn recover(hwnd: HWND) {
 }
 
 pub(super) fn hide(hwnd: HWND) {
-    if PRESENT.get() {
-        return;
-    }
-    if !add(hwnd) {
+    if !PRESENT.get() && !add(hwnd) {
         return exit(hwnd, true);
     }
+    invalidate_menu();
     unsafe {
         ShowWindow(hwnd, SW_HIDE);
         if !NOTIFIED.get() {
@@ -473,6 +554,43 @@ fn tray_video_is_stop_only_and_bound_to_the_current_menu() {
 }
 
 #[test]
+fn speech_follows_the_active_microphone_without_replacing_the_menu() {
+    super::IN_CALL.set(true);
+    assert_eq!(resource(), 1);
+    update("tray:0123456789abcdef:on:on");
+    let menu = GENERATION.get();
+    assert_eq!(resource(), 2);
+    for invalid in [
+        "tray:speech:fedcba9876543210:1",
+        "tray:speech:0123456789abcdef:10",
+        "tray:speech:0123456789abcdef:1:screen",
+        "tray:speech:0123456789ABCDEf:1",
+    ] {
+        update(invalid);
+        assert_eq!(resource(), 2);
+    }
+    for _ in 0..128 {
+        update("tray:speech:0123456789abcdef:1");
+        assert_eq!(resource(), 3);
+        assert_eq!(tooltip(), "Mortcord · Вы говорите");
+        update("tray:speech:0123456789abcdef:0");
+        assert_eq!(resource(), 2);
+    }
+    assert_eq!(GENERATION.get(), menu);
+    update("tray:speech:0123456789abcdef:1");
+    update("tray:fedcba9876543210:off:on");
+    update("tray:speech:fedcba9876543210:1");
+    assert_eq!(resource(), 4);
+    assert!(!SPEAKING.get());
+    update("tray:0123456789abcdef:blocked:off");
+    assert_eq!(resource(), 5);
+    update("tray:idle");
+    update("tray:speech:0123456789abcdef:1");
+    assert_eq!(resource(), 1);
+    super::IN_CALL.set(false);
+}
+
+#[test]
 fn tray_ignores_stale_menus_and_updates_outside_calls() {
     let first = "tray:0123456789abcdef:off:on";
     update(first);
@@ -483,7 +601,10 @@ fn tray_ignores_stale_menus_and_updates_outside_calls() {
     assert!(!current_menu(generation, false));
     PRESENT.set(true);
     assert!(current_menu(generation, false));
+    assert!(current_menu(generation, true));
+    shown(window());
     assert!(!current_menu(generation, true));
+    let generation = GENERATION.get();
     update(first);
     assert!(current_menu(generation, false));
     update("tray:fedcba9876543210:off:on");
