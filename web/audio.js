@@ -119,30 +119,45 @@ export function audioControls(voice,dialog,modal,notify) {
   const testBlocked=()=>!mic.testing && (voice.connecting || !!mic.switching || !!mic.routing ||
     (mic.listener && voice.serverMuted) ||
     (!mic.missing && (zeroGain() || Boolean(voice.channelId && voice.deafened))))
-  let cueContext
-  function stopCue() {
-    cueContext?.close().catch(()=>{})
-    cueContext=null
+  let cue, lastMention=-Infinity
+  const cueBlocked=kind=>voice.connecting || mic.testing || mic.routing || !voice.sounds.volume ||
+    (kind==='mention' && (voice.doNotDisturb || voice.deafened))
+  function mention() {
+    const now=performance.now()
+    if(cue || cueBlocked('mention') || now-lastMention<1800) return
+    lastMention=now
+    if(voice.channelId) voice.playMention()
+    else if(!voice.sounds.notifyBeforeInteraction(mic.outputId)) listen('mention')
   }
-  async function listen() {
-    if(voice.channelId || voice.connecting || mic.testing || !voice.sounds.volume) return
+  function stopCue() {
+    if(!cue) return
+    clearTimeout(cue.timer)
+    cue.context.close().catch(()=>{})
+    cue=null
+  }
+  // Outside a call, open only the selected output. A blocked resume must
+  // never queue old notifications for the next click or keep a device open.
+  async function listen(kind='join') {
+    if(voice.channelId || cueBlocked(kind)) return
     stopCue()
-    error('')
+    const isPreview=kind==='join'
+    if(isPreview) error('')
     let context
     try {
       context=new AudioContext()
-      cueContext=context
+      cue={context,isPreview,timer:setTimeout(stopCue,2000)}
       await context.resume()
-      if(context!==cueContext) return
+      if(context!==cue?.context) return
       await mic.route(context)
-      if(context!==cueContext) return
-      const cue=voice.sounds.play(context,'join')
-      if(!cue) throw new Error()
-      cue.addEventListener('ended',()=>{if(context===cueContext) stopCue()},{once:true})
+      if(context!==cue?.context) return
+      if(voice.channelId || cueBlocked(kind)) return stopCue()
+      const source=voice.sounds.play(context,kind)
+      if(!source) throw new Error()
+      source.addEventListener('ended',()=>{if(context===cue?.context) stopCue()},{once:true})
     } catch (e) {
-      if(context && context!==cueContext) return
+      if(context && context!==cue?.context) return
       stopCue()
-      error(e.message || 'Не удалось воспроизвести звук входа.')
+      if(isPreview) error(e.message || 'Не удалось воспроизвести звук входа.')
     }
   }
   const active=()=>voice.channelId && mic.settings.mode==='ptt' && !voice.muted && !voice.deafened
@@ -221,7 +236,7 @@ export function audioControls(voice,dialog,modal,notify) {
   })
   window.addEventListener('blur',()=>{cancelCapture();release();setTimeout(sync,0)})
   window.addEventListener('focus',()=>{release();sync()})
-  window.addEventListener('pagehide',()=>{release();schedule(0)})
+  window.addEventListener('pagehide',()=>{stopCue();release();schedule(0)})
   document.addEventListener('visibilitychange',()=>{release();sync();draw()})
   function handleButton(e,code,down) {
     if(!code) return
@@ -622,12 +637,12 @@ export function audioControls(voice,dialog,modal,notify) {
     navigator.mediaDevices?.addEventListener('devicechange',devices)
   }
   dialog.addEventListener('close',()=>{
-    stopCue()
+    if(cue?.isPreview) stopCue()
     capturing=false
     navigator.mediaDevices?.removeEventListener('devicechange',devices)
     if(mic.testing) mic.test(false).catch(e=>notify(e.message))
     mic.dismissReport?.()
     sync()
   })
-  return {show,release,sync}
+  return {show,release,sync,mention}
 }

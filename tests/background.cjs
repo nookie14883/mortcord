@@ -69,7 +69,7 @@ async function calls(count) {
   const failures=[]
   const voice=createVoice(async()=>({session:9,muted:false}),()=>{},e=>failures.push(e))
   voice.sounds.setVolume(0)
-  audioControls(voice,document.querySelector('dialog'),()=>{},()=>{})
+  const audio=audioControls(voice,document.querySelector('dialog'),()=>{},()=>{})
   const members=Array.from({length:8},(_,i)=>({id:i+1,session:i+1,muted:false,channel:1}))
   members[7].session=9
   const report={failures}
@@ -82,6 +82,17 @@ async function calls(count) {
     report.hidden=second()
     report.background=[meters.size,sources.size,peers.size,voice.speaking(1)]
     if (meters.size || sources.size!==7+i%2 || peers.size!==7 || voice.speaking(1)) throw Error('Hidden audio graph')
+    if(i===0) {
+      // A burst in the tray must reuse the call's output and play just once.
+      const start=AudioBufferSourceNode.prototype.start
+      let starts=0
+      AudioBufferSourceNode.prototype.start=function(...args) {starts++;return start.apply(this,args)}
+      voice.sounds.setVolume(42)
+      for(let i=0;i<100;i++) audio.mention()
+      voice.sounds.setVolume(0)
+      AudioBufferSourceNode.prototype.start=start
+      if(starts!==1 || opens!==1) throw Error('Mention burst in background')
+    }
     windowState('foreground')
     windowState('foreground')
     report.restored=second()

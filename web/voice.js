@@ -414,6 +414,7 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
     onSpeakingChange: null,
     onLocalSpeech: null,
     join, leave, update, retryFailed, volume, setVolume, previousVolume,
+    playMention() { sounds.play(capture.context, 'mention'); },
     toggleMute() {
       if (voice.serverMuted) return;
       if (voice.mic.missing) return onError('Подключите микрофон в настройках звука.');

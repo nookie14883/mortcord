@@ -5,6 +5,7 @@ mod github;
 mod install;
 mod invites;
 mod loopback;
+mod mention;
 mod mini;
 mod options;
 mod picker;

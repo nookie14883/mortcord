@@ -4,7 +4,7 @@
 
 [![Скачать Mortcord для Windows x64](designs/windows.svg)](https://github.com/nookie14883/mortcord/releases/latest/download/Mortcord-Windows-x64.zip)
 
-[Что нового в 0.67.0](https://github.com/nookie14883/mortcord/releases/tag/v0.67.0) · [Помощь](docs/GUIDE.md) · [Новости](https://t.me/VKUP_AUTO) · [Все версии](https://github.com/nookie14883/mortcord/releases)
+[Что нового в 0.68.0](https://github.com/nookie14883/mortcord/releases/tag/v0.68.0) · [Помощь](docs/GUIDE.md) · [Новости](https://t.me/VKUP_AUTO) · [Все версии](https://github.com/nookie14883/mortcord/releases)
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="designs/white.png">
@@ -37,6 +37,8 @@
 **Ctrl+F** ищет в текущем чате, **Ctrl+Shift+F** — по доступной истории всех серверов. Чтобы найти файл от конкретного человека, нажмите правой кнопкой на его имя → **Найти сообщения** → **Файлы**. **Enter** откроет сообщение в переписке.
 
 Чтобы вернуться к разговору позже, нажмите правой кнопкой на сообщение собеседника → **Отметить непрочитанным**. При следующем входе в чат Mortcord покажет выбранное место.
+
+Введите **@** и выберите участника. Он услышит короткий сигнал, даже если Mortcord свёрнут в трей. Громкость меняется в **Микрофон и звук → Сигналы**.
 
 **Ctrl+I** открывает «Для вас» с ответами и упоминаниями со всех серверов. **Ctrl+B** открывает личные закладки. Чтобы сохранить сообщение, нажмите на него правой кнопкой и выберите **В закладки**. Двойной щелчок открывает реакции.
 

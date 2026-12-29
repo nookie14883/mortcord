@@ -1,6 +1,7 @@
 // Relative frequency, weight and decay of each resonance.
 const glass = [[.5,.36,.83],[1,1,1],[1.008,.34,1],[1.5,.26,.56],[2.012,.28,.8],[3.14,.13,.29],[4.32,.08,.15]];
 const wood = [[.5,.44,.74],[1,1,1],[1.486,.36,.65],[2.37,.22,.35],[3.93,.16,.28],[5.41,.12,.19]];
+const pearl = [[.5,.29,.72],[1,1,1],[1.004,.21,.86],[2.006,.15,.6],[2.68,.085,.3],[3.8,.045,.22]];
 const key = [[1,.85,1],[1.52,.62,.7],[2.71,.45,.53],[4.18,.34,.45],[6.71,.24,.31],[9.24,.15,.28],[11.3,.12,.2]];
 
 // Duration, peak and strikes [onset in ms, frequency, weight, decay in ms, material].
@@ -14,6 +15,7 @@ const cues = {
   peerIn:   [215, .105, [[0,554,1,47,glass],[29,831,.36,37,glass]]],
   peerOut:  [195, .10,  [[0,440,.92,42,wood],[26,330,.7,35,wood]]],
   screenStart: [280, .11, [[0,392,.74,46,wood],[39,659,1,55,glass],[81,784,.33,47,glass]]],
+  mention:  [305, .145, [[0,659,.62,42,wood],[52,880,1,62,pearl],[54,1320,.13,44,glass]]],
 };
 
 export function renderCue(rate, kind) {
@@ -93,6 +95,16 @@ export function createSounds(prefix) {
 
   return {
     play,
+    // A fresh WebView2 may suspend Web Audio until the first interaction.
+    // Windows can play our built-in cue only on the default output.
+    notifyBeforeInteraction(outputId) {
+      const host = globalThis.chrome?.webview;
+      if (!host || outputId || !volume || navigator.userActivation?.hasBeenActive !== false) return false;
+      try {
+        host.postMessage('mention:' + volume);
+        return true;
+      } catch { return false; }
+    },
     get volume() { return volume; },
     setVolume(value = defaultVolume) {
       if (!Number.isInteger(value) || value < 0 || value > 100) return;

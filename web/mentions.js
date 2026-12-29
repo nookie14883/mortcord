@@ -6,13 +6,14 @@ const lower=s=>s.toLocaleLowerCase('ru')
 const boundary=/[\s([{"'«.,:;!?—]/
 const continues=ch=>/[\p{L}\p{N}_#]/u.test(ch||'')
 const personal=(id,me,role)=>me!=null && (id===String(me)||id==='&'+role)
+const directMention='Упоминание'
 
 // Only encoded IDs count. Names can change or be shared by several members.
 export function addressedTo(text,me,role) {
   if(!text.includes('<@') || /^(?:mc-reply-1:\d+\n)?mc-file-1:/.test(text))return ''
   let group=false
   for(const [,id] of text.matchAll(token)) {
-    if(id===String(me))return 'Упоминание'
+    if(id===String(me))return directMention
     if(id==='&'+role)group=true
   }
   return group?'Роль':''
@@ -221,7 +222,7 @@ function total(rows) {
   return {unread,mentions}
 }
 
-export function readReceipts({feed,context,renderNav,storage}) {
+export function readReceipts({feed,context,renderNav,storage,onMention}) {
   const channels=new Map(),servers=new Map()
   let book={},slot,timer,watching,blurred=false
   function save() {
@@ -230,6 +231,8 @@ export function readReceipts({feed,context,renderNav,storage}) {
   // Храним только ID, счётчики и флаг ручной отметки. Выпавшие из короткой
   // истории сообщения остаются непрочитанными, повторный опрос не удваивает их.
   function observe(state,profileId) {
+    // При запуске восстанавливаем счётчики из истории без звука.
+    const live=!!slot
     if(!slot) {
       slot=storage+'unread.v1.'+profileId
       try {
@@ -239,7 +242,7 @@ export function readReceipts({feed,context,renderNav,storage}) {
     }
     channels.clear()
     servers.clear()
-    let changed=false
+    let changed=false, ping=false
     for(const server of state.servers) {
       const role=server.members.find(m=>m.id===state.me)?.role
       const known=book[server.id]
@@ -250,7 +253,8 @@ export function readReceipts({feed,context,renderNav,storage}) {
         if(c.kind!=='text') continue
         const end=c.messages.at(-1)?.id||0
         let row=known?.[c.id]
-        if(!row || ![row.last,row.unread,row.mentions].every(n=>Number.isSafeInteger(n)&&n>=0)) {
+        const tracked=row && [row.last,row.unread,row.mentions].every(n=>Number.isSafeInteger(n)&&n>=0)
+        if(!tracked) {
           // Первая загрузка сервера задаёт точку отсчёта для старой истории.
           row={last:Math.min(end,previous??end),unread:0,mentions:0}
           changed=true
@@ -260,7 +264,9 @@ export function readReceipts({feed,context,renderNav,storage}) {
             if(m.id<=row.last || m.author===state.me) continue
             if(!row.unread) row.first=m.id
             row.unread++
-            if(addressedTo(m.text,state.me,role))row.mentions++
+            const kind=addressedTo(m.text,state.me,role)
+            if(kind) row.mentions++
+            if(live && tracked && kind===directMention) ping=true
           }
           row.last=end
           changed=true
@@ -281,6 +287,7 @@ export function readReceipts({feed,context,renderNav,storage}) {
       changed=true
     }
     if(changed) save()
+    if(ping) onMention?.()
   }
   function visible() {
     return !blurred && document.hasFocus() && !document.hidden &&

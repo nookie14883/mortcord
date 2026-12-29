@@ -503,6 +503,12 @@ unsafe extern "system" fn profile_message(_: Raw, view: Raw, args: Raw) -> HRESU
         if len > 128 || !value.is_ascii() {
             return S_OK;
         }
+        if let Some(volume) = super::mention::level(&value) {
+            if !super::call_active() && intact_message(args, event, limit) {
+                super::mention::notify(volume);
+            }
+            return S_OK;
+        }
         if value.starts_with("access:") || value.starts_with("screen:") {
             if intact_message(args, event, limit) {
                 if value.starts_with("access:") {

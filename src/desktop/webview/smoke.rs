@@ -43,8 +43,29 @@ host.addEventListener('sharedbufferreceived', async e => {
 host.postMessage('ready');
 </script>"#;
 
+const MENTION: &str = concat!(
+    r#"<!doctype html>
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'">
+<script type="module">
+"#,
+    include_str!("../../../web/sounds.js"),
+    r#"
+const signals = createSounds('test.');
+// The controller's initial visibility event may arrive after navigation.
+if (!document.hidden) await new Promise(resolve => {
+    document.addEventListener('visibilitychange',resolve,{once:true});
+    setTimeout(resolve,2000);
+});
+if (!document.hidden) chrome.webview.postMessage('visible');
+else if (navigator.userActivation.hasBeenActive) chrome.webview.postMessage('active');
+else if (signals.notifyBeforeInteraction('headset')) chrome.webview.postMessage('headset');
+else if (!signals.notifyBeforeInteraction('')) chrome.webview.postMessage('no sound');
+</script>"#
+);
+
 thread_local! {
     static RESULT: Cell<i32> = const { Cell::new(0) };
+    static PAGE: Cell<&'static str> = const { Cell::new(HTML) };
 }
 static CREATED: Handler<Completion> =
     handler!(Completion, 0x6c4819f3_c9b7_4260_8127_c9f5bde7f68c, created);
@@ -77,7 +98,11 @@ unsafe extern "system" fn message(_: Raw, view: Raw, args: Raw) -> HRESULT {
             RESULT.set(match read(args, event.as_string).as_str() {
                 "ready" => 1,
                 "ok" => 2,
-                _ => -1,
+                command if super::super::mention::level(command) == Some(75) => 3,
+                reason => {
+                    eprintln!("WebView2 test page: {reason}");
+                    -1
+                }
             });
         }
     }
@@ -102,8 +127,9 @@ unsafe extern "system" fn created(_: Raw, hr: HRESULT, controller: Raw) -> HRESU
         let mut token = 0;
         let navigate: unsafe extern "system" fn(Raw, PCWSTR) -> HRESULT =
             std::mem::transmute(api._navigate_string);
-        if (api.on_message)(view, MESSAGE.raw(), &mut token) < 0
-            || navigate(view, wide(HTML.as_ref()).as_ptr()) < 0
+        if (methods.visible)(controller, 0) < 0
+            || (api.on_message)(view, MESSAGE.raw(), &mut token) < 0
+            || navigate(view, wide(PAGE.get().as_ref()).as_ptr()) < 0
         {
             RESULT.set(-4);
         }
@@ -144,10 +170,10 @@ impl Drop for Host {
     }
 }
 
-#[test]
-#[ignore = "Requires installed WebView2 Runtime and loader"]
-fn synthetic_bgra_roundtrip() {
+fn hidden_controller(page: &'static str) -> Host {
     assert!(window().is_null() && ENV.get().is_null() && ACTIVE.get().is_null());
+    RESULT.set(0);
+    PAGE.set(page);
     let root = std::fs::canonicalize(env!("CARGO_MANIFEST_DIR")).unwrap();
     let target = root.join("target");
     assert_eq!(target.canonicalize().unwrap(), target);
@@ -177,14 +203,6 @@ fn synthetic_bgra_roundtrip() {
             null(),
         ));
         assert!(!host.0.is_null());
-        // Check window ownership without displaying the picker or choosing a source.
-        assert!(GraphicsCaptureSession::IsSupported().unwrap());
-        let picker = GraphicsCapturePicker::new().unwrap();
-        let owner = picker.cast::<IInitializeWithWindow>().unwrap();
-        owner
-            .Initialize(windows::Win32::Foundation::HWND(host.0))
-            .unwrap();
-        drop((owner, picker));
         init(&profile).unwrap();
         pump(|| !ENV.get().is_null());
         let env = ENV.get();
@@ -194,6 +212,30 @@ fn synthetic_bgra_roundtrip() {
             CREATED.raw(),
         ))
         .unwrap();
+        host
+    }
+}
+
+#[test]
+#[ignore = "Requires installed WebView2 Runtime and loader"]
+fn hidden_mention_sound() {
+    let _host = hidden_controller(MENTION);
+    pump(|| RESULT.get() == 3);
+}
+
+#[test]
+#[ignore = "Requires installed WebView2 Runtime and loader"]
+fn synthetic_bgra_roundtrip() {
+    let host = hidden_controller(HTML);
+    unsafe {
+        // Check window ownership without displaying the picker or choosing a source.
+        assert!(GraphicsCaptureSession::IsSupported().unwrap());
+        let picker = GraphicsCapturePicker::new().unwrap();
+        let owner = picker.cast::<IInitializeWithWindow>().unwrap();
+        owner
+            .Initialize(windows::Win32::Foundation::HWND(host.0))
+            .unwrap();
+        drop((owner, picker));
         pump(|| RESULT.get() == 1);
         assert_eq!(Shared::new(16).unwrap().send(7, 3), Err(E_ACCESSDENIED));
         let mut frame = transport::Shared::new(16).unwrap();

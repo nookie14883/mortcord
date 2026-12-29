@@ -3,7 +3,7 @@ const {mkdirSync, readFileSync, realpathSync, writeFileSync} = require('node:fs'
 const {join, relative} = require('node:path')
 
 const root = realpathSync(join(__dirname, '..'))
-const kinds = ['join','leave','mute','unmute','deafen','undeafen','peerIn','peerOut','screenStart']
+const kinds = ['join','leave','mute','unmute','deafen','undeafen','peerIn','peerOut','screenStart','mention']
 const previewRate = 48000
 
 function check([left,right], label) {
@@ -25,7 +25,7 @@ function check([left,right], label) {
   assert.ok(side > mid*1e-6, label+' · нет стерео')
 }
 
-function preview(cues) {
+function wave(cues,level) {
   const gap = i => i === 0 ? 0 : Math.round(previewRate * (i%2 ? .32 : .6))
   const frames = cues.reduce((n,[left],i)=>n+gap(i)+left.length,0)
   const wav = Buffer.alloc(44+frames*4)
@@ -45,18 +45,22 @@ function preview(cues) {
   cues.forEach(([left,right],i)=>{
     offset += gap(i)*4
     for (let j = 0; j < left.length; j++) {
-      wav.writeInt16LE(Math.round(left[j]*3.5*32767),offset)
-      wav.writeInt16LE(Math.round(right[j]*3.5*32767),offset+2)
+      wav.writeInt16LE(Math.round(left[j]*level*32767),offset)
+      wav.writeInt16LE(Math.round(right[j]*level*32767),offset+2)
       offset += 4
     }
   })
   assert.equal(offset,wav.length)
+  return wav
+}
+
+function preview(cues, name='sounds', level=3.5) {
   const dir = join(root,'dist')
   mkdirSync(dir,{recursive:true})
   assert.equal(relative(root,realpathSync(dir)),'dist')
   const version = readFileSync(join(root,'Cargo.toml'),'utf8').match(/^version = "(\d+\.\d+\.\d+)"/m)[1]
-  const path = join(dir,'Mortcord-'+version+'-sounds.wav')
-  writeFileSync(path,wav,{flag:'wx'})
+  const path = join(dir,'Mortcord-'+version+'-'+name+'.wav')
+  writeFileSync(path,wave(cues,level),{flag:'wx'})
   console.log(path)
 }
 
@@ -74,7 +78,16 @@ async function main() {
       assert.ok(Math.abs(other[0].length/rate-cue[0].length/previewRate) <= 1/44100, kind+' · длительность')
     }
   }
+  const mention = [renderCue(previewRate,'mention')]
+  const asset = join(root,'assets','mention.wav')
+  const native = wave(mention,1)
+  if (process.argv.includes('--asset')) {
+    assert.equal(relative(root,realpathSync(join(root,'assets'))),'assets')
+    writeFileSync(asset,native,{flag:'wx'})
+  }
+  assert.ok(readFileSync(asset).equals(native),'Сигнал Windows отличается от звука в звонке')
   if (process.argv.includes('--preview')) preview(cues)
+  if (process.argv.includes('--mention')) preview(mention,'mention',.75)
   console.log('OK: '+kinds.length+' стереосигналов, 44,1 / 48 / 96 кГц, пики, плавные края и моно')
 }
 main().catch(e=>{ console.error(e.message); process.exitCode = 1 })

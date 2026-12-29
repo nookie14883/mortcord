@@ -57,7 +57,7 @@ const mentionInput=mentionControls({draft,context,avatar,paintAvatars,escape,not
 const peek=memberPreview({context,cards,avatar,paintAvatars,escape,api,refresh,notify,action})
 const chat=chatControls({context,draft,feed,escape,notify,api,refresh,syncDraft,onReply:()=>drafts.edited()})
 const drafts=createDrafts({draft,context,chat,mentionInput,notify})
-const mentions=readReceipts({feed,context,renderNav,storage})
+const mentions=readReceipts({feed,context,renderNav,storage,onMention:audio.mention})
 const switcher=channelSwitcher({context,dialog,modal,escape,mentions,storage,notify,go:goToChat,hasDraft:drafts.has})
 const bookmarks=createBookmarks({context,dialog,modal,escape,notify,storage,mentions,
   go(sid,cid,id,match){goToChat(sid,cid);chat.jump(id,match)},onChange:()=>renderMessages()})

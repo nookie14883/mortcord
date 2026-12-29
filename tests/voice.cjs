@@ -541,8 +541,8 @@ async function setServerMute(owner,peer,muted) {
   }
 }
 
-// Длительности служат отпечатками восьми локальных эффектов.
-const cueLength = {join:350, leave:320, mute:120, unmute:134, deafen:200, undeafen:235, peerIn:215, peerOut:195}
+// Длительности служат отпечатками локальных эффектов.
+const cueLength = {join:350, leave:320, mute:120, unmute:134, deafen:200, undeafen:235, peerIn:215, peerOut:195, mention:305}
 const history = new WeakMap()
 async function checkCues(page, ...events) {
   const expected = [...(history.get(page) || []), ...events.map(e => cueLength[e])]
@@ -1200,6 +1200,10 @@ async function main() {
     await checkCueVolume(otherTab)
     await otherTab.close()
     await checkCues(peer,'join')
+    await submit(owner.locator('#composer textarea'),'Проверка в звонке, @Борис!')
+    await checkCues(peer,'mention')
+    assert.equal(await peer.evaluate(()=>cues.at(-1).sink),'phones')
+    await checkCues(owner)
     await checkOutput(peer)
 
     await checkListenerVolume(owner,peer)
@@ -1256,6 +1260,8 @@ async function main() {
     await owner.locator('#call .off[data-wheel-level="100%"]').waitFor()
     await speaking(owner,false)
     await status(peer,'Алиса','deaf')
+    await submit(peer.locator('#composer textarea'),'Тихая отметка, @Алиса!')
+    await owner.locator('#messages .mention.mine').waitFor()
     await click(owner, 'deafen')
     await owner.waitForFunction(()=>window.remoteGain.value===1 && window.level()>.03 && window.mic.enabled)
     await speaking(owner,true)

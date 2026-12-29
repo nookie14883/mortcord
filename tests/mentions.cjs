@@ -14,7 +14,17 @@ async function user(browser,name) {
   const ctx=await browser.newContext({locale:'ru-RU',reducedMotion:'reduce',serviceWorkers:'block',
     viewport:{width:1360,height:820}})
   ctx.setDefaultTimeout(11000)
-  await ctx.addInitScript(()=>Object.defineProperty(navigator,'clipboard',{value:{async writeText(){}}}))
+  await ctx.addInitScript(()=>{
+    Object.defineProperty(navigator,'clipboard',{value:{async writeText(){}}})
+    window.cues=[]
+    const start=AudioBufferSourceNode.prototype.start
+    AudioBufferSourceNode.prototype.start=function(...args) {
+      const cue={ms:Math.round(1000*this.buffer.duration),context:this.context,at:performance.now()}
+      window.cues.push(cue)
+      this.addEventListener('ended',()=>{cue.done=true},{once:true})
+      return start.apply(this,args)
+    }
+  })
   await ctx.route('**/*',route=>{
     if(new URL(route.request().url()).origin===host) return route.continue()
     errors.push('Внешний запрос')
@@ -46,6 +56,12 @@ async function badge(p,count) {
   }
 }
 
+async function sounds(p,count) {
+  await p.waitForFunction(n=>window.cues.length>=n &&
+    window.cues.every(c=>c.done && c.context.state==='closed'),count)
+  assert.deepEqual(await p.evaluate(()=>window.cues.map(c=>c.ms)),Array(count).fill(305))
+}
+
 async function inbox(a,b,c,first) {
   stage='Для вас — ответы от тёзки и обычный счётчик упоминаний'
   const common=p=>p.locator('#channels [data-action=open]').filter({hasText:'общий'})
@@ -65,9 +81,11 @@ async function inbox(a,b,c,first) {
   await reply(question,answer)
   await common(b).locator('.unread-badge').waitFor()
   await reply(answer,'Уточню время')
+  await sounds(b,0)
   await reply(question,'До встречи, @Саша Ким#'+first+'!')
   const counter=common(b).locator('.mention-badge')
   await counter.filter({hasText:'@1'}).waitFor()
+  await sounds(b,1)
   await b.bringToFront()
 
   stage='Для вас — прочитанные и непрочитанные без своих и повторов'
@@ -142,7 +160,7 @@ async function inbox(a,b,c,first) {
 async function main() {
   const browser=await chromium.launch({
     executablePath:process.env.MORTCORD_CHROMIUM||undefined,chromiumSandbox:true,
-    args:['--use-fake-device-for-media-stream','--disable-background-networking','--disable-component-update',
+    args:['--mute-audio','--use-fake-device-for-media-stream','--disable-background-networking','--disable-component-update',
       '--no-default-browser-check','--disable-sync','--metrics-recording-only']
   })
   try {
@@ -235,6 +253,7 @@ async function main() {
     await send(a,'Почта example@domain.test')
     await room(b).locator('.unread-badge').waitFor()
     assert.equal(await b.locator('.mention-badge').count(),0)
+    await sounds(b,0)
     await draft(a).fill('Привет, @саша к')
     await options.first().waitFor()
     assert.equal(await options.count(),2)
@@ -245,6 +264,7 @@ async function main() {
     await a.locator('#messages .mention[data-person="'+first+'"]').waitFor()
     await badge(b,1)
     assert.equal(await c.locator('.mention-badge').count(),0)
+    await sounds(b,1)
 
     stage='Карточка по упоминанию, аватару и имени автора'
     const tag=a.locator('#messages .mention[data-person="'+first+'"]')
@@ -274,6 +294,7 @@ async function main() {
     assert.ok((await draft(a).inputValue()).startsWith('@Саша Ким'))
     await send(a)
     await badge(c,1)
+    await sounds(c,1)
     await a.click('#people [data-action=roles]')
     await a.click('#dialog [data-action=newRole]')
     await a.fill('#edit input[name=name]','На связи')
@@ -295,11 +316,13 @@ async function main() {
     await send(a)
     await Promise.all([badge(b,2),badge(c,2)])
     assert.equal(await a.locator('.has-unread,.mention-badge').count(),0)
+    await Promise.all([sounds(a,0),sounds(b,1),sounds(c,1)])
 
     stage='Перезапуск и чтение только после открытия чата'
     await b.reload()
     await b.bringToFront()
     await badge(b,2)
+    await sounds(b,0)
     await room(b).click()
     await b.locator('#messages .mention.mine[data-role="'+role+'"]').waitFor()
     stage='Список роли, чужой профиль, узкое окно и отсутствие прав'
@@ -465,8 +488,47 @@ async function main() {
     await b.click('#latest')
     await hidden(room(b).locator('.mention-badge'))
     await inbox(a,b,c,first)
+    await sounds(a,0)
+    await sounds(c,1)
+    stage='При закрытом приложении сохраняется отметка, история не звучит'
+    await b.goto('about:blank')
+    await send(c,'Пока тебя нет, @Саша Ким#'+first+'!')
+    await b.goto(host)
+    await b.locator('#messages .message').filter({hasText:'Пока тебя нет'}).waitFor()
+    await sounds(b,0)
+    stage='Личное упоминание в свёрнутом чате и повторы'
+    await b.evaluate(()=>Object.defineProperty(document,'hidden',{value:true,configurable:true}))
+    await send(c,'Новое @Саша Ким#'+first+' и ещё @Саша Ким#'+first+'!')
+    await sounds(b,1)
+    await b.evaluate(()=>delete document.hidden)
+    await b.bringToFront()
+    stage='Личное упоминание при нулевой громкости сигналов'
+    await b.click('#profile [data-action=audio]')
+    await b.fill('#micCues','0')
+    await b.keyboard.press('Escape')
+    await b.waitForFunction(()=>performance.now()-cues.at(-1).at>1800)
+    await send(c,'Тихо, @Саша Ким#'+first+'!')
+    await b.locator('#messages .message').filter({hasText:'Тихо,'}).waitFor()
+    await sounds(b,1)
+    await b.click('#profile [data-action=audio]')
+    await b.click('#readCues')
+    await b.keyboard.press('Escape')
+    stage='Личное упоминание при «Не беспокоить»'
+    await b.click('#profile [data-action=profile]')
+    await b.selectOption('#edit select[name=status]','dnd')
+    await save(b)
+    await b.locator('#profile .avatar i.dnd').waitFor()
+    await send(c,'Без звука, @Саша Ким#'+first+'!')
+    await b.locator('#messages .message').filter({hasText:'Без звука,'}).waitFor()
+    await sounds(b,1)
+    stage='Возврат звука после смены статуса'
+    await b.click('#profile [data-action=profile]')
+    await b.selectOption('#edit select[name=status]','online')
+    await save(b)
+    await send(c,'Снова в сети, @Саша Ким#'+first+'!')
+    await sounds(b,2)
     assert.deepEqual(errors,[])
-    console.log('OK: упоминания людей и ролей, лента «Для вас», ПКМ, подсказки, непрочитанные, история и перезагрузка')
+    console.log('OK: личный сигнал, тёзки, роли, «Не беспокоить», громкость, сворачивание, «Для вас», ПКМ, история и перезагрузка')
   } finally {await browser.close()}
 }
 main().catch(error=>{

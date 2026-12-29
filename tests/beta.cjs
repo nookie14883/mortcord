@@ -16,7 +16,7 @@ assert.equal(path.dirname(target), root)
 assert.equal(path.dirname(exe), path.join(target, 'debug'))
 const host = 'http://127.0.0.1:4141'
 const api = 'http://127.0.0.1:47831/mortcord/v1'
-const version = '0.67.0'
+const version = '0.68.0'
 const hash = text => createHash('sha256').update(text, 'ascii').digest('hex')
 const random = size => randomBytes(size).toString('hex')
 // Тот же порядок, что у STYLES в src/http.rs.
@@ -68,6 +68,12 @@ function fakeClipboard() {
 }
 
 function localVoice() {
+  window.mentionCues=0
+  const start=AudioBufferSourceNode.prototype.start
+  AudioBufferSourceNode.prototype.start=function(...args) {
+    if(Math.round(1000*this.buffer.duration)===305) window.mentionCues++
+    return start.apply(this,args)
+  }
   // AudioWorklet загружает модули в обход перехвата Playwright. Передаём
   // исходники из тестовой страницы, чтобы не зависеть от запущенного EXE.
   const load=Worklet.prototype.addModule
@@ -462,13 +468,18 @@ async function scenario(browser, owner, member) {
   await message(b,first)
   await b.locator('#replying').waitFor()
   assert.equal(await b.inputValue('#composer textarea'),note+' @Лина ')
-  await enter(b,'#composer textarea',second)
+  stage = 'Личное упоминание в зашифрованном ответе'
+  await enter(b,'#composer textarea','@Лина, '+second)
   await message(a,second)
+  await a.locator('#messages .mention.mine').waitFor()
+  await a.waitForFunction(()=>window.mentionCues===1)
+  assert.equal(await b.evaluate(()=>window.mentionCues),0)
   await b.waitForFunction(()=>window.testSaved?.length===0)
   await Promise.all([a.reload(), b.reload()])
   for (const p of [a,b]) {
     await message(p,first)
     await message(p,second)
+    assert.equal(await p.evaluate(()=>window.mentionCues),0)
     await p.locator('.reply-link').filter({hasText:first}).waitFor()
     assert.equal(await p.inputValue('#composer textarea'),'')
     assert.ok(!await p.locator('#replying').isVisible())
@@ -485,6 +496,7 @@ async function scenario(browser, owner, member) {
   assert.equal((await call(member,200,'state','if-'+'0'.repeat(64))).me,state.me)
   assert.equal(state.servers.length,1)
   const joined = state.servers[0]
+  const ownerId=joined.members.find(m=>m.role==='owner').id
   assert.equal(joined.members.find(m=>m.id===state.me).role,'member')
   assert.equal(joined.invites.length,0)
   const chat = joined.channels.find(c=>c.kind==='text')
@@ -501,7 +513,7 @@ async function scenario(browser, owner, member) {
     assert.deepEqual(await call(hash(master),200,'state'),{me:null})
   }
   const secrets = [owner,member,third].flatMap(master=>[master,hash(master),hash(hash(master))])
-  secrets.push(key,first,second,'mc-reply-1:')
+  secrets.push(key,first,second,'mc-reply-1:','<@'+ownerId+'>')
   assert.ok(!secrets.some(value=>data.includes(value)))
   stage = 'Зашифрованное вложение и контроль целостности'
   const buffer=randomBytes(32768*2+9)
@@ -543,7 +555,6 @@ async function scenario(browser, owner, member) {
   await b.waitForFunction(()=>window.checkedMic===true)
   assert.equal(await b.locator('#dialog').isVisible(),false)
   stage = 'Роли, ограничения и отключение в сетевом API'
-  const ownerId=joined.members.find(m=>m.role==='owner').id
   const voiceId=joined.channels.find(c=>c.kind==='voice').id
   const {id:editor}=await call(owner,200,'role_save',joined.id,'','Смотритель','write,voice,mute,avatar')
   await call(owner,200,'role',joined.id,state.me,editor)
