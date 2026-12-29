@@ -84,7 +84,12 @@ async function checkMeter(browser) {
   assert.equal(await page.locator('#micNeural').count(),0)
   assert.ok(await page.getByRole('switch',{name:'Подавление шума',exact:true}).isChecked())
   assert.match(await page.textContent('#noiseHint'),/Нейросеть на ПК.*клики.*клавиш.*стук/)
+  const clicks=page.getByRole('switch',{name:'Клики мыши',exact:true})
+  assert.ok(await clicks.isVisible() && !await clicks.isChecked())
+  await click('#micMouse')
+  assert.equal(await page.evaluate(()=>voice.mic.settings.mouse),true)
   await click('#micNoise')
+  assert.ok(await page.isHidden('#micMouse'))
   assert.equal(await page.evaluate(()=>voice.mic.settings.noise),false)
   await page.selectOption('#micTone','lower')
   assert.equal(await page.evaluate(()=>voice.mic.settings.tone),'lower')
@@ -93,6 +98,12 @@ async function checkMeter(browser) {
   await click('#micNoise')
   await click('#micReset')
   assert.ok(await page.isChecked('#micNoise'))
+  assert.ok(!await clicks.isChecked())
+  await page.evaluate(()=>{voice.mic.krisp=true;navigator.mediaDevices.dispatchEvent(new Event('devicechange'))})
+  await page.waitForSelector('#micKrisp')
+  for(const id of ['#micNoise','#micMouse','#micAgc']) assert.ok(await page.isHidden(id))
+  await page.evaluate(()=>{voice.mic.krisp=false;navigator.mediaDevices.dispatchEvent(new Event('devicechange'))})
+  await page.waitForSelector('#micMouse')
   assert.equal(await page.evaluate(()=>'neural' in voice.mic.settings),false)
   assert.equal(await page.inputValue('#micTone'),'natural')
   await click('[data-mode=ptt]')
@@ -828,6 +839,136 @@ async function checkInputClipping(browser) {
   await page.close()
 }
 
+// Virtual endpoints exercise both the real worklet and the native bridge.
+// No system microphone or mouse state is read.
+async function checkAssist(browser) {
+  const page=await fixture(browser,'<button>Test</button>')
+  await page.click('button')
+  await page.evaluate(async()=>{
+    const check=(v,msg)=>{if(!v) throw Error(msg)}
+    const wait=async predicate=>{
+      const until=performance.now()+3500
+      while(!predicate()) {
+        if(performance.now()>until) throw Error('Не дождались '+predicate.toString())
+        await new Promise(r=>setTimeout(r,20))
+      }
+    }
+    const requests=[], pulses=[], grants=[]
+    const host=Object.assign(new EventTarget(),{postMessage(s){requests.push(s)}})
+    window.chrome??={}
+    window.chrome.webview=host
+    const send=data=>host.dispatchEvent(new MessageEvent('message',{data}))
+    const arm=()=>requests.at(-1)?.startsWith('mouse:on:')
+    let config,raw,options,processorPort
+    const defaultLabel='Default - Krisp Microphone'
+    const post=MessagePort.prototype.postMessage
+    MessagePort.prototype.postMessage=function(message,...rest){
+      if(typeof message?.gainDb==='number'){
+        config=message
+        processorPort=this
+      }
+      if(message?.pulse!==undefined)pulses.push(message)
+      return post.call(this,message,...rest)
+    }
+    const devices=[
+      {kind:'audioinput',deviceId:'usb',label:'USB NotKrisp'},
+      {kind:'audioinput',deviceId:'virtual',label:'Микрофон (Krisp Audio)'},
+      {kind:'audiooutput',deviceId:'speakers',label:'Krisp Speaker'},
+    ]
+    navigator.mediaDevices.enumerateDevices=async()=>devices
+    const audio=new AudioContext({sampleRate:48000})
+    const osc=audio.createOscillator()
+    osc.start()
+    navigator.mediaDevices.getUserMedia=async ({audio:constraints})=>{
+      options=constraints
+      const target=audio.createMediaStreamDestination()
+      osc.connect(target)
+      raw=target.stream.getAudioTracks()[0]
+      const name=devices.find(d=>d.deviceId===constraints.deviceId?.exact)?.label??defaultLabel
+      Object.defineProperty(raw,'label',{value:name})
+      raw.applyConstraints=async opts=>{grants.push(opts)}
+      return target.stream
+    }
+    const url=URL.createObjectURL(await (await fetch('/mic.js')).blob())
+    const {createMic}=await import(url)
+    const ctl=createMic('hint-test',()=>false,err=>{throw Error(err)})
+    const {mic}=ctl
+    await mic.devices()
+    await mic.configure({deviceId:'usb',agc:true})
+    await ctl.start()
+    ctl.allow(true)
+    await wait(()=>ctl.ready)
+    check(config.neural && !config.mouse && options.noiseSuppression && !requests.length,'Нужно явное согласие')
+    await mic.configure({mouse:true})
+    await wait(arm)
+    const command=requests.at(-1)
+    await wait(()=>requests.filter(s=>s===command).length>=2)
+    const prefix='mouse:pulse:'+command.slice('mouse:on:'.length)+':'
+    send(prefix+'1')
+    send(prefix+(Date.now()-300))
+    send(prefix+(Date.now()+300))
+    send(prefix+Date.now()+':4')
+    send('mouse:pulse:0:'+Date.now())
+    check(!pulses.length,'Принята неверная метка')
+    send(prefix+Date.now())
+    check(pulses.length===1 && Object.keys(pulses[0]).sort().join()==='epoch,pulse','Формат метки')
+    const stale={epoch:config.epoch,level:-80,open:false,speaking:false,audioTime:-1}
+    processorPort.dispatchEvent(new MessageEvent('message',{data:stale}))
+    check(requests.at(-1)==='mouse:off','Просроченный отчёт продлил опрос')
+    await wait(arm)
+    send(prefix+Date.now())
+    check(requests.at(-1)!==command && pulses.length===1,'Старая сессия после задержки аудио')
+    ctl.allow(false)
+    send(prefix+Date.now())
+    check(!config.mouse && !config.enabled && requests.at(-1)==='mouse:off' && pulses.length===1,'Мут')
+    ctl.allow(true)
+    await wait(arm)
+    send(prefix+Date.now())
+    check(requests.at(-1)!==command && pulses.length===1,'Метка пережила сброс')
+    await mic.test(true)
+    check(config.testing && !config.mouse && !arm(),'Самопроверка')
+    await mic.test(false)
+    await wait(arm)
+    await mic.configure({deviceId:'virtual'})
+    check(mic.krisp && !options.noiseSuppression && !options.autoGainControl &&
+      !config.noise && !config.neural && !config.mouse && !arm(),'Двойная обработка Krisp')
+    check(mic.settings.noise && mic.settings.mouse && mic.settings.agc,'Затёрты настройки обычного микрофона')
+    await mic.configure({deviceId:''})
+    check(mic.krisp && grants.length===1 && !grants[0].noiseSuppression &&
+      !grants[0].autoGainControl && !config.neural && !arm(),'Krisp по умолчанию')
+    await mic.configure({deviceId:'usb'})
+    await wait(arm)
+    check(!mic.krisp && options.noiseSuppression && options.autoGainControl &&
+      config.neural && config.mouse,'Не восстановился локальный фильтр')
+    await mic.configure({mode:'ptt'})
+    check(!config.enabled && !arm(),'Рация закрыта')
+    mic.press(true)
+    await wait(arm)
+    mic.press(false)
+    check(!arm() && !config.mouse,'Рация отпущена')
+    await mic.configure({mode:'voice'})
+    await wait(arm)
+    await mic.configure({noise:false})
+    check(!config.mouse && !arm(),'Шумоподавление отключено')
+    await mic.configure({noise:true})
+    await wait(arm)
+    await mic.configure({mouse:false})
+    check(!arm() && !config.mouse,'Режим выключен')
+    await mic.configure({mouse:true})
+    await wait(arm)
+    ctl.stop()
+    check(!arm() && raw.readyState==='ended','Выход из звонка')
+    const count=requests.length
+    await ctl.listen()
+    check(!arm() && requests.length===count,'Вход слушателем')
+    ctl.stop()
+    osc.stop()
+    await audio.close()
+    URL.revokeObjectURL(url)
+  })
+  await page.close()
+}
+
 async function main() {
   const browser = await chromium.launch({
     executablePath:process.env.MORTCORD_CHROMIUM || undefined, chromiumSandbox:true,
@@ -839,6 +980,7 @@ async function main() {
       return
     }
     await checkMeter(browser)
+    await checkAssist(browser)
     await checkInputClipping(browser)
     for (const rate of [44100,48000]) {
       const standard=await checkFilter(browser,rate)

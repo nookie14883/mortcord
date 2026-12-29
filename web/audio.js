@@ -331,6 +331,7 @@ export function audioControls(voice,dialog,modal,notify) {
       }
       choose(input,mic.settings.deviceId,'Микрофон недоступен')
       choose(output,pendingOutput ?? mic.outputId,'Вывод недоступен')
+      drawFilters()
     } catch {if(input.isConnected && request===deviceRevision) error('Не удалось получить список устройств.')}
   }
   async function outputDevice(id) {
@@ -360,6 +361,13 @@ export function audioControls(voice,dialog,modal,notify) {
       native && !backgroundKey.test(s.key)?'Для работы в фоне выберите F1–F12 или боковую кнопку мыши.':
       'Удерживайте кнопку в окне Mortcord.'
   }
+  function drawFilters() {
+    const external=!!mic.krisp
+    byId('micKrisp').hidden=!external
+    byId('micNoise').closest('label').hidden=external
+    byId('micAgc').closest('label').hidden=external
+    byId('micMouse').closest('label').hidden=!native || external || !mic.settings.noise
+  }
   function draw() {
     const el=panel()
     if(!el || !dialog.open || document.hidden || voice.windowHidden) return
@@ -369,7 +377,8 @@ export function audioControls(voice,dialog,modal,notify) {
     byId('voiceGate').hidden=s.mode!=='voice' || !!s.calibrate
     byId('pttOptions').hidden=s.mode!=='ptt'
     drawKey()
-    for(const id of ['Noise','Agc','Echo','Global','Calibrate']) byId('mic'+id).checked=s[id.toLowerCase()]
+    for(const id of ['Noise','Mouse','Agc','Echo','Global','Calibrate']) byId('mic'+id).checked=!!s[id.toLowerCase()]
+    drawFilters()
     const tone=byId('micTone')
     tone.value=s.tone
     tone.title=tone.selectedOptions[0]?.title || ''
@@ -539,9 +548,14 @@ export function audioControls(voice,dialog,modal,notify) {
       </div>
       <div class="mic-filters">
         <label class="mic-toggle mic-noise">
-          <span>Подавление шума<small id="noiseHint">Нейросеть на ПК · клики, клавиши, стук</small></span>
+          <span>Подавление шума<small id="noiseHint">Нейросеть на ПК<span> · клики, клавиши, стук</span></small></span>
           <input id="micNoise" type="checkbox" role="switch" aria-label="Подавление шума" aria-describedby="noiseHint">
         </label>
+        <label class="mic-toggle mic-mouse" hidden title="При включённом микрофоне в звонке Mortcord учитывает нажатия и отпускания мыши во всех окнах. Без координат и истории.">
+          <span>Клики мыши<small id="mouseHint">В звонке, во всех окнах</small></span>
+          <input id="micMouse" type="checkbox" role="switch" aria-label="Клики мыши" aria-describedby="mouseHint">
+        </label>
+        <div id="micKrisp" hidden>Krisp Microphone<small>Настройте подавление шума в приложении Krisp</small></div>
         ${toggle('Echo','Подавление эха')}
         <label class="mic-tone">Звучание
           <select id="micTone">
@@ -589,7 +603,7 @@ export function audioControls(voice,dialog,modal,notify) {
         voice.setVolume(0,100,true)
         voice.sounds.setVolume()
         if(mic.outputId) await outputDevice('')
-        await apply({mode:'voice',gain:100,threshold:-45,key:'F8',noise:true,tone:'natural',
+        await apply({mode:'voice',gain:100,threshold:-45,key:'F8',noise:true,mouse:false,tone:'natural',
           echo:true,agc:false,calibrate:false,deviceId:'',global:false})
       }
       if(button.id==='micTest' || button.id==='micReplay') {

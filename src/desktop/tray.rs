@@ -200,6 +200,10 @@ fn refresh(hwnd: HWND) {
     }
 }
 
+pub(super) fn live_microphone() -> bool {
+    CALL.get().is_some_and(|call| call.audio == Audio::Live)
+}
+
 pub(super) fn update(message: &str) {
     if let Some(speech) = message.strip_prefix("tray:speech:") {
         let Some((revision, flag @ ("0" | "1"))) = Call::split(speech) else {
@@ -224,6 +228,9 @@ pub(super) fn update(message: &str) {
         },
     };
     let old = CALL.replace(next);
+    if !live_microphone() {
+        super::clicks::stop();
+    }
     if old == next {
         return;
     }
@@ -603,7 +610,9 @@ fn tray_video_is_stop_only_and_bound_to_the_current_menu() {
 fn speech_follows_the_active_microphone_without_replacing_the_menu() {
     super::IN_CALL.set(true);
     assert_eq!(resource(), 1);
+    assert!(!live_microphone());
     update("tray:0123456789abcdef:on:on");
+    assert!(live_microphone());
     let menu = GENERATION.get();
     assert_eq!(resource(), 2);
     for invalid in [
@@ -626,10 +635,12 @@ fn speech_follows_the_active_microphone_without_replacing_the_menu() {
     update("tray:speech:0123456789abcdef:1");
     update("tray:fedcba9876543210:off:on");
     update("tray:speech:fedcba9876543210:1");
+    assert!(!live_microphone());
     assert_eq!(resource(), 4);
     assert!(!SPEAKING.get());
     update("tray:0123456789abcdef:blocked:off");
     assert_eq!(resource(), 5);
+    assert!(!live_microphone());
     update("tray:idle");
     update("tray:speech:0123456789abcdef:1");
     assert_eq!(resource(), 1);

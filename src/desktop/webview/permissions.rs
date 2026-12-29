@@ -112,6 +112,10 @@ thread_local! {
     static PENDING: RefCell<Option<Pending>> = const { RefCell::new(None) };
 }
 
+pub(super) fn microphone_granted() -> bool {
+    GRANTS.get() & Device::Mic as u8 != 0
+}
+
 pub(super) unsafe fn attach(view: Raw, api: &View) -> Result<(), HRESULT> {
     let mut token = 0;
     check(unsafe { (api.on_permission)(view, REQUEST.raw(), &mut token) })
@@ -347,7 +351,11 @@ mod tests {
         assert_eq!(GRANTS.get(), 0);
         p.remember(true, S_OK);
         assert_eq!(GRANTS.get(), Device::Camera as u8);
+        assert!(!microphone_granted());
+        GRANTS.set(Device::Mic as u8);
+        assert!(microphone_granted());
         clear();
+        assert!(!microphone_granted());
         p.remember(true, S_OK);
         assert_eq!(GRANTS.get(), 0);
     }

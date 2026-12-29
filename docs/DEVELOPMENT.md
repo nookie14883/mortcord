@@ -104,6 +104,8 @@ node tests/clatter.cjs
 node tests/knocks.cjs
 node tests/percussion.cjs
 node tests/quiet.cjs
+node tests/mouse.cjs
+node tests/mouse.cjs --stress
 node tests/tone.cjs
 node tests/levels.cjs
 node tests/playback.cjs
@@ -136,6 +138,10 @@ node tests/check.cjs
 `python -I tools/train-percussion.py` обучает GRU на синтетических сценах с фиксированным начальным состоянием генератора. 27 входов, 16 ячеек памяти, 9 выходов. Первые 48 строк `percussionWeights` идут в порядке reset, update, candidate, затем 9 строк выходного слоя. `node tests/percussion.cjs` сверяет ответ с PyTorch, проверяет очистку памяти, щелчки и стук поверх голоса на частотах 32–96 кГц.
 
 `python -I tools/train-activity.py` обучает `activityWeights` (26 → 16 → 8 → 1) на синтетических примерах. В `web/mic.js` класс `SpeechGate` анализирует те же 40 мс, что и подавитель щелчков, и готовую половину выходного буфера. Работает при включённом подавлении шума от 32 кГц. `node tests/quiet.cjs` проверяет паузы, а `--voice` и `--relay` у `tests/check.cjs` измеряют сигнал у второго клиента после декодирования.
+
+`python -I tools/train-release.py` воспроизводит `releaseWeights` (64 → 16 → 8 → 1). Для обучения нужны Node.js, NumPy и PyTorch. [train-release.cjs](../tools/train-release.cjs) генерирует синтетические паузы, согласные и щелчки. В клиенте `SpeechGate.updateGate` проверяет затухающие удары в существующем буфере, а `Percussion.switchMask` ослабляет резкие всплески между гармониками. Проверка в [tests/mouse.cjs](../tests/mouse.cjs).
+
+[clicks.rs](../src/desktop/clicks.rs) получает `mouse:on` только при включённых «Кликах мыши» и активном микрофоне. Rust проверяет разрешение, звонок и состояние микрофона в трее. Пока идут отчёты AudioWorklet, таймер сравнивает состояния пяти кнопок и передаёт в WebView только номер сеанса и время смены состояния. Метка действует до 140 мс. Опрос прекращается при отключении микрофона, выходе или через 1,5 с без продления. Для входа Krisp локальные фильтры шума и опрос отключены.
 
 Для повторного обучения основной модели запустите `python -I tools/train-voice.py`. Скрипт генерирует смесь гармоник, шумовых согласных, гула и ударов клавиш с фиксированными начальными значениями генераторов. Он выводит 25 строк коэффициентов для `weights` в `web/mic.js`. Использованы Python 3.11, NumPy 1.26.4 и PyTorch 2.3.1 на CPU. Для сборки и запуска Mortcord Python не нужен. Для модели наложения запустите `python -I tools/train-clatter.py`. Скрипт синтезирует голос, профиль клавиатуры и последующие нажатия с разной силой и выводит 25 строк `clatterWeights`. Для проверки используется отдельная выборка.
 

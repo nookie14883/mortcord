@@ -812,11 +812,44 @@ if (typeof registerProcessor === 'function') {
     [1.46909,0.46657,0.22582,0.5376,-0.25506,-0.34392,0.20489,0.27654,0.24462,-0.35527,0.50495,1.47789,-0.07137,0.4136,-0.19965,-0.04699,-0.1392],
     [-1.2541,0.02271,-0.57025,1.59946,-0.59233,1.49445,2.77122,-0.36236,0.2855],
   ];
+
+  // Synthetic switch, room and speech mixtures. See tools/train-release.py.
+  const edgeHistory = [0,2,7,27,29,41,42,43,44,45];
+  const releaseWeights = [
+    [-0.09377,0.1808,0.09137,-0.02924,0.22921,-0.96283,0.31888,-0.48089,0.21349,-0.06292,0.05102,0.19477,0.15672,0.06534,-0.86756,-0.53918,-0.38163,0.39913,-0.04253,0.05306,0.27534,-0.06727,0.01249,0.34154,-0.04425,-1.143,0.31446,-0.0983,0.61224,-0.33391,0.35554,-0.22834,-0.01778,0.30593,0.47159,0.86068,0.51495,0.45459,-0.21315,-0.06234,-0.16338,-0.07045,-0.44602,0.3142,0.01516,-0.1192,-0.07003,0.00747,-0.1269,0.13262,-0.20228,-0.013,0.3445,0.27027,0.16732,0.18527,0.15326,-1.10101,-0.06051,0.83118,0.87323,-0.37975,-0.0221,0.3537,0.14099],
+    [0.07349,0.12547,0.29966,1.06494,1.87124,-0.25332,-0.36719,0.46325,-0.25809,-0.53408,0.58612,0.54192,0.48473,-0.19289,-0.4122,0.0614,0.08474,-0.13758,-0.15277,-0.16007,-0.95705,-0.12544,-0.19085,-0.93233,-0.03461,0.58165,-0.23431,0.1207,-0.67262,0.2944,-0.28682,0.15816,0.65779,-0.70961,0.18928,0.4061,-0.29686,0.06415,-0.03706,-1.44494,-0.50269,0.45152,0.41464,0.07559,0.06653,-0.05976,0.04664,-0.08358,0.15413,0.66716,0.1829,0.35775,0.53873,-0.32412,-0.15358,-0.58957,-0.57228,0.28013,0.13344,0.46222,0.89872,0.12882,0.25747,0.14295,-0.18894],
+    [0.26913,1.20375,0.14794,0.04463,-1.36807,-0.1891,-1.11067,0.89059,-0.46113,0.40436,-0.74258,-0.2948,-1.08865,-0.12148,-0.91507,-0.81927,-0.2042,-0.32862,-0.47047,-0.98832,0.17395,-0.96336,0.24447,0.16824,0.08991,0.57254,-0.20185,-0.19463,-0.63067,0.51352,0.77369,0.2266,-0.05903,-0.69655,-1.5068,-0.39853,-0.1386,0.3548,1.15548,1.96621,0.48245,-0.55743,0.77016,1.07376,0.23905,-0.50399,0.46803,0.07565,-0.36485,-0.34061,-0.47813,-0.02765,0.0874,0.47877,-0.15942,0.6867,0.1529,-0.60363,-0.64289,0.68094,-0.40697,-0.34643,-0.81528,-0.19498,0.35743],
+    [0.18757,0.27035,0.17244,1.05555,1.07025,-0.06127,-0.17747,0.17835,-0.31748,0.51845,-0.11142,-0.05364,-0.06403,-0.17105,0.12683,0.1164,0.07251,0.17572,0.09184,-0.13411,-0.07706,0.16385,-0.29842,-0.43659,0.24906,0.79501,-0.04602,-0.19904,-0.66578,0.18631,-0.26022,0.28608,-0.11986,-0.26753,-0.28198,0.37146,-0.2348,-0.02373,0.1081,0.48102,-0.04705,0.09757,0.3174,0.35295,0.35915,0.42152,0.09499,0.10324,-0.0276,0.11028,-0.0148,0.16015,0.34204,-0.37841,0.30624,-0.22948,-0.1922,0.1629,0.4841,0.28739,-0.02271,0.74829,0.34494,0.21705,-1.07538],
+    [-0.06521,0.1677,-0.12702,0.14589,0.16065,-0.19761,0.18938,0.099,-0.74527,0.41759,0.0675,0.03488,-0.04656,0.21402,-1.26623,-0.37677,-0.32042,0.09814,-0.26874,-0.08493,-0.58069,-0.47318,0.16538,-0.15062,-0.76858,0.15776,0.2264,0.22995,0.14344,0.01704,0.01091,0.29364,0.13439,0.10693,-0.13512,0.56923,0.26027,-0.14815,-0.81117,-0.32161,0.19008,-0.4485,-0.49592,-0.03614,-0.77076,-1.62796,-0.30176,0.13234,0.0895,0.06961,0.19396,-0.31559,-0.01864,-0.77307,-0.16801,0.05144,0.24661,-0.05051,0.35336,-0.24957,0.90717,0.11933,0.10968,-0.17605,0.07055],
+    [-0.22616,-0.05823,0.07708,-0.23224,0.00866,0.83422,0.29976,-0.31725,0.44133,0.06549,0.05141,0.08236,-0.15929,-0.40615,0.00829,0.12723,0.08196,0.26476,0.01066,0.01193,0.03192,0.03501,0.04929,-0.17851,0.27026,-0.16367,-0.27784,0.13876,-0.34106,0.17822,0.03279,0.17991,0.99185,0.16904,-0.03372,0.59247,-0.18782,-0.08859,-0.06903,0.10266,-0.06996,-0.1861,-0.05996,-0.08505,-0.79815,0.08026,0.31244,-0.05585,-0.01124,0.73813,-0.17612,-0.08894,0.55187,-0.52769,-0.43633,-0.15972,-0.15169,0.73421,-0.74255,1.18947,1.12137,0.03917,0.06397,-0.07737,-0.38145],
+    [-0.01953,0.14052,-0.12011,-0.09261,0.30444,0.61684,-0.43538,-0.28671,0.15557,-0.34237,-0.16494,0.19296,-0.15396,-0.37611,-0.24397,-0.38113,-0.06244,0.53473,-0.07453,-0.06402,0.37414,0.11531,0.01097,-0.10461,0.33743,-0.40805,-0.32452,-0.14031,-0.26834,-0.11554,0.45608,-0.3222,0.23922,-0.61554,0.30991,0.22918,-0.49624,0.32086,0.32513,0.08807,-0.24587,-0.15791,0.08653,-0.23772,-0.32082,-0.47149,-0.17731,-0.06512,0.16333,0.03657,-0.53097,0.74129,-0.14285,-0.4929,-0.81669,-0.52128,0.4335,1.07728,-0.53784,0.61165,-0.18368,1.00586,0.44074,0.37568,-0.23045],
+    [-0.07766,0.00635,0.00052,0.06622,0.03467,-0.00612,-0.02058,-0.05468,-0.10063,-0.0531,0.08639,0.01229,-0.0122,-0.03139,-0.01854,-0.00478,0.02589,0.00318,-0.00138,0.00428,0.00525,0.06501,-0.05844,0.02015,-0.06142,-0.05912,-0.09171,-0.04046,0.02292,-0.01646,-0.08963,-0.05694,0.02018,0.0085,0.00342,0.04189,-0.03686,-0.01159,0.01521,-0.04589,-0.02887,0.02452,-0.02908,-0.03057,0.02836,-0.05489,0.02432,-0.10997,0.02164,-0.00832,0.02956,0.0132,0.06772,-0.0442,-0.02399,-0.10167,-0.02619,-0.02347,-0.09948,-0.06585,-0.08521,-0.01109,0.02991,-0.01942,-0.06545],
+    [0.20539,0.12546,0.16539,0.09851,-1.64852,0.55254,-0.43425,-0.34501,-0.24481,0.76687,-0.25017,-0.29317,-0.37783,-0.02381,0.21188,0.93188,0.74674,-0.14865,-0.09228,0.00344,-0.37651,-0.07592,0.16056,-0.14422,0.05465,1.27928,-0.00564,-0.12367,-0.20016,0.01236,-0.10099,0.0954,-0.0347,-0.76257,-0.63171,-0.15053,-0.26006,0.37187,0.76159,-0.14592,-0.2876,0.31932,0.60264,0.24791,0.089,0.47047,0.48456,0.11729,-0.04785,-0.24814,0.09386,0.22977,0.0416,0.22472,-0.02618,0.05408,-0.34762,0.2612,-0.42301,-0.65295,-0.32846,0.29051,-0.24346,0.13965,-0.15114],
+    [-0.38462,-0.1352,0.10055,-0.23676,-1.23413,0.54151,-0.04673,-0.56573,-0.25593,-0.39148,-0.65533,-0.18129,-0.0107,0.14385,-0.22343,-0.3666,-0.25452,0.5593,0.09672,0.75301,0.26083,0.77057,0.29937,0.39743,-0.93736,-1.29233,0.28468,-0.00809,0.41761,-0.0294,0.0929,-0.03628,-0.00831,0.92314,0.53527,0.07339,0.13634,-0.4658,-0.02309,-0.30178,-0.00304,0.19597,0.40597,0.3139,-0.01001,0.09739,-0.91094,-0.0875,-0.08203,-0.29201,0.20091,-0.20413,-0.1893,0.51296,-0.10537,0.10251,-0.05032,0.28234,0.60731,-0.1335,-0.1014,-0.29997,-0.08315,-0.09624,-0.92275],
+    [-0.02061,-0.06038,-0.0862,-0.19257,-0.38652,-0.60558,-0.7924,0.75039,0.0857,-1.15943,-0.77049,-0.30379,-0.11548,-0.1582,-0.79188,0.92314,0.33797,0.35905,0.09053,-0.24334,-0.47806,1.01407,0.17623,0.16749,0.19286,-0.30282,-0.10126,0.06126,0.164,0.03192,-0.32344,0.6015,-0.12755,0.14474,-0.73868,1.05757,0.28762,-0.17201,-0.51372,-0.4067,0.00575,-0.37887,-0.02967,0.34101,-0.23503,-0.42324,-0.24891,-0.58756,0.17559,-0.39716,-0.04377,-0.43989,0.15137,0.54945,-0.64675,0.09882,-0.33659,0.10134,-0.11977,0.47609,-0.54067,-0.02912,-0.25227,-0.83348,0.58891],
+    [-0.20697,-0.03339,0.20428,-0.09263,0.20676,-0.7936,0.57549,-0.74446,0.35377,-0.58249,-0.00232,0.32407,0.11426,-0.08643,0.60487,0.19858,0.14533,-0.04833,-0.32447,-0.34753,0.07812,0.34473,-0.0428,0.19941,0.54306,-0.04267,-0.29871,0.12384,0.03448,0.13507,0.89552,0.26349,-0.04182,-0.17901,0.56282,-0.22236,-0.48544,0.42263,0.50958,0.14427,0.12017,0.07104,0.23342,0.27255,-0.35081,-0.21385,-0.08669,-2.98931,-0.08919,0.0056,-0.12036,0.18326,-0.0822,0.96865,-0.16817,0.08311,0.53257,-0.27591,-0.28523,-0.53035,0.0395,-0.94129,0.14589,-0.21759,0.4669],
+    [0.0003,0.05833,-0.14787,-0.01938,0.08181,0.21303,-0.68105,1.04431,0.34354,-0.9781,-0.02014,0.1072,-0.0141,-0.20116,-0.09204,-0.22932,0.1638,0.7903,0.16671,0.29172,0.22075,-0.24274,0.05143,0.10129,0.0426,-0.93995,0.07814,0.11378,0.12209,-0.15798,0.39468,-0.17275,-0.01454,0.21519,0.94696,-1.31688,0.23527,-0.00768,0.44107,-0.19064,0.38838,0.06447,0.02763,-0.06429,0.15568,-0.3449,-1.45609,-0.29751,-0.0697,0.21276,-0.27107,0.11012,-0.69861,-2.24291,-0.22256,0.25933,0.112,-0.26557,0.38434,0.09153,-0.47023,0.10466,-0.18109,-0.18759,0.45653],
+    [0.61252,0.29771,-0.00554,0.99789,-1.00204,0.0063,-0.12919,0.44953,-0.29323,-0.59473,0.1317,-0.20774,-0.05548,0.25172,-0.07675,-0.26239,0.0895,0.22814,0.14438,-0.2283,-0.33609,0.10752,-0.12124,-0.2544,-0.86465,0.31625,0.21173,0.03465,0.06997,0.11986,-0.39034,-0.30405,0.20704,0.10411,-0.69297,-0.50257,-0.02379,0.25394,0.16634,0.19213,-0.14818,0.38922,0.42289,0.42077,-0.44462,-0.18058,-0.32912,-0.1156,-0.11303,0.63025,0.17226,-0.46331,0.28774,0.01705,1.03074,-0.1789,-0.55191,0.24427,-0.7465,0.38658,-0.59221,-0.22698,0.16612,-0.46137,-0.78896],
+    [-0.12921,0.1736,0.10545,-0.39194,0.81942,-0.75203,0.27344,-0.43943,0.46344,-0.57665,0.13215,0.13966,-0.0568,0.1242,-0.66177,0.06227,0.35653,0.50598,0.52722,0.06557,-0.482,0.10015,-0.10693,0.13182,0.30183,1.07456,-0.09182,0.03431,0.08028,-0.17636,-0.50567,-0.0783,-0.42088,-0.11478,0.16836,-0.36266,0.09548,-0.19621,-0.30778,0.27305,0.27381,0.09558,0.1993,-0.5347,-0.13681,-0.64113,-5.86578,-0.67661,-0.12582,0.26633,-0.12711,-0.07689,0.18185,0.96453,-0.05202,-0.20303,-0.07263,-0.05275,0.21594,0.30261,-0.01888,-0.10767,0.37401,0.45014,0.57001],
+    [0.24332,-0.26135,-0.12155,0.07143,0.58088,0.36367,-0.36839,-0.18269,0.41116,-0.16363,-0.39207,0.09026,-0.06051,-0.31503,0.05115,-0.18037,-0.18639,0.49292,-0.0497,-0.0488,-0.09443,0.02449,0.13229,0.18858,-0.12297,0.19982,-0.14372,-0.31099,-0.33428,-0.50147,-0.48613,0.06079,-0.2237,-0.10309,-0.32644,-0.35147,-0.43401,-0.32383,0.46676,0.08222,0.02559,-0.33983,-0.25174,-0.277,0.05618,0.07381,-0.08184,-0.04106,-0.13824,-0.05834,0.16015,0.04743,-0.05706,0.35239,0.19098,0.01876,0.3459,0.04253,1.13278,-0.12437,0.10913,1.40686,-0.02619,-0.27786,-1.09882],
+    [0.83996,-0.27742,0.44008,0.69544,0.61216,0.74656,0.72756,-0.01281,-0.0544,-0.02714,-0.08364,-0.23017,0.23208,0.15697,-0.06031,1.32137,0.35487],
+    [-0.21059,-0.26674,0.1073,0.7907,-0.47531,0.66008,1.82181,-0.09396,-0.32836,0.43062,0.36388,-0.30014,-1.0276,0.7213,0.8147,-0.23545,-0.10089],
+    [-0.30964,0.11643,0.16918,-0.89729,-0.1607,-0.71435,-0.8097,-0.04439,0.59144,-0.39657,0.81659,-0.68672,0.26328,-1.68747,0.63497,-1.38263,0.05967],
+    [0.71848,-0.08849,0.48281,0.68376,0.78078,0.74202,1.01042,0.0636,-0.14146,0.11423,-0.0023,0.0269,-0.62839,0.06715,0.22158,1.43688,-0.01276],
+    [0.17575,-2.24904,0.91036,-0.07992,-0.49702,-0.23357,-0.97275,-0.0828,0.1153,-1.10693,0.33409,-1.28902,0.61311,-1.00733,-0.34099,-1.20753,0.00085],
+    [-0.01716,-0.27076,0.52528,0.49948,0.57205,-0.40298,0.49736,0.08783,-0.29412,0.53674,-0.15044,0.23994,-0.27871,1.03338,0.12615,0.9373,-0.09887],
+    [0.09427,0.57954,0.13303,0.35584,-0.55833,0.38644,0.83214,-0.02801,-0.75442,0.76427,0.27757,0.46347,-1.62409,-1.16839,0.70502,-1.91227,0.14517],
+    [0.7924,-0.09284,0.31436,0.62393,1.05278,0.34788,0.89394,0.12997,-0.1001,0.25988,-0.16726,-0.00655,-0.66512,0.04782,0.33341,1.12458,-0.07035],
+    [0.57574,1.20974,-0.99111,0.62593,-1.34132,0.51348,1.8186,0.61244,-0.77724],
+  ];
+
   class SpeechGate {
     constructor() {
       this.step = Math.round(sampleRate/4800);
       this.samples = new Float32Array(Math.floor(Math.round(sampleRate*.04)/this.step));
       this.quarters = new Float64Array(8);
+      this.edge = new Float32Array(64);
+      this.room = new Float32Array(6);
       this.input = new Float32Array(26);
       this.hidden = new Float32Array(16);
       this.output = new Float32Array(8);
@@ -831,6 +864,9 @@ if (typeof registerProcessor === 'function') {
       this.output.fill(0);
       this.time = this.lastBand = this.confidence = 0;
       this.recent = this.active = false;
+      this.edge.fill(0);
+      this.initialized = false;
+      this.dip = this.pause = 0;
     }
 
     // Pitch and slope correlation across the entire onset. A short click
@@ -924,6 +960,45 @@ if (typeof registerProcessor === 'function') {
       return net.predict(f,this.hidden,this.output,activityWeights);
     }
 
+    // Classify the *completed* half-frame. The onset detector looks ahead
+    // across a whole syllable, so it can reopen on the next vowel while a
+    // click is still leaving the overlap-add buffer.
+    releaseFeatures(net, score) {
+      const {input:f, edge:x} = this;
+      const {context, bands:b, memory, snap, impulse} = net.desk;
+      x.set(f);
+      for (let j=0; j<6; j++) x[26+j] = context[18+j];
+      const low = b[6]+b[7];
+      x[32] = ratio(b[8],low);
+      x[33] = ratio(b[9],b[8]);
+      x[34] = ratio(b[10],b[9]);
+      x[35] = ratio(b[11],b[10]);
+      x[36] = ratio(b[8],b[2]);
+      x[37] = ratio(b[9],b[3]);
+      x[38] = ratio(b[10]+b[11],b[4]+b[5]);
+      x[39] = ratio(b[8],b[14]);
+      x[40] = ratio(b[10]+b[11],b[16]+b[17]);
+      x[41] = score;
+      x[42] = this.confidence;
+      x[43] = memory.scores[6];
+      x[44] = memory.scores[7];
+      x[45] = memory.scores[8];
+      x[46] = snap;
+      x[47] = +impulse;
+      for (let i=0; i<6; i++) {
+        const p = context[6+i];
+        if (!this.initialized) this.room[i] = p;
+        x[48+i] = p-this.room[i];
+        this.room[i] += .105*x[48+i];
+      }
+      this.initialized = true;
+      for (let i=0; i<edgeHistory.length; i++) {
+        const j = 54+i;
+        x[j] += .31*(x[edgeHistory[i]]-x[j]);
+      }
+      return x;
+    }
+
     qualifies(net, score) {
       const {desk} = net, {bands:b,memory} = desk;
       const f = this.input, voice = memory.scores[6], click = memory.scores[8];
@@ -977,6 +1052,59 @@ if (typeof registerProcessor === 'function') {
       return steady || voiced || strong || harmonic || hiss || brief;
     }
 
+    // At the start of a phrase, a mechanical impact can leave a tonal
+    // tail even after de-clicking. Don't use this veto mid-syllable.
+    falseOnset(net,age,score,speech,overloaded) {
+      const {desk} = net, {memory} = desk, f = this.input;
+      const pitch = f[0], slope = f[2], brightness = f[6], bend = f[7];
+      const body = f[18], mid = f[19], air = f[21], peak = f[24];
+      if (overloaded) {
+        const ring = age>-.012 && age<.086 && ((bend>.035 && pitch<.91) || (body>.43 && mid<-.55));
+        const thump = desk.impulse && body<-.66 && score<.34 && memory.scores[6]<.28;
+        if (ring || thump) return true;
+      }
+      const tonal = slope>.48 && brightness<-.52 &&
+        ((desk.impulse && desk.snap>.70) || (air>0 && (bend>.10 || mid<-.75)));
+      if (age>-.015 && age<.038 && pitch<.88 && (overloaded || tonal)) return true;
+      // A distinct peak in the middle band can be quiet speech over a fan.
+      const rumble = brightness>-.9 && body<-.32 && peak<.23 && bend>0 && (speech<.3 || score<.42);
+      const rustle = brightness>-.30 && bend>-.03 && slope<.27 && peak<.16 &&
+        (air>-.15 || desk.impulse || memory.scores[8]>.8 || desk.snap>.85);
+      return rumble || rustle;
+    }
+
+    updateGate(net,score,overloaded) {
+      const {desk} = net, {assisted,memory,hop} = desk, f = this.input;
+      const voice = memory.scores[6];
+      const speech = score ? net.predict(this.releaseFeatures(net,score),this.hidden,this.output,releaseWeights) : 0;
+      const age = net.strikeAge/sampleRate;
+      const falseStart = !this.time && this.falseOnset(net,age,score,speech,overloaded);
+
+      // Distinguish a switch from a sustained consonant during the normal
+      // release of a word. A native pulse alone never closes the mic.
+      const attack = desk.snap>.52 || desk.impulse || desk.mouseTail ||
+        (age>-.008 && age<.070) || memory.scores[8]>.64;
+      const wide = f[7]>.05 && f[6]>-.78 && f[21]>-.36;
+      const hiss = f[6]>-.59 && f[21]<-.32 && f[20]>-.30 && f[20]<.40 && f[19]>-.24 && voice>.46;
+      const narrow = f[23]>.29 && (f[20]>.42 || (f[18]>.3 && f[19]>.12) || (f[19]<-.57 && f[18]<-.56));
+      this.pause = speech<.08 && voice<.43 && this.time<.16 ? .056 : Math.max(0,this.pause-hop);
+      const deskHit = memory.scores[7]>.82 && speech<.19 && voice<.30;
+      const ringOut = age>-.008 && age<.072 && narrow && speech<.27 && (this.pause || this.dip);
+      const quiet = wide && this.confidence<.60 && voice<.68 && desk.context[21]<.52 &&
+        speech<(assisted ? .30 : .18) && (age<.08 || speech<.11);
+      const qualifies = score && this.qualifies(net,score) && !falseStart && !ringOut && !deskHit;
+      const close = deskHit || ringOut || (attack && (quiet || (this.pause && wide && voice<.52)));
+
+      // Keep the original hangover for the next syllable. Duck only the
+      // impact in the gap and cancel the dip on renewed speech evidence.
+      this.time = qualifies ? .185 : Math.max(0,this.time-hop);
+      if (hiss || (speech>.70 && (this.confidence>.75 || voice>.78))) this.dip = 0;
+      else if (close && this.time<.158 && !qualifies) this.dip = .05;
+      else if (qualifies || (this.confidence>.72 && voice>(speech>.42 ? .65 : .75) && speech>.08)) this.dip = 0;
+      else this.dip = Math.max(0,this.dip-hop);
+      this.active = this.time>0 && !this.dip;
+    }
+
     apply(filter,delay,at) {
       const {size,position,output,neural:net} = filter;
       const before = this.active;
@@ -985,8 +1113,7 @@ if (typeof registerProcessor === 'function') {
         this.lastBand = 0;
         this.recent = false;
       }
-      this.time = score && this.qualifies(net,score) ? .185 : Math.max(0,this.time-net.desk.hop);
-      this.active = this.time>0;
+      this.updateGate(net,score,currentTime<filter.overloadUntil);
       // Only the completed overlap-add half is safe to mute. Leave the
       // next half intact and ramp both edges to avoid a switching click.
       if (!this.active && !before) output.fill(0,position,position+size/2);
@@ -1087,6 +1214,7 @@ if (typeof registerProcessor === 'function') {
     }
 
     resetPresence() {
+      this.mouseTail = 0;
       this.phrase = this.rumble = this.rattle = this.clack = this.idle = this.bump = 0;
       this.guard.reset();
       this.memory.reset();
@@ -1183,9 +1311,40 @@ if (typeof registerProcessor === 'function') {
       this.memory.mask(net,this,confidence);
       if (real) this.memory.protect(net,this,real,imag);
       this.friction(net);
+      this.switchMask(net);
       // Apply once, after harmonic recovery, including the early return
       // when no per-bin work is needed. The existing sine windows crossfade.
       if (pause < 1) for (let i=0; i<net.result.length; i++) net.result[i] *= pause;
+    }
+
+    // Only a measured high-frequency attack can arm the mask. With a
+    // corroborating button edge, include softer ringing below 2.6 kHz.
+    // Keep phase-stable harmonics and energy present on both sides.
+    switchMask(net) {
+      const {bands:b,step,hop,snap,impulse,assisted,memory} = this;
+      const mid = b[9], high = b[10], air = b[11];
+      const broad = air>Math.max(4e-9,high*.15,mid*.032);
+      const rise = air>Math.max(1e-8,4*Math.min(b[5],b[17])) ||
+        high>Math.max(1e-8,4*Math.min(b[4],b[16]));
+      const strike = impulse || snap>.57 || memory.scores[8]>.63;
+      const spike = rise && (strike || assisted && broad);
+      if (spike) this.mouseTail = assisted ? .062 : .042;
+      else this.mouseTail = Math.max(0,this.mouseTail-hop);
+      if (!this.mouseTail) return;
+      if (b[6]+b[7]<.29*(mid+high+air) || mid<1e-9) return;
+      if ((air>high*3 && b[6]+b[7]<2*high) || (air<.27*high && high>.12*mid)) return;
+      const {current,previous,future,coherence,result} = net;
+      const weight = Math.min(1,this.mouseTail/.021);
+      const focus = strike && broad && this.context[21]>.55;
+      const start = assisted ? 900 : focus ? 2600 : 8650;
+      for (let i=Math.ceil(start/step); i<result.length; i++) {
+        const f = i*step, p = current[i];
+        const steady = Math.min(1,Math.max(0,coherence[i]||0));
+        const surrounding = Math.min(1,1.8*Math.min(previous[i],future[i])/(p+1e-12));
+        const keep = Math.max(steady*steady,surrounding*(f<2300 ? 1 : .26));
+        const cut = weight*Math.min(.99,(f-start)/(assisted ? 1500 : 2200));
+        result[i] *= 1-cut*(1-keep);
+      }
     }
 
     // Rubbing fabric or a mouse pad raises several wide bands together.
@@ -1988,6 +2147,7 @@ if (typeof registerProcessor === 'function') {
       this.hits = this.keyStrength = 0;
       this.ambient = -100;
       this.keyAge = sampleRate;
+      this.overloadUntil = -Infinity;
       this.impact = 0;
       this.isolated = false;
       this.shake = 0;
@@ -2088,7 +2248,10 @@ if (typeof registerProcessor === 'function') {
         energy += value * value;
         real[i] = value;
       }
-      if (net) net.desk.snap = sampleRate >= 32000 ? net.desk.detect(net,delay,next) : 0;
+      if (net) {
+        net.desk.assisted = currentTime<this.mouseUntil;
+        net.desk.snap = sampleRate >= 32000 ? net.desk.detect(net,delay,next) : 0;
+      }
       if (energy < 1e-13) {
         if (this.neural) {
           // A click can already be in the lookahead while this frame is silent.
@@ -2388,10 +2551,18 @@ if (typeof registerProcessor === 'function') {
         // The native hotkey reports regularly. Expire it on the audio thread
         // as well, even if the hidden window has stopped running JS timers.
         this.expires = data.native ? currentTime + 0.65 : Infinity;
+        if (data.reset || !data.mouse || !data.enabled) this.filter.mouseUntil = -Infinity;
         this.params = data;
       };
       this.port.onmessage = ({data}) => {
         if (data === 'stop') this.closed = true;
+        else if (data?.pulse !== undefined) {
+          const age = currentTime - data.pulse;
+          if (!this.closed && this.params?.enabled && this.params.mouse && !this.params.testing &&
+              this.params.epoch === data.epoch && Number.isFinite(data.pulse) && age>=-.008 && age<.14) {
+            this.filter.mouseUntil = data.pulse + .14;
+          }
+        }
         else if (!this.closed) configure(data);
       };
       if (options?.processorOptions?.reset) configure(options.processorOptions);
@@ -2776,6 +2947,7 @@ if (typeof registerProcessor === 'function') {
         const x = input[i];
         const d = x - last;
         sum += x * x;
+        if (x*x>.81) this.filter.overloadUntil = currentTime+.09;
         diff += d*d;
         if (filterRoom) second += (d-delta)*(d-delta);
         delta = d;
@@ -3046,6 +3218,7 @@ if (typeof registerProcessor === 'function') {
         if (this.energy / this.count >= SPEECH_POWER) this.speakingUntil = currentTime + 0.18;
         this.count = this.energy = 0;
         const status = {epoch:p.epoch, level, open, speaking:open && currentTime < this.speakingUntil};
+        if (p.mouse) status.audioTime = currentTime;
         if (p.calibrate && currentTime >= this.nextReport) {
           this.nextReport = currentTime + .4;
           status.calibration = {threshold:Math.round(threshold), gain:Math.round(this.gainDb)};
@@ -3086,12 +3259,20 @@ export function checkLevel(clip, rate, hot, settings) {
 
 const defaults = {
   mode:'voice', threshold:-45, gain:100, noise:true, echo:true, agc:false,
-  tone:'natural',
+  tone:'natural', mouse:false,
   deviceId:'', key:'F8', global:false, calibrate:false,
 };
 const hardware = ['deviceId','noise','echo','agc'];
 const outputError = 'Устройство вывода недоступно. Выберите наушники или динамики в настройках звука.';
 const agc = s => !s.calibrate && s.agc;
+// An external Krisp endpoint has its own noise filter. Its processing
+// switch lives in Krisp and cannot be inferred from the device name.
+const krispMic = label => /\bkrisp\b/i.test(label) && !/speaker|headphone|динамик|наушник/i.test(label);
+const inputOptions = (s, external) => ({
+  channelCount:1, echoCancellation:s.echo, noiseSuppression:s.noise && !external,
+  autoGainControl:agc(s) && !external,
+});
+let mouseSerial = 0;
 const changed = (a,b) => hardware.some(key => key === 'agc' ? agc(a) !== agc(b) : a[key] !== b[key]);
 const stopTracks = stream => stream?.getTracks().forEach(track => {
   if (track.readyState !== 'ended') track.stop();
@@ -3115,7 +3296,7 @@ function normalize(current, patch) {
   for (const [k,min,max] of [['threshold',-70,-15], ['gain',0,200]]) {
     if (Number.isFinite(patch?.[k])) next[k] = Math.min(max, Math.max(min, Math.round(patch[k])));
   }
-  for (const k of ['noise','echo','agc','global','calibrate']) {
+  for (const k of ['noise','echo','agc','global','calibrate','mouse']) {
     if (typeof patch?.[k] === 'boolean') next[k] = patch[k];
   }
   if (typeof patch?.deviceId === 'string' && patch.deviceId.length <= 512) next.deviceId = patch.deviceId;
@@ -3140,6 +3321,8 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
   } catch {}
   let active, held = false, allowed = false, level = -100, transmitting = false, speaking = false;
   let testWarning = '', report, replayBuffer, comparisons;
+  const host = window.chrome?.webview;
+  const krispInputs = new Set();
 
   function dismissReport() {
     comparisons = null;
@@ -3180,6 +3363,41 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
     } finally { routing = false; }
   }
 
+  // No device identifiers, positions or individual button values cross
+  // this bridge. Discard queued events from a previous input or call.
+  function pulse({data}) {
+    const c = active;
+    if (!c?.mouseSession || typeof data !== 'string' || !data.startsWith('mouse:pulse:')) return;
+    const match = /^mouse:pulse:(\d{1,10}):(\d{13})$/.exec(data);
+    if (!match || Number(match[1]) !== c.mouseSession || c.context.state !== 'running') return;
+    const age = Date.now()-Number(match[2]);
+    if (age<0 || age>120) return;
+    c.node.port.postMessage({epoch:c.epoch,pulse:c.context.currentTime-age/1000});
+  }
+
+  function disarm(c) {
+    if (!c.mouseSession) return;
+    c.mouseSession = 0;
+    host.removeEventListener('message',pulse);
+    host.postMessage('mouse:off');
+  }
+
+  function renewMouse(c, audioTime) {
+    // Renew only from fresh audio worklet reports. Native polling expires
+    // independently if the audio engine or the renderer stops responding.
+    const age = c.context.currentTime-audioTime;
+    if (c.context.state !== 'running' || !Number.isFinite(age) || age<-.02 || age>.3) return disarm(c);
+    const now = performance.now();
+    if (c.mouseSession && now < c.nextMouse) return;
+    if (!c.mouseSession) {
+      mouseSerial = (mouseSerial+1) >>> 0 || 1;
+      c.mouseSession = mouseSerial;
+      host.addEventListener('message',pulse);
+    }
+    c.nextMouse = now+450;
+    host.postMessage('mouse:on:'+c.mouseSession);
+  }
+
   function sync(reset = true) {
     const c = active;
     if (!c?.raw) return;
@@ -3190,6 +3408,9 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
     track.enabled = !c.missing && !c.switching && !c.resumeTimer && gain > 0
       && (testing ? c.phase === 'recording' : allowed && (settings.mode !== 'ptt' || held));
     const enabled = track.enabled && !track.muted;
+    const noise = settings.noise && !c.krisp;
+    c.mouse = !!(host && settings.mouse && enabled && noise && !testing);
+    if (reset || !c.mouse) disarm(c);
     if (reset) {
       level = -100;
       c.calibration = null;
@@ -3206,7 +3427,7 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
       enabled, reset, epoch:c.epoch, testing, clip, compare:!!(clip && c.keep), automatic:settings.mode === 'voice',
       native:held && settings.global && !document.hasFocus(),
       gain, gainDb:20 * Math.log10(gain || 1), threshold:settings.threshold,
-      noise:settings.noise, neural:settings.noise,
+      noise, neural:noise, mouse:c.mouse,
       tone:settings.tone, calibrate:settings.calibrate,
     }, clip ? [clip.buffer] : []);
   }
@@ -3247,6 +3468,7 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
     level = -100;
     speech(false);
     if (!c) return mixer?.close();
+    disarm(c);
     if (c.switching) window.chrome?.webview?.postMessage('access:cancel:mic');
     clearPreview(c);
     stopSilence(c);
@@ -3325,9 +3547,9 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
         await prepareProcessor(c);
         if (!current()) return;
       }
+      const expected = krispInputs.has(prefs.deviceId);
       raw = await navigator.mediaDevices.getUserMedia({video:false, audio:{
-        channelCount:1, echoCancellation:prefs.echo, noiseSuppression:prefs.noise,
-        autoGainControl:agc(prefs),
+        ...inputOptions(prefs,expected),
         ...(prefs.deviceId ? {deviceId:{exact:prefs.deviceId}} : {}),
       }});
       if (!current()) return stopTracks(raw);
@@ -3338,13 +3560,27 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
       const track = raw.getAudioTracks()[0];
       if (!track || track.readyState !== 'live') throw new Error();
       track.enabled = false;
+      // Before permission is granted the device list can be anonymous.
+      // Check the actual track, including the Windows default, before use.
+      const krisp = track.label ? krispMic(track.label) : expected;
+      if (krisp !== expected && (prefs.noise || agc(prefs))) {
+        await track.applyConstraints(inputOptions(prefs,krisp));
+        if (!current()) return stopTracks(raw);
+        if (changed(prefs,settings)) {
+          stopTracks(raw);
+          return replaceInput(c);
+        }
+        if (track.readyState !== 'live') throw new Error();
+      }
+      if (krisp) krispInputs.add(prefs.deviceId);
+      else krispInputs.delete(prefs.deviceId);
       const source = c.context.createMediaStreamSource(raw);
       source.connect(c.node);
       stopSilence(c);
       c.source?.disconnect();
       stopTracks(c.raw);
       const restored = c.missing;
-      Object.assign(c, {raw, source, prefs, switching:false, missing:false, listener:false, flowing:false});
+      Object.assign(c, {raw, source, prefs, krisp, switching:false, missing:false, listener:false, flowing:false});
       track.onended = () => disconnected(c,raw);
       track.onmute = track.onunmute = () => {
         if (c !== active || c.raw !== raw) return;
@@ -3415,6 +3651,7 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
       if (active !== c || c.epoch !== data.epoch) return;
       if (data.expired) return press(false);
       if (data.clip) return playTest(c, data);
+      if (c.mouse && Number.isFinite(data.level)) renewMouse(c,data.audioTime);
       if (!c.flowing && !c.phase && Number.isFinite(data.level)) {
         c.flowing = true;
         onInput();
@@ -3608,6 +3845,12 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
 
   async function devices() {
     const list = await navigator.mediaDevices?.enumerateDevices() ?? [];
+    krispInputs.clear();
+    for (const d of list) {
+      if (d.kind==='audioinput' && d.deviceId && krispMic(d.label)) {
+        krispInputs.add(d.deviceId==='default' ? '' : d.deviceId);
+      }
+    }
     return list.filter(d => d.deviceId && d.deviceId !== 'default' &&
       (d.kind === 'audioinput' || (canRoute && d.kind === 'audiooutput')));
   }
@@ -3639,6 +3882,9 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
     get routing() { return routing; },
     get missing() { return !!active?.missing; },
     get listener() { return !!active?.listener; },
+    get krisp() {
+      return active?.raw && !active.missing && !active.switching ? active.krisp : krispInputs.has(settings.deviceId);
+    },
     get switching() { return !!active?.switching; },
     get settings() { return settings; },
     get level() { return level; },

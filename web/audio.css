@@ -40,13 +40,17 @@ button[data-wheel-level]::after {content:attr(data-wheel-level);font:700 11px/1 
 #micPanel .mic-levels {margin:10px 0 4px}
 #micPanel .mic-filters {margin:8px 0;padding:8px 0;row-gap:8px}
 #micPanel .mic-filters .mic-toggle {font-size:13px}
-#micPanel .mic-noise {grid-column:1/-1}
+#micPanel .mic-noise:has(+ .mic-mouse[hidden]),#micKrisp {grid-column:1/-1}
+#micKrisp {font-size:13px;font-weight:600}
+#micKrisp small {font-weight:400}
 #micPanel .mic-tone {display:flex;align-items:center;gap:10px;font-size:13px;font-weight:500}
 #micPanel #micTone {flex:1;margin:0;height:32px;padding:4px 8px;cursor:pointer}
 #micPanel footer {border-top:1px solid var(--line);padding-top:12px}
 #micPanel footer .primary {min-height:38px;width:auto;padding:0 18px}
 #micPanel #micReset {margin-left:-10px}
 @media (min-width:511px) {
+  #micPanel .mic-noise:has(+ .mic-mouse:not([hidden])) #noiseHint span {display:none}
+  #micManual:has(#micAgc):has(.mic-toggle[hidden]) .mic-levels {grid-column:1/-1}
   #micPanel #pttOptions:not([hidden]),#micManual:not([hidden]):has(#voiceGate[hidden]) {
     display:grid;grid-template-columns:repeat(2,minmax(0,1fr));column-gap:22px;align-items:center
   }
@@ -74,4 +78,8 @@ button[data-wheel-level]::after {content:attr(data-wheel-level);font:700 11px/1 
   #micPanel .mic-readout div {align-items:end}
   #micPanel .mic-key {gap:6px;flex-wrap:wrap}
   #micPanel #micKey {white-space:nowrap}
+}
+@media (min-width:374px) and (max-width:510px) {
+  #micPanel .output-levels {grid-template-columns:1fr 1.23fr;gap:14px}
+  #micPanel #cuePreview {width:32px;min-width:32px}
 }

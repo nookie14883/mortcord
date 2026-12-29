@@ -1,5 +1,6 @@
 //! Win32 shell. Window handles and WebView2 objects live on the UI apartment only.
 mod capture;
+mod clicks;
 pub(crate) mod drafts;
 mod github;
 mod install;
@@ -102,6 +103,7 @@ fn call_active() -> bool {
 
 fn set_call(active: bool) {
     if !active {
+        clicks::stop();
         screen::clear();
     }
     if !active && mini::active() {
@@ -230,6 +232,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             invites::DELIVER => invites::deliver(),
             _ if tray::restarted(msg) => tray::recover(hwnd),
             WM_TIMER if wp == ptt::TIMER => ptt::poll(),
+            WM_TIMER if wp == clicks::TIMER => clicks::poll(),
             WM_TIMER if wp == ACCESS_TIMER => webview::permission_timeout(),
             WM_TIMER if wp == screen::TIMER => screen::expire(),
             WM_TIMER if wp == tray::RETRY_TIMER => tray::retry(hwnd),
@@ -247,6 +250,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 DestroyWindow(hwnd);
             }
             WM_DESTROY => {
+                clicks::stop();
                 tray::remove(hwnd);
                 ptt::configure("");
                 WINDOW.set(null_mut());

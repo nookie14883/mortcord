@@ -521,6 +521,12 @@ unsafe extern "system" fn profile_message(_: Raw, view: Raw, args: Raw) -> HRESU
             }
             return S_OK;
         }
+        if let Some(command) = value.strip_prefix("mouse:") {
+            if intact_message(args, event, limit) {
+                super::clicks::command(command, permissions::microphone_granted());
+            }
+            return S_OK;
+        }
         if let Some(key) = value.strip_prefix("ptt:") {
             super::ptt::configure(key);
             return S_OK;
@@ -710,6 +716,10 @@ pub(super) fn focus() {
 }
 pub(super) fn ptt(down: bool) {
     post(if down { w!("ptt:down") } else { w!("ptt:up") });
+}
+pub(super) fn mouse_pulse(session: u32, millis: u128) {
+    let message = wide(format!("mouse:pulse:{session}:{millis}").as_ref());
+    post(message.as_ptr());
 }
 pub(super) fn viewer_mode(mode: super::mini::Mode) {
     use super::mini::Mode;
