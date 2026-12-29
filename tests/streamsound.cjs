@@ -81,14 +81,17 @@ async function client(browser,name,hz,direct) {
   return page
 }
 
-async function levels(page,voice,sound) {
-  let streak=0, measured
+async function levels(page,voice,sound,count=4) {
+  const frames=[]
+  let measured
   for(let i=0;i<100;i++) {
     await delay(65)
     measured=await page.evaluate(()=>bands())
     const good=measured?.every((db,j)=>[voice,sound][j]?db>-45:db< -62)
-    streak=good?streak+1:0
-    if(streak===4)return measured
+    if(good) frames.push(measured)
+    else frames.length=0
+    // One late packet can skew a single sample in either band.
+    if(frames.length===count) return [0,1].map(j=>frames.map(f=>f[j]).sort((a,b)=>a-b)[count>>1])
   }
   throw Error('Уровни голос/экран '+measured+' дБ, ожидалось '+[voice,sound])
 }
@@ -182,16 +185,43 @@ async function scenario(browser,direct) {
   const duck=b.locator('.stream-duck input')
   await slider.waitFor({state:'attached'})
   stage=mode+' звук 100%'
-  const normal=await levels(b,true,true)
+  const normal=await levels(b,true,true,7)
   stage=mode+' смена источника с недоступным звуком и обратно'
   const change=a.locator('#videos .video-self .video-switch')
+  const broadcast=a.locator('.video-self .video-share-sound')
   for(const blocked of [true,false]) {
     await change.evaluate((button,value)=>{window.noLoopback=value;button.click()},blocked)
     await a.waitForFunction(value=>window.sendingSound===!value,blocked)
     // Switching keeps the tile alive. Its controls follow the announced source.
     await b.locator('.video-tile:not(.video-self) .stream-volume'+(blocked?'[hidden]':':not([hidden])')).first().waitFor({state:'attached'})
     await levels(b,true,!blocked)
+    assert.equal(await broadcast.isVisible(),!blocked)
   }
+  stage=mode+' локальное отключение звука ведущим'
+  const video=b.locator('#videos .video-tile:not(.video-self) video').first()
+  const time=await video.evaluate(v=>v.currentTime)
+  const soundButton=b.locator('#videos .stream-toggle').first()
+  await soundButton.hover()
+  await slider.focus()
+  assert.equal(await soundButton.getAttribute('aria-expanded'),'true')
+  await broadcast.click()
+  assert.equal(await broadcast.getAttribute('aria-pressed'),'false')
+  assert.ok(await a.evaluate(()=>!window.sendingSound))
+  await levels(b,true,false)
+  assert.equal(await soundButton.getAttribute('aria-expanded'),'false')
+  assert.ok(await b.evaluate(()=>document.activeElement.matches('.video-view')))
+  await b.waitForFunction(t=>document.querySelector('#videos .video-tile:not(.video-self) video')?.currentTime>t+.1,time)
+  await change.click()
+  await a.waitForFunction(()=>!document.querySelector('.video-switch').disabled)
+  await a.click('.video-self .video-fold')
+  assert.equal(await broadcast.getAttribute('aria-pressed'),'false')
+  await levels(b,true,false)
+  assert.ok(await a.evaluate(()=>!window.sendingSound))
+  await broadcast.click()
+  await a.waitForFunction(()=>window.sendingSound)
+  await levels(b,true,true)
+  await a.click('.video-self .video-fold')
+  stage=mode+' качество'
   await a.click('#videos .video-settings')
   assert.ok(await a.isChecked('#screenOptions input[name=height][value="480"]'))
   assert.ok(await a.isChecked('#screenOptions input[name=fps][value="'+fps+'"]'))
@@ -239,11 +269,12 @@ async function scenario(browser,direct) {
   await b.locator('.video-focus .stream-toggle').hover()
   await slider.waitFor({state:'visible'})
   assert.equal(await duck.isChecked(),false)
-  const baseline=await levels(b,true,true)
+  const baseline=await levels(b,true,true,7)
   await duck.check()
   await b.waitForFunction(ref=>bands()[1]<ref-5,baseline[1])
-  const softer=await levels(b,true,true)
-  assert.ok(softer[1]<baseline[1]-4 && Math.abs(softer[0]-baseline[0])<3,'Приглушается только звук экрана')
+  const softer=await levels(b,true,true,7)
+  assert.ok(softer[1]<baseline[1]-4 && Math.abs(softer[0]-baseline[0])<3,
+    'Приглушается только звук экрана · дБ голос/экран '+baseline+' → '+softer)
   assert.equal(await slider.inputValue(),'100')
   await a.evaluate(()=>testLevel(0))
   await levels(b,false,true)
@@ -297,7 +328,7 @@ async function scenario(browser,direct) {
   await levels(b,true,false)
   stage=mode+' звук 200%'
   await setLevel(slider,200)
-  const loud=await levels(b,true,true)
+  const loud=await levels(b,true,true,7)
   assert.ok(loud[1]-normal[1]>3,'Нет усиления трансляции')
   await b.locator('#videos .stream-toggle').hover()
   await duck.check()

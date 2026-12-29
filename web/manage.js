@@ -190,7 +190,11 @@ export function management({context,dialog,modal,api,refresh,notify,escape,actio
         rows+=item('editChannel','settings','Настроить канал',id)+item('accessChannel','shield','Доступ по ролям',id)
         if(c.kind==='voice' && admin(rights)) rows+=item('magicSettings','magic','Настроить Магию',id)
       }
-      if(c.kind==='text') rows+=item('favoriteChannel','star',switcher.favorite(id)?'Убрать из избранного':'В избранное',id)
+      if(c.kind==='text') {
+        rows+=item('favoriteChannel','star',switcher.favorite(id)?'Убрать из избранного':'В избранное',id)
+        rows+=mentions.channel(id).quiet ? item('unquietChannel','volume','Включить звук упоминаний',id) :
+          item('quietChannel','volumeOff','Упоминания без звука',id)
+      }
       if(c.canManage) rows+=item('deleteChannel','trash','Удалить канал',id,true)
     } else if(node.id==='servers') rows=item('homeMenu','compass','Меню Mortcord')
     else if(rights.allowed('channels')) {

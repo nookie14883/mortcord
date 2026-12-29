@@ -38,6 +38,7 @@ enum Audio {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Video {
     Screen,
+    ScreenAudio,
     Camera,
 }
 
@@ -68,6 +69,8 @@ impl Call {
         let (revision, state) = Self::split(message.strip_prefix("tray:")?)?;
         let (state, video) = if let Some(state) = state.strip_suffix(":screen") {
             (state, Some(Video::Screen))
+        } else if let Some(state) = state.strip_suffix(":screen-audio") {
+            (state, Some(Video::ScreenAudio))
         } else if let Some(state) = state.strip_suffix(":camera") {
             (state, Some(Video::Camera))
         } else {
@@ -101,11 +104,15 @@ impl Call {
         };
         // Из трея захват можно только остановить, в том числе во время паузы.
         let stop = self.video.map(|video| match video {
-            Video::Screen => (w!("Остановить показ"), Some("stop-screen")),
+            Video::Screen | Video::ScreenAudio => (w!("Остановить показ"), Some("stop-screen")),
             Video::Camera => (w!("Выключить камеру"), Some("stop-camera")),
         });
         [mic, sound]
             .into_iter()
+            .chain(
+                (self.video == Some(Video::ScreenAudio))
+                    .then_some((w!("Отключить звук трансляции"), Some("mute-screen"))),
+            )
             .chain(stop)
             .chain([(w!("Покинуть голосовой канал"), Some("leave"))])
     }
@@ -135,6 +142,7 @@ fn tooltip() -> String {
     };
     let video = match call.video {
         Some(Video::Screen) => "Показ экрана · ",
+        Some(Video::ScreenAudio) => "Показ со звуком · ",
         Some(Video::Camera) => "Камера включена · ",
         None => "",
     };
@@ -533,6 +541,24 @@ fn tray_actions_are_explicit_and_never_enable_a_blocked_mic() {
         for id in [-1, 0, 1, 2, 6, i32::MAX] {
             assert!(select(id).is_none());
         }
+    }
+}
+
+#[test]
+fn tray_can_only_silence_an_active_broadcast() {
+    let tag = "tray:0123456789abcdef";
+    let call = Call::parse(&format!("{tag}:on:on:screen-audio")).unwrap();
+    let select = |id| call.command(id, Duration::ZERO);
+    assert_eq!(select(5), Some(format!("{tag}:mute-screen")));
+    assert_eq!(select(6), Some(format!("{tag}:stop-screen")));
+    assert_eq!(select(7), Some(format!("{tag}:leave")));
+    assert!(select(8).is_none());
+    assert!(call.command(5, MAX_MENU_AGE).is_none());
+    assert!(Call::parse(&format!("{tag}:on:on:camera:screen-audio")).is_none());
+    unsafe {
+        let menu = popup(Some(call));
+        assert_eq!(GetMenuItemCount(menu), 9);
+        DestroyMenu(menu);
     }
 }
 

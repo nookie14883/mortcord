@@ -113,6 +113,8 @@ button.broadcast-badge:is(.camera,.on-hold):hover {background:var(--accent);colo
   font:600 12px/1.35 var(--body);
 }
 .video-actions button:hover {background:#39384f;color:white}
+.video-actions .video-share-sound[aria-pressed=false] {background:#682635;color:#ffc3ce}
+.video-actions .video-share-sound[aria-pressed=false]:enabled:hover {background:#883244}
 .video-actions button:disabled {opacity:.45}
 .video-tile .video-stop {width:auto;padding:0 8px;background:#a2233b}
 .video-tile:is(.paused,.selecting) video {visibility:hidden}
@@ -190,7 +192,7 @@ body:has(.video-focus.in-channel[open]) #app :is(main,#people) {visibility:hidde
   content:attr(data-size);font-size:12px;font-weight:500;
   flex:none;margin-left:12px;color:#cccce1;font-variant-numeric:tabular-nums;
 }
-.video-focus .video-self .video-caption {max-width:calc(100% - 310px)}
+.video-focus .video-self .video-caption {max-width:calc(100% - 350px)}
 .video-focus .video-actions {inset:13px 62px auto auto;border-radius:14px}
 .video-focus .video-actions button {width:36px;height:36px}
 .video-focus .video-actions .video-stop {width:auto;font-size:13px;padding:0 12px}
@@ -294,7 +296,10 @@ body:has(.video-focus.in-channel.fill[open]) #app {visibility:hidden}
   .view-tools {bottom:9px;padding:3px;gap:1px;border-radius:13px}
   .view-tools button {width:33px;height:32px;border-radius:10px}
 }
-@media (max-width:560px),(max-height:590px) {
+/* Keep one compact row when the host also has a broadcast audio switch. */
+:is(#videos,.folded) .video-actions:has(.video-share-sound:not([hidden])) .video-stop {font-size:0;width:27px;padding:0}
+:is(#videos,.folded) .video-actions:has(.video-share-sound:not([hidden])) .video-stop::after {content:"";width:10px;height:10px;border-radius:2px;background:#fff}
+@media (max-width:760px),(max-height:590px) {
   :is(#videos,.folded) .video-actions {gap:2px;inset:6px auto auto 6px}
   :is(#videos,.folded) .video-actions button {width:24px;height:25px}
   :is(#videos,.folded) .video-actions .video-stop {font-size:0;width:26px;padding:0}

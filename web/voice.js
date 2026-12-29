@@ -527,6 +527,22 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
     voice.onLocalSpeech?.();
   }
 
+  // A connected PC can stop answering getStats() after its startup timer
+  // has been cleared. Bound one read at a time, including on track changes.
+  async function readStats(peer) {
+    let timer;
+    const limit = new Promise(resolve => {
+      peer.cancelStats = () => resolve(null);
+      timer = setTimeout(peer.cancelStats, 950);
+    });
+    try { return await Promise.race([peer.pc.getStats(),limit]); }
+    catch { return null; }
+    finally {
+      clearTimeout(timer);
+      peer.cancelStats = null;
+    }
+  }
+
   // Verify actual RTP in both directions. Silence is a valid audio frame:
   // don't require a raised VAD, meter reading or pressing the PTT hotkey.
   async function measure(peer) {
@@ -537,11 +553,16 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
     peer.measuring = true;
     let interval = 1500;
     try {
-      const stats = await pc.getStats();
+      const stats = await readStats(peer);
       if (peers.get(peer.id) !== peer || peer.failed || receiver !== peer.receiver ||
           check !== peer.check || pc.connectionState !== 'connected') return;
-      const {input, output, flowing, stale} = microphoneFlow(peer,stats,stream.getAudioTracks()[0].enabled);
       const now = performance.now();
+      if (!stats) {
+        interval = 200;
+        if (peer.ready && now-peer.lastFlow >= 1800) recheck(peer,true);
+        return;
+      }
+      const {input, output, flowing, stale} = microphoneFlow(peer,stats,stream.getAudioTracks()[0].enabled);
       if (flowing && !peer.track.muted && !peer.audio.paused &&
           peer.audio.currentTime > (peer.lastTime ?? 0)) {
         peer.rxSsrc = input.ssrc;
@@ -674,6 +695,7 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
   }
 
   function dispose(peer) {
+    peer.cancelStats?.();
     streamAudio.release(peer);
     voice.video.drop(peer);
     const { pc, audio, timer } = peer;
@@ -924,6 +946,7 @@ export function createVoice(api, render, onError, config = {}, storagePrefix = '
   function recheck(peer, stalled = false) {
     if (peers.get(peer.id) !== peer || peer.failed) return;
     peer.check++;
+    peer.cancelStats?.();
     if (peer.ready) {
       peer.ready = false;
       peer.quality = null;

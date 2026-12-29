@@ -57,7 +57,7 @@ export function wheelVoices(e,voice) {
 // targets a particular state, never a blind toggle in the next call.
 export function callTray(voice,host,revision,leave) {
   if(!host)return ()=>{}
-  let live,session,status='',key='',video,capture,speaking=false
+  let live,session,status='',key='',video,capture,screenAudio,speaking=false
   // Only local speech changes the badge. Keep the menu revision stable
   // across syllables and route the event even when the window is hidden.
   function speech() {
@@ -80,15 +80,18 @@ export function callTray(voice,host,revision,leave) {
     const mic=blocked?'blocked':voice.muted?'off':'on'
     const state=ready?mic+(voice.deafened?':off':':on'):''
     const source=ready && voice.video?.active
+    const withSound=source==='screen' && voice.video.sharingSound
     const generation=source && voice.video.captureRevision
-    if(session===voice.session && status===state && video===source && capture===generation)return
+    if(session===voice.session && status===state && video===source && capture===generation && screenAudio===withSound)return
     session=voice.session
     status=state
     video=source
+    screenAudio=withSound
     capture=generation
     key=state?revision():''
     speaking=false
-    if(active)host.postMessage(state?'tray:'+key+':'+state+(video?':'+video:''):'tray:idle')
+    const suffix=screenAudio?':screen-audio':video?':'+video:''
+    if(active)host.postMessage(state?'tray:'+key+':'+state+suffix:'tray:idle')
     speech()
   }
   host.addEventListener('message',({data})=>{
@@ -98,6 +101,7 @@ export function callTray(voice,host,revision,leave) {
     if(!key || !data.startsWith(prefix))return
     const command=data.slice(prefix.length)
     if(command==='leave')return leave()
+    if(screenAudio && command==='mute-screen')return voice.video.muteScreen()
     if(video && command==='stop-'+video)return voice.video.stop()
     if((command==='mic-off' && status==='on:on') || (command==='mic-on' && status==='off:on'))
       return voice.toggleMute()
@@ -393,8 +397,15 @@ export function audioControls(voice,dialog,modal,notify) {
     test.disabled=testBlocked()
     test.setAttribute('aria-pressed',String(mic.testing))
     test.textContent=mic.missing?(mic.switching?'Подключение…':'Подключить'):mic.testing?'Остановить':'Проверить'
-    byId('micReplay').hidden=!mic.canReplay || mic.testing || mic.missing
-    byId('micReplay').disabled=test.disabled
+    const replay=byId('micReplay')
+    replay.hidden=!mic.canReplay || mic.testing || mic.missing
+    replay.disabled=test.disabled
+    if(!replay.hidden) {
+      const title=mic.canCompare?'Прослушать ту же фразу · '+byId('micTone').selectedOptions[0].textContent:
+        'Прослушать пробу ещё раз'
+      replay.title=title
+      replay.setAttribute('aria-label',title)
+    }
     byId('micDevice').disabled=mic.testing || (mic.listener && mic.switching)
     byId('micDevice').setAttribute('aria-busy',String(!!mic.switching && !mic.testing))
     byId('micOutput').disabled=mic.testing || voice.connecting || !!mic.routing
@@ -418,7 +429,8 @@ export function audioControls(voice,dialog,modal,notify) {
       mic.missing?'Выберите устройство или подключите прежнее. После подключения микрофон останется выключенным.':
       zeroGain()?'Увеличьте усиление выше 0 % или включите автокалибровку.':
       phase==='playing'?'Звук только у вас. Запись не сохраняется на диск.':
-      mic.testWarning || report?.text || (voice.channelId && voice.deafened?'Для проверки включите звук в звонке.':
+      mic.testWarning || (mic.canCompare && report?.normal?'Громкость в норме. Сравните звучание фразы.':report?.text) ||
+      (voice.channelId && voice.deafened?'Для проверки включите звук в звонке.':
       phase==='recording'?'Скажите пару слов. Запись услышите только вы.':
       voice.channelId?'На время проверки передача в канал остановится.':'Проба на 3 секунды. Запись не сохраняется на диск.'))
   }
@@ -527,7 +539,7 @@ export function audioControls(voice,dialog,modal,notify) {
       </div>
       <div class="mic-filters">
         <label class="mic-toggle mic-noise">
-          <span>Подавление шума<small id="noiseHint">Нейросеть на ПК · щелчки клавиш и мыши</small></span>
+          <span>Подавление шума<small id="noiseHint">Нейросеть на ПК · клики, клавиши, стук</small></span>
           <input id="micNoise" type="checkbox" role="switch" aria-label="Подавление шума" aria-describedby="noiseHint">
         </label>
         ${toggle('Echo','Подавление эха')}

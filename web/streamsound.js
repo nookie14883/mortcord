@@ -44,6 +44,12 @@ export function streamSound(peers, getContext, deaf, prefix, notify) {
     mixer?.observe(enable ? speech : null);
   }
   function monitor(output) {
+    if (mixer===output) return;
+    if (watching) {
+      mixer.observe(null);
+      watching=false;
+      if (talking) speech(false);
+    }
     mixer=output;
     watch();
     for (const peer of peers.values()) peer.streamUI?.();
@@ -88,7 +94,7 @@ export function streamSound(peers, getContext, deaf, prefix, notify) {
     peer.streamUI?.();
     const track=peer.soundSlot?.receiver.track;
     const active=allowed(peer) && !deaf() && volume(peer.id)>0;
-    if (track) track.enabled=active;
+    if (track && track.enabled!==active) track.enabled=active;
     if (!active || (!track && !peer.route)) return release(peer);
     const context=getContext();
     if (!context) return;
@@ -147,6 +153,7 @@ export function streamSound(peers, getContext, deaf, prefix, notify) {
     s.senders.clear();
   }
   function send(intent,viewers,fail) {
+    if (!intent?.sound) return stop();
     const direct = new Set(), relay=[];
     for (const peer of viewers) {
       if (!peer.v7 || peer.failed || peer.retryAt) continue;
@@ -154,7 +161,7 @@ export function streamSound(peers, getContext, deaf, prefix, notify) {
       else if (peer.soundSlot?.currentDirection==='sendrecv' && peer.pc?.connectionState==='connected')
         direct.add(peer.soundSlot.sender);
     }
-    if (!intent?.sound || (!direct.size && !relay.length)) return stop();
+    if (!direct.size && !relay.length) return stop();
     if (active?.track!==intent.track) stop();
     const s=active ??= {track:intent.track,senders:new Set(),playing:new Set(),buffers:[],end:0};
     function error() {
@@ -221,7 +228,7 @@ export function streamControl(tile,peer,sound) {
   tile.streamPeer=peer;
   const box=document.createElement('div');
   box.className='stream-volume';
-  box.innerHTML=`<button type="button" class="stream-toggle"></button>
+  box.innerHTML=`<button type="button" class="stream-toggle" aria-expanded="false"></button>
     <div class="stream-panel" hidden><label>Звук трансляции
     <input type="range" min="0" max="200" step="1" aria-label="Громкость трансляции"></label>
     <button type="button" title="Вернуть 100%" aria-label="Вернуть громкость трансляции на 100%"></button>
@@ -231,11 +238,19 @@ export function streamControl(tile,peer,sound) {
   const range=panel.querySelector('input'), percent=panel.querySelector('button');
   const duck=panel.querySelector('input[type=checkbox]');
   duck.onchange=()=>sound.setDuck(duck.checked);
+  function expand(open) {
+    if (panel.hidden===!open) return;
+    panel.hidden=!open;
+    button.setAttribute('aria-expanded',String(open));
+  }
   function sync() {
-    box.hidden=!(peer.v7 && peer.streamAudio && peer.videoKind==='screen' && !peer.serverMuted);
-    if (box.hidden) {panel.hidden=true;return;}
-    duck.parentElement.hidden=sound.duck===null;
-    duck.checked=!!sound.duck;
+    const hidden=!(peer.v7 && peer.streamAudio && peer.videoKind==='screen' && !peer.serverMuted);
+    if (hidden && box.contains(document.activeElement)) tile.view.focus({preventScroll:true});
+    if (box.hidden!==hidden) box.hidden=hidden;
+    if (hidden) return expand(false);
+    const disabled=sound.duck===null;
+    if (duck.parentElement.hidden!==disabled) duck.parentElement.hidden=disabled;
+    if (duck.checked!==!!sound.duck) duck.checked=!!sound.duck;
     const value=sound.volume(peer.id);
     if (range.dataset.level===String(value)) return;
     range.dataset.level=range.value=value;
@@ -256,18 +271,18 @@ export function streamControl(tile,peer,sound) {
     e.stopPropagation();
     if (step) set(sound.volume(peer.id)+step);
   };
-  box.onpointerenter=box.onfocusin=()=>{panel.hidden=false;};
-  box.onpointerleave=()=>{if (!box.contains(document.activeElement)) panel.hidden=true;};
-  box.onfocusout=e=>{if (!box.contains(e.relatedTarget)) panel.hidden=true;};
+  box.onpointerenter=box.onfocusin=()=>expand(true);
+  box.onpointerleave=()=>{if (!box.contains(document.activeElement)) expand(false);};
+  box.onfocusout=e=>{if (!box.contains(e.relatedTarget)) expand(false);};
   box.onkeydown=e=>{
     if(e.key==='Escape' && !panel.hidden){
       e.preventDefault();
       e.stopPropagation();
       button.focus();
-      panel.hidden=true;
+      expand(false);
     }
   };
-  box.oncontextmenu=e=>{e.preventDefault();e.stopPropagation();panel.hidden=false;range.focus();};
+  box.oncontextmenu=e=>{e.preventDefault();e.stopPropagation();expand(true);range.focus();};
   peer.streamUI=sync;
   tile.changeStreamSound=step=>{
     if (box.hidden) return;
@@ -281,6 +296,7 @@ export function streamControl(tile,peer,sound) {
     box.remove();
     tile.changeStreamSound=null;
     tile.streamPeer=null;
+    tile.releaseVolume=null;
   };
   sync();
 }

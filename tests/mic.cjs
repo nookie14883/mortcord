@@ -83,7 +83,7 @@ async function checkMeter(browser) {
   }
   assert.equal(await page.locator('#micNeural').count(),0)
   assert.ok(await page.getByRole('switch',{name:'Подавление шума',exact:true}).isChecked())
-  assert.match(await page.textContent('#noiseHint'),/Нейросеть на ПК.*клавиш.*мыши/)
+  assert.match(await page.textContent('#noiseHint'),/Нейросеть на ПК.*клики.*клавиш.*стук/)
   await click('#micNoise')
   assert.equal(await page.evaluate(()=>voice.mic.settings.noise),false)
   await page.selectOption('#micTone','lower')
@@ -854,7 +854,8 @@ async function main() {
       // Playwright не перехватывает загрузку модуля самим AudioWorklet.
       const local = URL.createObjectURL(await (await fetch('/mic.js')).blob())
       const {createMic} = await import(local)
-      const context = new AudioContext()
+      // Simulate a device whose preferred rate differs from the voice graph.
+      const context = new AudioContext({sampleRate:44100})
       window.playbacks = []
       window.captures = 0
       let previous
@@ -903,16 +904,23 @@ async function main() {
       throw new Error(predicate.toString()+' — '+error.message)
     })
     assert.equal(await page.evaluate(()=>mic.settings.mode),'voice')
+    assert.equal(await page.evaluate(()=>ctl.context.sampleRate),48000)
     assert.deepEqual(await page.evaluate(()=>micConfig),{neural:true,tone:'natural',testing:true,reset:true})
     await wait(() => mic.testing && mic.level > -30 && !mic.transmitting && !mic.speaking)
     await wait(() => mic.testPhase==='playing' && raw.readyState==='ended')
     assert.ok(await page.evaluate(() => playbacks[0].duration===3 && playbacks[0].peak>0.05 && playbacks[0].peak<0.06))
-    await wait(()=>!mic.testing && mic.canReplay && playbackContext.state==='closed')
+    await wait(()=>!mic.testing && mic.canReplay && mic.canCompare && playbackContext.state==='closed')
+    await page.evaluate(async()=>{
+      for(const tone of ['lower','higher','natural']) {
+        await mic.configure({tone})
+        if(!mic.canReplay || !mic.canCompare || captures!==1) throw Error('Смене тембра нужна новая запись')
+      }
+    })
     await page.evaluate(()=>mic.replay())
     assert.ok(await page.evaluate(()=>playbacks[1].repeat && captures===1 && raw.readyState==='ended'))
     await page.evaluate(() => window.dispatchEvent(new Event('blur')))
     await wait(() => !mic.testing && playbackContext.state==='closed')
-    assert.ok(await page.evaluate(()=>!mic.canReplay))
+    assert.ok(await page.evaluate(()=>!mic.canReplay && !mic.canCompare))
     assert.equal(await page.evaluate(() => raw.readyState),'ended')
     await page.evaluate(async () => {
       const output = await ctl.start()
@@ -927,6 +935,7 @@ async function main() {
       ctl.allow(true)
     })
     await wait(() => mic.transmitting && mic.speaking && amplitude() > 0.08)
+    assert.equal(await page.evaluate(()=>ctl.context.sampleRate),48000)
     for (const tone of ['lower','higher','natural']) {
       assert.ok(await page.evaluate(async tone=>{
         const before=captures
@@ -1021,7 +1030,19 @@ async function main() {
     })
     await page.waitForTimeout(500)
     assert.ok(await page.evaluate(()=>!raw.enabled && !sent.enabled && mic.canReplay))
+    const compared=await page.evaluate(async()=>{
+      const n=captures
+      await mic.configure({tone:'higher'})
+      if(!mic.canReplay || !mic.canCompare) return false
+      await mic.replay()
+      const privateClip=mic.testing && !sent.enabled && !raw.enabled && captures===n && !playbacks.at(-1).repeat
+      await mic.test(false)
+      return privateClip
+    })
+    assert.ok(compared,'Сравнение включает микрофон или повторяет прежний тембр')
     await page.evaluate(()=>mic.configure({tone:'natural'}))
+    assert.ok(await page.evaluate(()=>mic.canReplay))
+    await page.evaluate(()=>mic.configure({gain:50}))
     assert.ok(await page.evaluate(()=>!mic.canReplay))
     await page.evaluate(async () => { ctl.allow(false); await mic.test(true) })
     await wait(() => mic.testPhase==='recording' && mic.level > -40 && !sent.enabled)

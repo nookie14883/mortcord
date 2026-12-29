@@ -226,15 +226,19 @@ export function readReceipts({feed,context,renderNav,storage,onMention}) {
   const channels=new Map(),servers=new Map()
   let book={},slot,timer,watching,blurred=false
   function save() {
-    try {localStorage.setItem(slot,JSON.stringify(book))} catch {}
+    try {localStorage.setItem(slot,JSON.stringify(book));return true} catch {return false}
   }
-  // Храним только ID, счётчики и флаг ручной отметки. Выпавшие из короткой
+  // Храним только ID, счётчики и флаги чтения и звука. Выпавшие из короткой
   // истории сообщения остаются непрочитанными, повторный опрос не удваивает их.
   function observe(state,profileId) {
     // При запуске восстанавливаем счётчики из истории без звука.
-    const live=!!slot
-    if(!slot) {
-      slot=storage+'unread.v1.'+profileId
+    const key=profileId==null?slot:storage+'unread.v1.'+profileId
+    const live=!!slot && slot===key
+    if(!live) {
+      clearTimeout(timer)
+      timer=null
+      book={}
+      slot=key
       try {
         const data=JSON.parse(localStorage.getItem(slot))
         if(data && typeof data==='object' && !Array.isArray(data)) book=data
@@ -266,7 +270,7 @@ export function readReceipts({feed,context,renderNav,storage,onMention}) {
             row.unread++
             const kind=addressedTo(m.text,state.me,role)
             if(kind) row.mentions++
-            if(live && tracked && kind===directMention) ping=true
+            if(live && tracked && row.quiet!==true && kind===directMention) ping=true
           }
           row.last=end
           changed=true
@@ -329,6 +333,13 @@ export function readReceipts({feed,context,renderNav,storage,onMention}) {
   document.addEventListener('close',()=>requestAnimationFrame(check),true)
   const channel=id=>channels.get(id)||empty
   const server=id=>servers.get(id)||empty
+  function setQuiet(id,quiet) {
+    const row=channels.get(id)
+    if(!row) return false
+    if(quiet) row.quiet=true
+    else delete row.quiet
+    return save()
+  }
   // Opening the same conversation later resumes normal read-on-scroll.
   function resume(id) {
     const row=channels.get(id)
@@ -374,5 +385,5 @@ export function readReceipts({feed,context,renderNav,storage,onMention}) {
     if(mentions) return `<span class="mention-badge" role="img" aria-label="Упоминаний: ${mentions}">@${mentions>99?'99+':mentions}</span>`
     return unread?`<span class="unread-badge" role="img" aria-label="Непрочитанных: ${unread}"></span>`:''
   }
-  return {observe,check,visible,channel,server,badge,markRead,markUnread,resume,group:group=>total(group.map(c=>channel(c.id)))}
+  return {observe,check,visible,channel,server,badge,markRead,markUnread,resume,setQuiet,group:group=>total(group.map(c=>channel(c.id)))}
 }

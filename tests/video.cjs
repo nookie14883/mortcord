@@ -189,6 +189,27 @@ async function checkTray(page) {
     return [first,last,stale,screen,stops]
   })
   assert.deepEqual(result,['tray:0000000000000001:on:on:screen','tray:0000000000000004:blocked:off:camera',0,1,2])
+  const sound=await page.evaluate(async()=>{
+    const {callTray}=await import('/audio.js')
+    const host=new EventTarget(), messages=[]
+    host.postMessage=data=>messages.push(data)
+    let n=0, count=0
+    const video={active:'screen',sharingSound:true,captureRevision:4,
+      muteScreen(){count++;video.sharingSound=false}}
+    const voice={session:1,channelId:2,mic:{},video}
+    const sync=callTray(voice,host,()=>String(++n).padStart(16,'0'),()=>{})
+    const command=num=>host.dispatchEvent(new MessageEvent('message',{data:'tray:'+String(num).padStart(16,'0')+':mute-screen'}))
+    sync()
+    video.captureRevision++
+    command(1)
+    const stale=count
+    command(2)
+    command(2)
+    command(3)
+    return [stale,count,...messages.filter(m=>m.startsWith('tray:'))]
+  })
+  assert.deepEqual(sound,[0,1,'tray:0000000000000001:on:on:screen-audio',
+    'tray:0000000000000002:on:on:screen-audio','tray:0000000000000003:on:on:screen'])
   const badges=await page.evaluate(async()=>{
     const {callTray}=await import('/audio.js')
     const host=new EventTarget(), messages=[]

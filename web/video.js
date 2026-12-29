@@ -227,6 +227,8 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
     modal:null,
     get active() { return sharing?.live ? sharing.kind : null; },
     get captureRevision() { return captureRevision; },
+    get sharingSound() { return api.active==='screen' && !!sharing.sound; },
+    muteScreen() { setShareSound(false); },
     get paused() { return !!sharing?.paused; },
     get published() { return api.paused || sharing?.waiting ? null : api.active && sharing.sound ? 'screen_audio' : api.active; },
     syncControls() { focused?.sync(); },
@@ -354,6 +356,33 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
     changed();
   }
 
+  function updateShareSound(tile) {
+    const button = tile?.shareSound;
+    if (!button || tile.track !== sharing?.track) return;
+    button.hidden = !tile.track.audioApproved;
+    if (button.hidden) return;
+    const on = sharing.sound;
+    const label = on ? 'Отключить звук трансляции' : 'Включить звук трансляции';
+    button.setAttribute('aria-label',label);
+    button.setAttribute('aria-pressed',String(on));
+    button.title = label + (tile.track.audioScope==='desktop' ? ' · Весь ПК без Mortcord' : ' · Только приложение');
+    button.innerHTML = icon(on ? 'volume' : 'volumeOff',16);
+  }
+
+  // A local mute stops WASAPI and the Opus queue synchronously. The same
+  // choice survives pause, changing windows and the first viewer joining.
+  function setShareSound(on) {
+    const intent = sharing;
+    if (!intent?.live || intent.kind!=='screen' || !intent.track.audioApproved ||
+        intent.sound===on || (on && intent.editing)) return;
+    intent.soundMuted = !on;
+    intent.sound = on;
+    if (!on) context().voice?.streamAudio?.stop();
+    updateShareSound(tiles.get(intent.id));
+    changed();
+    sync();
+  }
+
   function updateFold(tile) {
     const {fold, folded} = tile;
     tile.root.toggleAttribute('data-waiting',sharing.waiting);
@@ -420,8 +449,13 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
             button.innerHTML = icon(glyph,16);
             button.onclick = () => action(tile,button);
             actions.append(button);
+            return button;
           };
           add('pause','pause','Пауза',pause);
+          tile.shareSound = add('share-sound','volume','Звук трансляции',t=>{
+            if (sharing?.track===t.track) setShareSound(!sharing.sound);
+          });
+          updateShareSound(tile);
           add('switch','switchWindow','Сменить окно или экран',t=>editScreen(t));
           add('settings','settings','Качество трансляции',selectQuality);
         }
@@ -528,6 +562,7 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
     context().voice?.streamAudio?.send(sending ? source : null,sending ? viewers() : [],()=>{
       if (!source || sharing!==source) return;
       source.sound=false;
+      updateShareSound(tiles.get(source.id));
       notify('Аудиоисточник недоступен. Показ продолжается без звука.');
       changed();
     });
@@ -661,7 +696,7 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
     captureRevision++;
     // Only the current native selection can authorize audio. A failed or
     // closed source must not disable sound on a later successful switch.
-    intent.sound = intent.kind==='screen' && track.audioApproved===true;
+    intent.sound = intent.kind==='screen' && !intent.soundMuted && track.audioApproved===true;
     if (track.audioUnavailable) notify('Не удалось отделить звук. Показ начат без звука.');
     intent.track = track;
     track.enabled = false;
@@ -741,7 +776,10 @@ export function createVideo(peers, context, changed, notify, storagePrefix = 'mo
         tile.root.classList.remove('selecting');
         for (const button of controls) button.disabled = false;
         intent.editing = null;
-        if (switching) updateFold(tile);
+        if (switching) {
+          updateFold(tile);
+          updateShareSound(tile);
+        }
         intent.track.enabled = !intent.paused;
         if (switching) pauseCapture(intent.track,intent.paused);
         intent.nextCheck = performance.now()+1000;

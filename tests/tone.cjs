@@ -125,8 +125,34 @@ function shape(tone) {
   assert.deepEqual(render(m,voice),voice,'После отключения нет окраски и хвоста')
 }
 
+function checkComparison(rate) {
+  const length=Math.round(rate*.18)
+  const phrase=Float32Array.from({length:128*Math.ceil(length/128)},(_,i)=>
+    (i>rate*.08 ? 1.5 : .17)*Math.sin(2*Math.PI*197*i/rate)+.07*Math.sin(2*Math.PI*2200*i/rate))
+  const opts={...settings,noise:true,neural:true,tone:'lower',testing:true,compare:true,clip:new Float32Array(length)}
+  const preview=new Mic({processorOptions:{...opts}})
+  let result
+  preview.port.postMessage=data=>{if(data.clip) result=data}
+  assert.ok(render(preview,phrase).every(v=>v===0),'Проба попала в звонок')
+  assert.equal(preview.comparisons,null)
+  assert.equal(result.variants.length,2)
+  for(const {name,clip} of [{name:'lower',clip:result.clip},...result.variants]) {
+    const live=new Mic({processorOptions:{...settings,noise:true,neural:true,tone:name}})
+    assert.equal(live.comparisons,null)
+    const expected=render(live,phrase).subarray(0,length)
+    assert.equal(clip.length,expected.length)
+    assert.ok(expected.some(x=>Math.abs(x)>.01) && expected.every(x=>Math.abs(x)<=.901))
+    assert.ok(clip.every((x,i)=>x===expected[i]),'Проба отличается от звонка · '+name)
+  }
+  preview.port.onmessage({data:{...opts,clip:new Float32Array(length)}})
+  assert.equal(preview.comparisons.length,2)
+  preview.port.onmessage({data:{...settings,enabled:false}})
+  assert.equal(preview.comparisons,null,'Отменённая проба осталась в памяти')
+}
+
 for(const rate of [16000,44100,48000,96000,192000]) {
   globalThis.sampleRate=rate
+  checkComparison(rate)
   for(const tone of ['lower','higher']) {
     shifted(tone)
     shape(tone)

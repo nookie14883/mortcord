@@ -950,6 +950,28 @@ async function checkDelayedState(page) {
   await page.evaluate(()=>{delete call.getStats})
   await link(page,'ready')
   assert.ok(await page.evaluate(()=>call===beforeStall && call.connectionState==='connected'))
+  // The transport stays up while a local stats read never settles. A late
+  // response from the abandoned read must not overwrite the next sample.
+  await page.evaluate(traceLink,false)
+  await page.evaluate(()=>{
+    const read=call.getStats.bind(call)
+    window.slowChecks=0
+    call.getStats=()=>{
+      if (++slowChecks===1) return new Promise(resolve=>{window.releaseStats=()=>resolve(new Map())})
+      if (slowChecks===2) return Promise.reject(Error('Temporary stats error'))
+      return read()
+    }
+  })
+  try {
+    // A successful retry can finish between two locator polls.
+    await page.waitForFunction(()=>slowChecks>=3)
+    await link(page,'ready')
+    assert.ok((await page.evaluate(()=>finishLinkTrace())).includes('recovering'))
+    assert.ok(await page.evaluate(()=>{
+      releaseStats()
+      return slowChecks>=3 && call===beforeStall && call.connectionState==='connected'
+    }))
+  } finally { await page.evaluate(()=>{delete call.getStats;delete window.releaseStats}) }
 }
 
 // Отдельная пара. Только первый клиент видит нулевые входящие счётчики.

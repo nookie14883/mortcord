@@ -309,14 +309,15 @@ function renderGroup(kind,section,group,listeners) {
       const listenOnly=!text && !locked && rights.member.voiceMuted
       const selected=text ? c.id===channel.id : c.id===voice.channelId
       const favorite=text && switcher.favorite(c.id)
-      const symbol=!text?'volume':favorite?'star':c.name==='анонсы'?'announcement':'hash'
+      const count=mentions.channel(c.id)
+      const quiet=text && count.quiet===true
+      const symbol=!text?'volume':quiet?'volumeOff':favorite?'star':c.name==='анонсы'?'announcement':'hash'
       const inCall=listeners.get(c.id)||[]
       const saved=text && !selected && drafts.has(c.id)
       const hint=locked?'Недоступно для вашей роли':listenOnly?'Только прослушивание':
-        c.name+(favorite?' · В избранном':'')+(saved?' · Черновик':'')
-      const count=mentions.channel(c.id)
+        c.name+(quiet?' · Упоминания без звука':'')+(favorite?' · В избранном':'')+(saved?' · Черновик':'')
       return `<div class="channel-line"><button class="row channel ${selected?'selected':''}${count.unread?' has-unread':''}" data-id="${c.id}" data-action="${text?'open':'voice'}" aria-current="${selected}" title="${escape(hint)}"
-        ${locked?'aria-disabled="true"':''} ${listenOnly?'data-listen-only="true"':''} ${favorite?'data-favorite':''}>
+        ${locked?'aria-disabled="true"':''} ${listenOnly?'data-listen-only="true"':''} ${favorite?'data-favorite':''} ${quiet?'data-quiet':''}>
         ${icon(listenOnly?'muted':symbol)}<span class="cut">${escape(c.name)}</span>
         ${saved?`<span class="draft" role="img" aria-label="Черновик">${icon('pencil',15)}</span>`:''}${c.private||locked?icon('lock',15):''}
         ${server.magic===c.id?`<span class="magic-flag" title="Открыт для Магии">${icon('magic',15)}</span>`:''}
@@ -925,6 +926,12 @@ async function action(button) {
       }
       break
     case 'switchChat': drawer();switcher.show();break
+    case 'quietChannel':
+    case 'unquietChannel':
+      if(!server?.channels.some(c=>c.id===n && c.kind==='text')) return
+      if(!mentions.setQuiet(n,a==='quietChannel')) notify('Настройка звука действует только до перезапуска.')
+      renderChannels()
+      break
     case 'favoriteChannel':
       switcher.toggleFavorite(n)
       renderChannels()
