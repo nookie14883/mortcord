@@ -30,7 +30,7 @@ button[data-wheel-level]::after {content:attr(data-wheel-level);font:700 11px/1 
 #micPanel .mic-calibration {margin:14px 0 10px;font-weight:600}
 #micPanel #autoHint {font-variant-numeric:tabular-nums}
 #micPanel .mic-toggle small {font-weight:400}
-.mic-levels,.mic-filters,.output-levels {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:22px}
+.mic-levels,.output-levels {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:22px}
 .output-levels {margin:12px 0}
 .output-levels .cue-volume {margin:0;gap:8px}
 .output-levels .mic-range {min-width:0}
@@ -38,18 +38,29 @@ button[data-wheel-level]::after {content:attr(data-wheel-level);font:700 11px/1 
 #micPanel .mic-range {margin:0;row-gap:3px;column-gap:4px}
 #micPanel .mic-range label,#micPanel .mic-value {font-size:13px}
 #micPanel .mic-levels {margin:10px 0 4px}
-#micPanel .mic-filters {margin:8px 0;padding:8px 0;row-gap:8px}
-#micPanel .mic-filters .mic-toggle {font-size:13px}
-#micPanel .mic-noise:has(+ .mic-mouse[hidden]),#micKrisp {grid-column:1/-1}
+#micPanel .mic-filters {display:grid;grid-template-columns:minmax(0,1fr);margin:8px 0;padding:10px 0;gap:10px}
+#micPanel .mic-noise {cursor:default;gap:10px}
+#micPanel .mic-noise label {flex:1;font-size:14px;font-weight:600;cursor:pointer}
+#noiseInfo {width:28px;height:28px;flex:none;color:var(--muted);border-radius:8px}
+#noiseInfo:is(:hover,:focus-visible,[aria-expanded=true]) {background:var(--active);color:var(--accent)}
+#noiseInfo[aria-expanded=true] svg {transform:rotate(180deg)}
+#micSuppression:has(#noiseInfo[aria-expanded=true]) #noiseHint {display:none}
+#noiseDetails:not([hidden]) {display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-top:2px}
+#noiseDetails small {flex:1 1 230px}
+#noiseAccess {padding:7px 11px;font-weight:600;font-size:12px;border-radius:8px;color:var(--accent);background:var(--active)}
+#noiseAccess:enabled:hover {color:var(--accent-ink);background:var(--accent)}
+@media (prefers-reduced-motion:no-preference) {
+  #noiseInfo svg {transition:transform .16s ease}
+  #noiseDetails:not([hidden]) {animation:reveal-options .15s var(--ease)}
+}
 #micKrisp {font-size:13px;font-weight:600}
 #micKrisp small {font-weight:400}
-#micPanel .mic-tone {display:flex;align-items:center;gap:10px;font-size:13px;font-weight:500}
-#micPanel #micTone {flex:1;margin:0;height:32px;padding:4px 8px;cursor:pointer}
+#micPanel .mic-tone {display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:14px;font-weight:500}
+#micPanel #micTone {width:calc(50% - 11px);min-width:145px;margin:0;height:32px;padding:4px 8px;cursor:pointer}
 #micPanel footer {border-top:1px solid var(--line);padding-top:12px}
 #micPanel footer .primary {min-height:38px;width:auto;padding:0 18px}
 #micPanel #micReset {margin-left:-10px}
 @media (min-width:511px) {
-  #micPanel .mic-noise:has(+ .mic-mouse:not([hidden])) #noiseHint span {display:none}
   #micManual:has(#micAgc):has(.mic-toggle[hidden]) .mic-levels {grid-column:1/-1}
   #micPanel #pttOptions:not([hidden]),#micManual:not([hidden]):has(#voiceGate[hidden]) {
     display:grid;grid-template-columns:repeat(2,minmax(0,1fr));column-gap:22px;align-items:center
@@ -59,12 +70,15 @@ button[data-wheel-level]::after {content:attr(data-wheel-level);font:700 11px/1 
   #micPanel #micManual:has(#voiceGate[hidden]) .mic-toggle {font-size:13px}
 }
 @media (min-width:511px) and (max-height:800px) {
-  #dialog:has(#micPanel) {padding-block:14px}
+  #dialog:has(#micPanel) {padding-block:14px;max-height:calc(100dvh - 24px)}
   #dialog:has(#micPanel) header {margin-bottom:10px}
   #micPanel .mic-calibration {margin:10px 0 8px}
   #micPanel .mic-result {margin-bottom:9px}
   #micPanel #pttOptions {margin-top:7px}
   #micPanel .mic-levels {margin:6px 0 0}
+  #micPanel .mic-filters {padding-block:6px;gap:6px}
+  #micPanel .output-levels {margin:8px 0}
+  #micPanel footer {padding-top:8px}
 }
 @media (max-width:510px) {
   #micPanel .audio-devices {display:grid;grid-template-columns:minmax(0,1fr);gap:7px}
@@ -72,7 +86,7 @@ button[data-wheel-level]::after {content:attr(data-wheel-level);font:700 11px/1 
   #dialog:has(#micPanel) header {margin-bottom:10px}
   #micPanel .mic-calibration {margin:10px 0 8px}
   #micPanel .mic-result {margin-bottom:9px}
-  .mic-levels,.mic-filters,.output-levels {grid-template-columns:minmax(0,1fr);gap:8px}
+  .mic-levels,.output-levels {grid-template-columns:minmax(0,1fr);gap:8px}
   #micPanel .mic-monitor {gap:8px}
   #micPanel #micTest {padding:0 8px;min-width:0}
   #micPanel .mic-readout div {align-items:end}

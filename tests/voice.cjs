@@ -394,7 +394,7 @@ async function checkMicSetup(page) {
   await page.fill('#micThreshold','-30')
   assert.equal(await page.locator('#micGate').evaluate(el=>el.style.left),'70%')
   await page.fill('#micGain','50')
-  await page.uncheck('#micEcho')
+  assert.equal(await page.locator('#micEcho,#micMouse').count(),0)
   await page.uncheck('#micNoise')
   await page.check('#micAgc')
   await page.click('[data-mode=ptt]')
@@ -411,7 +411,6 @@ async function checkMicSetup(page) {
   assert.equal(await page.inputValue('#micOutput'),'phones')
   assert.equal(await page.inputValue('#micThreshold'),'-30')
   assert.equal(await page.inputValue('#micGain'),'50')
-  assert.equal(await page.isChecked('#micEcho'),false)
   assert.equal(await page.isChecked('#micNoise'),false)
   assert.equal(await page.isChecked('#micAgc'),true)
   assert.equal(await page.innerText('#micKey'),'F9')
@@ -502,6 +501,10 @@ async function checkTransmission(sender,receiver) {
   await sender.evaluate(()=>{ window.oldMic = window.mic })
   await sender.check('#micNoise')
   await sender.waitForFunction(()=>window.oldMic.readyState === 'ended' && window.mic.readyState === 'live')
+  assert.deepEqual(await sender.evaluate(()=>{
+    const c=window.constraints
+    return [c.echoCancellation,c.noiseSuppression,c.autoGainControl]
+  }),[true,true,true])
   await audible(receiver,'Смена обработки микрофона во время звонка')
   await quietCall(sender,receiver)
   await audible(receiver,'Голос после щелчков и шелеста')

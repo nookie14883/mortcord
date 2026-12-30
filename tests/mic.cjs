@@ -81,33 +81,58 @@ async function checkMeter(browser) {
     assert.equal(await page.evaluate(()=>voice.mic.settings.tone),tone)
     assert.ok(await page.getAttribute('#micTone','title'))
   }
-  assert.equal(await page.locator('#micNeural').count(),0)
-  assert.ok(await page.getByRole('switch',{name:'Подавление шума',exact:true}).isChecked())
-  assert.match(await page.textContent('#noiseHint'),/Нейросеть на ПК.*клики.*клавиш.*стук/)
-  const clicks=page.getByRole('switch',{name:'Клики мыши',exact:true})
-  assert.ok(await clicks.isVisible() && !await clicks.isChecked())
-  await click('#micMouse')
-  assert.equal(await page.evaluate(()=>voice.mic.settings.mouse),true)
+  assert.equal(await page.locator('#micNeural,#micMouse,#micEcho').count(),0)
+  assert.equal(await page.locator('.mic-filters [role=switch]').count(),1)
+  assert.ok(await page.getByRole('switch',{name:'Шумоподавление',exact:true}).isChecked())
+  assert.match(await page.textContent('#noiseHint'),/Эхо.*клавиатура.*мыши/)
+  const details=page.getByRole('button',{name:'Параметры шумоподавления'})
+  assert.ok(await details.isVisible() && await page.isHidden('#noiseDetails'))
+  await details.focus()
+  await page.keyboard.press('Enter')
+  assert.equal(await details.getAttribute('aria-expanded'),'true')
+  assert.ok(await page.isVisible('#noiseAccess'))
+  assert.ok(!await page.evaluate(()=>voice.mic.settings.mouseAccess))
+  assert.ok(await fits(),'Раскрытые параметры не помещаются на экране 1280 × 720')
+  await page.keyboard.press('Tab')
+  assert.equal(await page.evaluate(()=>document.activeElement.id),'micNoise')
+  await page.keyboard.press('Tab')
+  assert.equal(await page.evaluate(()=>document.activeElement.id),'noiseAccess')
+  await page.keyboard.press('Enter')
+  assert.ok(await page.isHidden('#noiseDetails'))
+  assert.ok(await page.evaluate(()=>voice.mic.settings.mouseAccess))
+  assert.match(await page.textContent('#noiseHint'),/во всех окнах/)
   await click('#micNoise')
-  assert.ok(await page.isHidden('#micMouse'))
   assert.equal(await page.evaluate(()=>voice.mic.settings.noise),false)
+  await click('#noiseInfo')
+  assert.equal(await page.textContent('#noiseAccess'),'Отозвать')
+  await click('#noiseAccess')
+  assert.ok(!await page.evaluate(()=>voice.mic.settings.mouseAccess))
+  assert.equal(await page.evaluate(()=>document.activeElement.id),'micNoise')
   await page.selectOption('#micTone','lower')
   assert.equal(await page.evaluate(()=>voice.mic.settings.tone),'lower')
-  await click('#micNoise')
+  await click('label[for=micNoise]')
   assert.ok(await page.evaluate(()=>voice.mic.settings.noise))
+  assert.ok(!await page.evaluate(()=>voice.mic.settings.mouseAccess))
+  await click('#noiseInfo')
+  await click('#noiseAccess')
   await click('#micNoise')
   await click('#micReset')
   assert.ok(await page.isChecked('#micNoise'))
-  assert.ok(!await clicks.isChecked())
+  assert.ok(!await page.evaluate(()=>voice.mic.settings.mouseAccess))
+  await click('#noiseInfo')
   await page.evaluate(()=>{voice.mic.krisp=true;navigator.mediaDevices.dispatchEvent(new Event('devicechange'))})
   await page.waitForSelector('#micKrisp')
-  for(const id of ['#micNoise','#micMouse','#micAgc']) assert.ok(await page.isHidden(id))
+  for(const id of ['#micNoise','#noiseInfo','#noiseAccess','#micAgc']) assert.ok(await page.isHidden(id))
   await page.evaluate(()=>{voice.mic.krisp=false;navigator.mediaDevices.dispatchEvent(new Event('devicechange'))})
-  await page.waitForSelector('#micMouse')
+  await page.waitForSelector('#noiseInfo')
+  assert.ok(await page.isHidden('#noiseDetails'))
   assert.equal(await page.evaluate(()=>'neural' in voice.mic.settings),false)
   assert.equal(await page.inputValue('#micTone'),'natural')
   await click('[data-mode=ptt]')
   assert.ok(await fits(),'Настройки рации не помещаются на экране 1280 × 720')
+  await click('#noiseInfo')
+  assert.ok(await fits(),'Доступ к нажатиям не помещается при включённой рации')
+  await click('#noiseInfo')
   await page.evaluate(()=>{voice.mic.canReplay=true;voice.mic.testReport={text:'Громкость в норме.'};ui.sync()})
   assert.ok(await page.isVisible('#micReplay'))
   assert.ok(await fits(),'Кнопка повтора не помещается на экране 1280 × 720')
@@ -213,7 +238,7 @@ async function checkMeter(browser) {
   assert.equal(await page.locator('#micMeter.sending').count(),0)
   assert.deepEqual(await measure(),idle)
   await page.evaluate(()=>{document.querySelector('#micTest').click();window.db=-27})
-  for (const id of ['#micNoise','#micTone']) assert.ok(await page.isDisabled(id))
+  for (const id of ['#micNoise','#noiseInfo','#micTone']) assert.ok(await page.isDisabled(id))
   await page.evaluate(()=>{voice.mic.switching=true;ui.sync()})
   assert.ok(await page.isEnabled('#micTest'),'Во время подключения должна работать отмена пробы')
   await page.evaluate(()=>{voice.mic.switching=false;ui.sync()})
@@ -264,6 +289,24 @@ async function checkMeter(browser) {
   assert.equal(await page.evaluate(()=>transmissions),0,'Меню не должно включать рацию')
   await page.keyboard.press('F10')
   assert.equal(await page.evaluate(()=>transmissions),1)
+  await page.keyboard.up('F10')
+  // Смена выхода может завершиться уже после закрытия панели.
+  await page.evaluate(()=>{
+    voice.mic.outputId='headset'
+    voice.mic.setOutput=()=>new Promise(resolve=>{window.finishOutput=resolve})
+    voice.mic.settings.mouseAccess=true
+    ui.show()
+    document.querySelector('#noiseInfo').click()
+    document.querySelector('#micReset').click()
+  })
+  assert.ok(await page.isHidden('#noiseDetails'))
+  await page.evaluate(()=>{
+    const dialog=document.querySelector('dialog')
+    dialog.close()
+    dialog.replaceChildren()
+    finishOutput()
+  })
+  assert.equal(await page.evaluate(()=>voice.mic.settings.mouseAccess),false)
   await page.close()
 }
 
@@ -844,6 +887,7 @@ async function checkInputClipping(browser) {
 async function checkAssist(browser) {
   const page=await fixture(browser,'<button>Test</button>')
   await page.click('button')
+  await page.exposeFunction('clickHere',()=>page.mouse.click(15,15))
   await page.evaluate(async()=>{
     const check=(v,msg)=>{if(!v) throw Error(msg)}
     const wait=async predicate=>{
@@ -891,6 +935,17 @@ async function checkAssist(browser) {
     }
     const url=URL.createObjectURL(await (await fetch('/mic.js')).blob())
     const {createMic}=await import(url)
+    for(const [saved,noise,access] of [
+      [{noise:false,echo:true,mouse:true},false,true],
+      [{noise:true,echo:false,mouse:false},true,false],
+      [{mouse:'true'},true,false],
+      [{mouse:true,mouseAccess:false},true,false],
+    ]) {
+      localStorage.setItem('prior.mic',JSON.stringify(saved))
+      const prefs=createMic('prior.',()=>false,()=>{}).mic.settings
+      check(prefs.noise===noise && prefs.mouseAccess===access,'Перенос настроек')
+      check(!('echo' in prefs) && !('mouse' in prefs),'Независимые фильтры прежней версии')
+    }
     const ctl=createMic('hint-test',()=>false,err=>{throw Error(err)})
     const {mic}=ctl
     await mic.devices()
@@ -898,9 +953,18 @@ async function checkAssist(browser) {
     await ctl.start()
     ctl.allow(true)
     await wait(()=>ctl.ready)
-    check(config.neural && !config.mouse && options.noiseSuppression && !requests.length,'Нужно явное согласие')
-    await mic.configure({mouse:true})
+    check(config.neural && config.mouse && !config.mouseAccess && options.noiseSuppression &&
+      options.echoCancellation && !requests.length,'Шумоподавление без глобальных событий')
+    window.dispatchEvent(new MouseEvent('mousedown'))
+    check(!pulses.length,'Искусственное нажатие')
+    await clickHere()
+    check(pulses.length===2 && !requests.length && pulses.every(p=>Object.keys(p).sort().join()==='epoch,pulse'),
+      'Локальный щелчок должен передавать только время и номер сеанса')
+    pulses.length=0
+    await mic.configure({mouseAccess:true})
     await wait(arm)
+    await clickHere()
+    check(!pulses.length && config.mouseAccess,'Двойная метка внутри приложения')
     const command=requests.at(-1)
     await wait(()=>requests.filter(s=>s===command).length>=2)
     const prefix='mouse:pulse:'+command.slice('mouse:on:'.length)+':'
@@ -930,15 +994,15 @@ async function checkAssist(browser) {
     await mic.test(false)
     await wait(arm)
     await mic.configure({deviceId:'virtual'})
-    check(mic.krisp && !options.noiseSuppression && !options.autoGainControl &&
+    check(mic.krisp && !options.noiseSuppression && !options.echoCancellation && !options.autoGainControl &&
       !config.noise && !config.neural && !config.mouse && !arm(),'Двойная обработка Krisp')
-    check(mic.settings.noise && mic.settings.mouse && mic.settings.agc,'Затёрты настройки обычного микрофона')
+    check(mic.settings.noise && mic.settings.mouseAccess && mic.settings.agc,'Затёрты настройки обычного микрофона')
     await mic.configure({deviceId:''})
-    check(mic.krisp && grants.length===1 && !grants[0].noiseSuppression &&
+    check(mic.krisp && grants.length===1 && !grants[0].noiseSuppression && !grants[0].echoCancellation &&
       !grants[0].autoGainControl && !config.neural && !arm(),'Krisp по умолчанию')
     await mic.configure({deviceId:'usb'})
     await wait(arm)
-    check(!mic.krisp && options.noiseSuppression && options.autoGainControl &&
+    check(!mic.krisp && options.noiseSuppression && options.echoCancellation && options.autoGainControl &&
       config.neural && config.mouse,'Не восстановился локальный фильтр')
     await mic.configure({mode:'ptt'})
     check(!config.enabled && !arm(),'Рация закрыта')
@@ -949,17 +1013,32 @@ async function checkAssist(browser) {
     await mic.configure({mode:'voice'})
     await wait(arm)
     await mic.configure({noise:false})
-    check(!config.mouse && !arm(),'Шумоподавление отключено')
+    await clickHere()
+    check(!config.mouse && !config.mouseAccess && !config.neural && !config.noise && !arm() &&
+      !options.noiseSuppression && !options.echoCancellation && pulses.length===1,'Шумоподавление отключено')
     await mic.configure({noise:true})
     await wait(arm)
-    await mic.configure({mouse:false})
-    check(!arm() && !config.mouse,'Режим выключен')
-    await mic.configure({mouse:true})
+    const device=raw
+    await mic.configure({mouseAccess:false})
+    check(!arm() && config.mouse && !config.mouseAccess && device===raw,'Отзыв доступа без перезапуска')
+    await clickHere()
+    check(pulses.length===3,'Локальные нажатия после отзыва доступа')
+    ctl.allow(false)
+    await clickHere()
+    check(pulses.length===3,'Щелчок при выключенном микрофоне')
+    ctl.allow(true)
+    await mic.test(true)
+    await clickHere()
+    check(pulses.length===3,'Щелчок во время пробы')
+    await mic.test(false)
+    await mic.configure({mouseAccess:true})
     await wait(arm)
     ctl.stop()
     check(!arm() && raw.readyState==='ended','Выход из звонка')
     const count=requests.length
     await ctl.listen()
+    await clickHere()
+    check(pulses.length===3,'Щелчок в режиме слушателя')
     check(!arm() && requests.length===count,'Вход слушателем')
     ctl.stop()
     osc.stop()

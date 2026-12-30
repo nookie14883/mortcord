@@ -364,9 +364,20 @@ export function audioControls(voice,dialog,modal,notify) {
   function drawFilters() {
     const external=!!mic.krisp
     byId('micKrisp').hidden=!external
-    byId('micNoise').closest('label').hidden=external
+    byId('micSuppression').hidden=external
     byId('micAgc').closest('label').hidden=external
-    byId('micMouse').closest('label').hidden=!native || external || !mic.settings.noise
+    const info=byId('noiseInfo'), access=byId('noiseAccess')
+    const granted=!!mic.settings.mouseAccess
+    info.hidden=!native || external || (!mic.settings.noise && !granted)
+    if(info.hidden) noiseDetails(false)
+    byId('noiseHint').textContent=granted && native && mic.settings.noise ?
+      'Эхо, фон и щелчки во всех окнах' : 'Эхо, фон, клавиатура и щелчки мыши'
+    access.textContent=granted?'Отозвать':'Разрешить'
+    access.setAttribute('aria-label',access.textContent+' доступ к нажатиям мыши во всех окнах')
+  }
+  function noiseDetails(open) {
+    byId('noiseInfo').setAttribute('aria-expanded',String(open))
+    byId('noiseDetails').hidden=!open
   }
   function draw() {
     const el=panel()
@@ -377,7 +388,7 @@ export function audioControls(voice,dialog,modal,notify) {
     byId('voiceGate').hidden=s.mode!=='voice' || !!s.calibrate
     byId('pttOptions').hidden=s.mode!=='ptt'
     drawKey()
-    for(const id of ['Noise','Mouse','Agc','Echo','Global','Calibrate']) byId('mic'+id).checked=!!s[id.toLowerCase()]
+    for(const id of ['Noise','Agc','Global','Calibrate']) byId('mic'+id).checked=!!s[id.toLowerCase()]
     drawFilters()
     const tone=byId('micTone')
     tone.value=s.tone
@@ -547,16 +558,19 @@ export function audioControls(voice,dialog,modal,notify) {
         ${toggle('Agc','Автогромкость устройства')}
       </div>
       <div class="mic-filters">
-        <label class="mic-toggle mic-noise">
-          <span>Подавление шума<small id="noiseHint">Нейросеть на ПК<span> · клики, клавиши, стук</span></small></span>
-          <input id="micNoise" type="checkbox" role="switch" aria-label="Подавление шума" aria-describedby="noiseHint">
-        </label>
-        <label class="mic-toggle mic-mouse" hidden title="При включённом микрофоне в звонке Mortcord учитывает нажатия и отпускания мыши во всех окнах. Без координат и истории.">
-          <span>Клики мыши<small id="mouseHint">В звонке, во всех окнах</small></span>
-          <input id="micMouse" type="checkbox" role="switch" aria-label="Клики мыши" aria-describedby="mouseHint">
-        </label>
-        <div id="micKrisp" hidden>Krisp Microphone<small>Настройте подавление шума в приложении Krisp</small></div>
-        ${toggle('Echo','Подавление эха')}
+        <div id="micSuppression">
+          <div class="mic-toggle mic-noise">
+            <label for="micNoise">Шумоподавление<small id="noiseHint"></small></label>
+            <button id="noiseInfo" type="button" aria-controls="noiseDetails" aria-expanded="false"
+              aria-label="Параметры шумоподавления" title="Распознавание щелчков в других окнах" hidden>${icon('down',17)}</button>
+            <input id="micNoise" type="checkbox" role="switch" aria-label="Шумоподавление" aria-describedby="noiseHint">
+          </div>
+          <div id="noiseDetails" hidden>
+            <small id="accessHint">Учёт нажатий мыши во всех окнах во время звонка. Только с активным микрофоном, без координат и истории.</small>
+            <button type="button" id="noiseAccess" aria-describedby="accessHint"></button>
+          </div>
+        </div>
+        <div id="micKrisp" hidden>Krisp Microphone<small>Настройте шумоподавление в приложении Krisp</small></div>
         <label class="mic-tone">Звучание
           <select id="micTone">
             <option value="natural" title="Сохраняет высоту и тембр голоса">Естественный</option>
@@ -591,6 +605,14 @@ export function audioControls(voice,dialog,modal,notify) {
         return
       }
       if(button.dataset.mode) await apply({mode:button.dataset.mode})
+      if(button.id==='noiseInfo') noiseDetails(byId('noiseDetails').hidden)
+      if(button.id==='noiseAccess' && native && !mic.krisp && !byId('noiseDetails').hidden) {
+        await apply({mouseAccess:!mic.settings.mouseAccess})
+        if(el.isConnected && dialog.open) {
+          noiseDetails(false)
+          byId(byId('noiseInfo').hidden?'micNoise':'noiseInfo').focus({preventScroll:true})
+        }
+      }
       if(button.id==='cuePreview') await listen()
       if(button.id==='micFix') {
         const fix=mic.testReport
@@ -599,12 +621,13 @@ export function audioControls(voice,dialog,modal,notify) {
       }
       if(button.id==='micReset') {
         stopCue()
+        noiseDetails(false)
         voice.setBalance?.(true)
         voice.setVolume(0,100,true)
         voice.sounds.setVolume()
         if(mic.outputId) await outputDevice('')
-        await apply({mode:'voice',gain:100,threshold:-45,key:'F8',noise:true,mouse:false,tone:'natural',
-          echo:true,agc:false,calibrate:false,deviceId:'',global:false})
+        await apply({mode:'voice',gain:100,threshold:-45,key:'F8',noise:true,mouseAccess:false,tone:'natural',
+          agc:false,calibrate:false,deviceId:'',global:false})
       }
       if(button.id==='micTest' || button.id==='micReplay') {
         if(testBlocked()) return
@@ -644,6 +667,7 @@ export function audioControls(voice,dialog,modal,notify) {
         draw()
         return
       }
+      if(t.id==='micNoise') noiseDetails(false)
       const name=t.id.slice(3).toLowerCase()
       const key=name==='device'?'deviceId':name
       apply({[key]:t.type==='checkbox'?t.checked:t.type==='range'?Number(t.value):t.value})

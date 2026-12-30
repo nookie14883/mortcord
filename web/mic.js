@@ -2920,7 +2920,9 @@ if (typeof registerProcessor === 'function') {
         // The native hotkey reports regularly. Expire it on the audio thread
         // as well, even if the hidden window has stopped running JS timers.
         this.expires = data.native ? currentTime + 0.65 : Infinity;
-        if (data.reset || !data.mouse || !data.enabled) this.filter.mouseUntil = -Infinity;
+        if (data.reset || !data.mouse || !data.enabled || data.mouseAccess !== this.params?.mouseAccess) {
+          this.filter.mouseUntil = -Infinity;
+        }
         this.params = data;
       };
       this.port.onmessage = ({data}) => {
@@ -3601,7 +3603,7 @@ if (typeof registerProcessor === 'function') {
         if (this.energy / this.count >= SPEECH_POWER) this.speakingUntil = currentTime + 0.18;
         this.count = this.energy = 0;
         const status = {epoch:p.epoch, level, open, speaking:open && currentTime < this.speakingUntil};
-        if (p.mouse) status.audioTime = currentTime;
+        if (p.mouseAccess) status.audioTime = currentTime;
         if (p.calibrate && currentTime >= this.nextReport) {
           this.nextReport = currentTime + .4;
           status.calibration = {threshold:Math.round(threshold), gain:Math.round(this.gainDb)};
@@ -3641,20 +3643,21 @@ export function checkLevel(clip, rate, hot, settings) {
 }
 
 const defaults = {
-  mode:'voice', threshold:-45, gain:100, noise:true, echo:true, agc:false,
-  tone:'natural', mouse:false,
+  mode:'voice', threshold:-45, gain:100, noise:true, agc:false,
+  tone:'natural', mouseAccess:false,
   deviceId:'', key:'F8', global:false, calibrate:false,
 };
-const hardware = ['deviceId','noise','echo','agc'];
+const hardware = ['deviceId','noise','agc'];
 const outputError = 'Устройство вывода недоступно. Выберите наушники или динамики в настройках звука.';
 const agc = s => !s.calibrate && s.agc;
 // An external Krisp endpoint has its own noise filter. Its processing
 // switch lives in Krisp and cannot be inferred from the device name.
 const krispMic = label => /\bkrisp\b/i.test(label) && !/speaker|headphone|динамик|наушник/i.test(label);
-const inputOptions = (s, external) => ({
-  channelCount:1, echoCancellation:s.echo, noiseSuppression:s.noise && !external,
-  autoGainControl:agc(s) && !external,
-});
+function inputOptions(s, external) {
+  const filter = s.noise && !external;
+  return {channelCount:1, echoCancellation:filter, noiseSuppression:filter,
+    autoGainControl:agc(s) && !external};
+}
 let mouseSerial = 0;
 const changed = (a,b) => hardware.some(key => key === 'agc' ? agc(a) !== agc(b) : a[key] !== b[key]);
 const stopTracks = stream => stream?.getTracks().forEach(track => {
@@ -3679,7 +3682,7 @@ function normalize(current, patch) {
   for (const [k,min,max] of [['threshold',-70,-15], ['gain',0,200]]) {
     if (Number.isFinite(patch?.[k])) next[k] = Math.min(max, Math.max(min, Math.round(patch[k])));
   }
-  for (const k of ['noise','echo','agc','global','calibrate','mouse']) {
+  for (const k of ['noise','agc','global','calibrate','mouseAccess']) {
     if (typeof patch?.[k] === 'boolean') next[k] = patch[k];
   }
   if (typeof patch?.deviceId === 'string' && patch.deviceId.length <= 512) next.deviceId = patch.deviceId;
@@ -3694,6 +3697,9 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
   const storageKey = prefix + 'mic';
   let saved;
   try { saved = JSON.parse(localStorage.getItem(storageKey)); } catch {}
+  // До 0.75 mouse означал явное разрешение на опрос во всех окнах.
+  // Включённое по умолчанию шумоподавление такого разрешения не даёт.
+  if (saved?.mouse === true && saved.mouseAccess === undefined) saved.mouseAccess = true;
   let settings = normalize(defaults, saved);
   const canRoute = typeof window.AudioContext?.prototype.setSinkId === 'function';
   const validOutput = id => typeof id === 'string' && id.length <= 512 && !/[\0\r\n]/.test(id);
@@ -3748,14 +3754,33 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
 
   // No device identifiers, positions or individual button values cross
   // this bridge. Discard queued events from a previous input or call.
+  function sendPulse(c, age) {
+    if (!Number.isFinite(age) || age < 0 || age > 120 || c.context.state !== 'running') return;
+    c.node.port.postMessage({epoch:c.epoch,pulse:c.context.currentTime-age/1000});
+  }
+
+  // Без доступа к другим окнам достаточно событий самого клиента.
+  function localPulse(event) {
+    const c = active;
+    if (!c?.localClicks || !event.isTrusted || document.hidden || event.sourceCapabilities?.firesTouchEvents) return;
+    sendPulse(c, performance.now()-event.timeStamp);
+  }
+
+  function listenHere(c, enabled) {
+    if (!!c.localClicks === enabled) return;
+    c.localClicks = enabled;
+    for (const event of ['mousedown','mouseup']) {
+      if (enabled) window.addEventListener(event,localPulse,true);
+      else window.removeEventListener(event,localPulse,true);
+    }
+  }
+
   function pulse({data}) {
     const c = active;
     if (!c?.mouseSession || typeof data !== 'string' || !data.startsWith('mouse:pulse:')) return;
     const match = /^mouse:pulse:(\d{1,10}):(\d{13})$/.exec(data);
-    if (!match || Number(match[1]) !== c.mouseSession || c.context.state !== 'running') return;
-    const age = Date.now()-Number(match[2]);
-    if (age<0 || age>120) return;
-    c.node.port.postMessage({epoch:c.epoch,pulse:c.context.currentTime-age/1000});
+    if (!match || Number(match[1]) !== c.mouseSession) return;
+    sendPulse(c, Date.now()-Number(match[2]));
   }
 
   function disarm(c) {
@@ -3792,8 +3817,10 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
       && (testing ? c.phase === 'recording' : allowed && (settings.mode !== 'ptt' || held));
     const enabled = track.enabled && !track.muted;
     const noise = settings.noise && !c.krisp;
-    c.mouse = !!(host && settings.mouse && enabled && noise && !testing);
-    if (reset || !c.mouse) disarm(c);
+    const clicks = enabled && noise && !testing;
+    c.globalClicks = !!(host && settings.mouseAccess && clicks);
+    if (reset || !c.globalClicks) disarm(c);
+    listenHere(c,clicks && !c.globalClicks);
     if (reset) {
       level = -100;
       c.calibration = null;
@@ -3810,7 +3837,7 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
       enabled, reset, epoch:c.epoch, testing, clip, compare:!!(clip && c.keep), automatic:settings.mode === 'voice',
       native:held && settings.global && !document.hasFocus(),
       gain, gainDb:20 * Math.log10(gain || 1), threshold:settings.threshold,
-      noise, neural:noise, mouse:c.mouse,
+      noise, neural:noise, mouse:clicks, mouseAccess:c.globalClicks,
       tone:settings.tone, calibrate:settings.calibrate,
     }, clip ? [clip.buffer] : []);
   }
@@ -3852,6 +3879,7 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
     speech(false);
     if (!c) return mixer?.close();
     disarm(c);
+    listenHere(c,false);
     if (c.switching) window.chrome?.webview?.postMessage('access:cancel:mic');
     clearPreview(c);
     stopSilence(c);
@@ -4034,7 +4062,7 @@ export function createMic(prefix, busy, onFailure, onSpeech = () => {}, onMissin
       if (active !== c || c.epoch !== data.epoch) return;
       if (data.expired) return press(false);
       if (data.clip) return playTest(c, data);
-      if (c.mouse && Number.isFinite(data.level)) renewMouse(c,data.audioTime);
+      if (c.globalClicks && Number.isFinite(data.level)) renewMouse(c,data.audioTime);
       if (!c.flowing && !c.phase && Number.isFinite(data.level)) {
         c.flowing = true;
         onInput();

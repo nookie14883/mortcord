@@ -53,6 +53,12 @@ function pulseLifecycle(){
     return mic.filter.neural.desk.assisted
   }
   assert.ok(advance(1.01) && !advance(1.2),'Просроченная метка в аудиопотоке')
+  for(const mouseAccess of [true,false]){
+    send({epoch:6,pulse:1.2})
+    assert.ok(mic.filter.mouseUntil>1.2)
+    send({...config,reset:false,mouseAccess})
+    assert.equal(mic.filter.mouseUntil,-Infinity,'Смена источника не должна сохранять старую метку')
+  }
   for(const change of [{enabled:false},{mouse:false},{testing:true}]){
     send({...config,...change})
     send({epoch:6,pulse:1.2})
