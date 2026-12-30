@@ -134,9 +134,9 @@ for(const keys of [true,false]){
   assert.equal(part.length,48)
   assert.ok(sum('active')>4900)
   console.log(keys?'Печать':'Мышь',sum('gaps'),'из',sum('active'),'провалов, подряд до',20*longest,'мс',
-    'остаток помех',mean('leak').toFixed(2),'дБ')
+    'ниже 65% уровня',sum('missing'),'остаток помех',mean('leak').toFixed(2),'дБ')
   assert.ok(sum('gaps')<(keys?245:67) && longest<=(keys?5:2),'Провалы речи')
-  assert.ok(sum('missing')<(keys?530:220),'Частые перепады уровня')
+  assert.ok(sum('missing')<(keys?470:180),'Частые перепады уровня')
   assert.ok(mean('leak')<(keys?-10.35:-5.87),'Избыточный шум')
   assert.ok(mean('err')<(keys?-5.2:-8),'Искажения речи')
 }

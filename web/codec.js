@@ -338,7 +338,12 @@ export function decodeVoice(context, onError, onPlayed) {
       const offset = start - block.nominal;
       const pressure = (pending.length > 0 || start > now + .080) && offset > .260;
       let drift = block.target - offset;
-      if (!pending.length && start < now + .055 && offset > .210) drift = Math.max(0, drift);
+      if (!pending.length && start < now + .055 && offset > .175) {
+        // Rebuild a small scheduling margin on a rising path. Leave room
+        // for a returning batch under the 260 ms queue limit.
+        const refill = offset < .235 && start < now + .020;
+        drift = Math.max(refill ? .016 : 0, drift);
+      }
       const buffer = playoutBuffer(context, scratch, drift, missed, pressure);
       const source = context.createBufferSource();
       source.buffer = buffer;
@@ -370,12 +375,19 @@ export function decodeVoice(context, onError, onPlayed) {
     finally { data.close(); }
   }
 
+  // A returning batch can be a few milliseconds early. Let the transport
+  // retry inside its existing reorder window, without extending either queue.
+  function retryMs() {
+    const ahead = Math.max(0, end - context.currentTime) + pending.length * .1;
+    if (ahead > .26) return Math.max(8, Math.ceil((ahead - .26) * 1000));
+    return pending.length + playing.size >= 4 || pending.length >= 3 ? 8 : 0;
+  }
+
   function push(bytes, seq) {
     if (closed || !(bytes instanceof Uint8Array) || bytes.length < HEADER + COUNT * 2
       || bytes.length > MAX_BYTES || bytes[0] !== 1) return false;
     // Bound both the decoder queue and audio scheduled ahead of playback.
-    if (pending.length + playing.size >= 4 || pending.length >= 3
-      || Math.max(0, end - context.currentTime) + pending.length * 0.1 > 0.26) return false;
+    if (retryMs()) return false;
     const frames = [];
     let offset = HEADER;
     for (let i = 1; i <= COUNT; i++) {
@@ -407,12 +419,14 @@ export function decodeVoice(context, onError, onPlayed) {
     // quickly once the path settles. Never carry audio across a reset.
     const late = now - nominal;
     if (late >= jitter * .9) {
-      holdUntil = now + (late > .18 ? 2.45 : 1.5);
+      // Mid-sized stalls often recur a few seconds apart. Keep their peak
+      // longer than ordinary jitter, but drain a very deep queue sooner.
+      holdUntil = now + (late > .18 ? 2.55 : late >= .065 ? 2.9 : 1.5);
       extended = false;
     } else if (!resume && !extended) {
       // Extend once per peak. A series of short phrases must not keep
       // renewing a large reserve after the connection has recovered.
-      holdUntil = now + 1.5;
+      holdUntil = Math.max(holdUntil, now + 1.5);
       extended = true;
     }
     // Leave 18 ms below the 260 ms queue guard for drift correction
@@ -446,5 +460,5 @@ export function decodeVoice(context, onError, onPlayed) {
       return true;
     } catch { fail(); return false; }
   }
-  return {node, push, reset, close};
+  return {node, push, retryMs, reset, close};
 }

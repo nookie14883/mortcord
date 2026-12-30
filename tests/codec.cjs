@@ -168,7 +168,8 @@ async function exercise() {
       let delay = 0
       if (unstable==='late') delay = i>=19 ? 348 : 0
       else if (unstable && unstable!=='refill' && i>=16 && i<88) {
-        if (unstable==='spikes') delay = i%18===0 ? 162 : 0
+        if (unstable==='sparse') delay = i%34===16 && i<80 ? 152 : Math.round(7*(1+Math.sin(.937*i)))
+        else if (unstable==='spikes') delay = i%18===0 ? 162 : 0
         else if (unstable==='bursts') delay = i%25===0 ? 212 : 0
         else if (unstable==='heavy') delay = i%21===19 ? 246 : i%7===2 ? 187 : Math.round(15*(1+Math.sin(.27*i)))
         else if (unstable==='rise') delay = i>=26 && i<70 ? 285 : 0
@@ -300,11 +301,13 @@ async function exercise() {
     try {
       const accepted = packets.slice(0,12).filter((bytes,i)=>player.push(bytes,i+1))
       check(accepted.length===3,'Неограниченная очередь декодера')
+      check(player.retryMs()>0 && player.retryMs()<=55,'Пауза на заполненной очереди')
       await ready
       if (error) throw error
       check(writes.size===1,'Пакеты одного декодера должны использовать общий рабочий буфер')
       check(end<=.36 && !player.push(packets[12],13),'Накопилось больше 360 мс звука')
       player.reset()
+      check(player.retryMs()===0,'После сброса не должно быть ожидания')
       const raw = (await ctx.startRendering()).getChannelData(0)
       check(raw.every(x=>x===0),'После сброса остался звук из очереди')
     } finally { AudioData.prototype.copyTo=copy; player.close() }
@@ -327,6 +330,9 @@ async function exercise() {
       check(spikes.firstMs<=55 && spikes.peakMs<=190 && spikes.lastMs<=85,
         'Медленное восстановление после скачков '+JSON.stringify(spikes))
     }
+    const sparse = await render(rate,packets,'sparse')
+    check(sparse.gaps===1 && sparse.gapMs<=130 && sparse.peakMs<=190 && sparse.lastMs<=85,
+      'Повторный провал через 3,4 с '+JSON.stringify(sparse))
     const bursts = await render(rate,packets,'bursts')
     check(bursts.gapMs<=200 && bursts.peakMs<=240 && bursts.lastMs<=100 && bursts.step<.06,
       'Повторные задержки более 200 мс '+JSON.stringify(bursts))

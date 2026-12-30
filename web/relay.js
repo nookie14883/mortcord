@@ -73,14 +73,22 @@ function drain(route, pending) {
       route.timer = setTimeout(() => drain(route,pending), Math.ceil(wait));
       break;
     }
-    route.queue.delete(seq);
-    route.lastRequest = item.request;
-    // An earlier response may just have filled the gap before the pair.
-    // Decide here so its second block cannot overtake the first one.
-    if (item.previous && seq === route.last + 2) {
-      route.last = seq - 1;
-      route.decoder.push(item.previous, route.last);
+    // If a batch fills the playback queue, keep its next block here for
+    // the remainder of the same 55 ms. A repair pair can straddle this
+    // wait. Advance one sequence at a time so neither half plays twice.
+    if (wait > 0 && route.queue.size <= 3) {
+      const retry = route.decoder.retryMs();
+      if (retry) {
+        route.timer = setTimeout(() => drain(route,pending), Math.min(retry,Math.ceil(wait)));
+        break;
+      }
     }
+    route.lastRequest = item.request;
+    if (item.previous && seq === route.last + 2) {
+      route.decoder.push(item.previous, ++route.last);
+      continue;
+    }
+    route.queue.delete(seq);
     route.last = seq;
     route.decoder.push(item.bytes, seq);
   }

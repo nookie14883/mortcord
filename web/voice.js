@@ -121,26 +121,54 @@ export function playoutLoss(peer, discarded, total, networkLoss) {
   return Math.min(100, networkLoss + 100 * missed / total);
 }
 
-// Raise the floor quickly, but only go past 100 ms if the previous reserve
-// still left a gap. High round trip time alone is not a reason to wait.
-export function tuneBuffer(peer,receiver,jitter,loss,concealed=0,gapMs=0) {
-  const current = receiver.jitterBufferTarget || 0;
+// A burst can be over before the next poll. Retain the playout delay
+// before the underrun, plus the speech NetEq had to replace and a small
+// margin. Use the network-only minimum to recognise a repeat that was
+// covered by our reserve, without feeding our own target back into it.
+function burstReserve(row, prev, gapMs) {
+  const count = row.emitted - prev?.emitted;
+  const delay = 1000 * (row.delay - prev?.delay) / count;
+  if (!(count > 0 && delay >= 0 && delay <= 1000 && row.timestamp > prev.timestamp)) return 0;
+  row.buffer = delay;
+  const floor = 1000 * (row.minimum - prev.minimum) / count;
+  if (floor >= 0 && floor <= 1000) row.floor = floor;
+  const recent = row.timestamp < prev.until;
+  if (gapMs >= 18 || (recent && gapMs >= 8)) {
+    const needed = Math.min(delay, prev.buffer ?? delay) + gapMs + 16;
+    row.reserve = Math.max(recent ? prev.reserve : 0, Math.min(140, 10 * Math.ceil(needed / 10)));
+    row.until = row.timestamp + (recent ? 9300 : 6800);
+  } else if (recent) {
+    row.reserve = prev.reserve;
+    row.until = floor >= 55 && row.floor - prev.floor >= 25
+      ? Math.max(prev.until, row.timestamp + 7300) : prev.until;
+  }
+  return row.reserve || 0;
+}
+
+// High round trip time alone is not a reason to wait. Older WebView2
+// versions express the same hint in seconds instead of milliseconds.
+export function tuneBuffer(peer,receiver,jitter,loss,concealed=0,gapMs=0,reserve=0) {
+  const modern = 'jitterBufferTarget' in receiver;
+  const current = (modern ? receiver.jitterBufferTarget : Math.round(receiver.playoutDelayHint * 1000)) || 0;
   const risk = Math.max(loss,concealed);
   const burst = gapMs >= 20;
-  const desired = current >= 100 && (burst || (jitter >= 35 && concealed >= 3)) ? 140 :
+  const target = current >= 100 && (burst || (jitter >= 35 && concealed >= 3)) ? 140 :
     burst || jitter>=35 || risk>=6 ? 100 : jitter>=15 || risk>=2 ? 55 : 0;
+  let desired = Math.max(reserve, target);
   // Keep a little more reserve for a second burst. After three clean
   // intervals keep easing down each poll until the browser takes over.
   if (desired < current) {
     peer.clean = jitter <= 5 && risk === 0 ? (peer.clean || 0) + 1 : 0;
     if (++peer.stable < 3 && peer.clean < 3) return;
-    receiver.jitterBufferTarget = current > 100 ? 100 :
-      current > 80 && peer.clean >= 3 ? 80 : current > 55 ? 55 : null;
+    const lower = current > 100 ? 100 : current > 80 && peer.clean >= 3 ? 80 : current > 55 ? 55 : 0;
+    desired = Math.max(desired, lower);
   } else {
     peer.clean = 0;
-    if (desired !== current) receiver.jitterBufferTarget = desired;
   }
   peer.stable = 0;
+  if (desired === current) return;
+  if (modern) receiver.jitterBufferTarget = desired || null;
+  else if ('playoutDelayHint' in receiver) receiver.playoutDelayHint = desired / 1000 || null;
 }
 
 // Keep counters from the same RTP interval. A decoder can hide a burst
@@ -161,10 +189,11 @@ export function audioWindow(peer,row) {
   const missing = fresh ? 0 : Math.max(0,lost-prev.lost);
   const total = fresh ? rx : rx-prev.rx+missing;
   if (total <= 0) return;
-  peer.interval = {ssrc,rx,lost,samples,voiced,events,timestamp};
+  peer.interval = {ssrc,rx,lost,samples,voiced,events,timestamp,
+    delay:row.jitterBufferDelay,emitted:row.jitterBufferEmittedCount,minimum:row.jitterBufferMinimumDelay};
   const lossPercent = Math.round(missing * 1000 / total) / 10;
   const jitterMs = Math.max(0, Math.round(jitter * 1000));
-  if ('jitterBufferTarget' in peer.receiver) {
+  if ('jitterBufferTarget' in peer.receiver || 'playoutDelayHint' in peer.receiver) {
     const missed = playoutLoss(peer,packetsDiscarded,total,lossPercent);
     const played = fresh ? 0 : samples-prev.samples;
     const hidden = fresh ? 0 : voiced-prev.voiced;
@@ -177,8 +206,12 @@ export function audioWindow(peer,row) {
       ? elapsed * concealed / (100 * count) : 0;
     // Keep diagnostics live on short startup and recovery probes without
     // holding extra delay for seconds based on a handful of packets.
-    try { if (total >= 20) tuneBuffer(peer,peer.receiver,jitterMs,missed,concealed,gapMs); }
-    catch { /* Preserve call statistics on receivers without a writable target. */ }
+    try {
+      if (total >= 20) {
+        const reserve = fresh ? 0 : burstReserve(peer.interval,prev,gapMs);
+        tuneBuffer(peer,peer.receiver,jitterMs,missed,concealed,gapMs,reserve);
+      }
+    } catch { /* Preserve call statistics on receivers without a writable target. */ }
   }
   return {lossPercent,jitterMs};
 }

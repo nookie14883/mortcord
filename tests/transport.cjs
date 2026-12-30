@@ -10,7 +10,11 @@ const hook = registerHooks({load(url,options,next) {
     export const codecAvailable=()=>true
     export function encodeVoice(ctx,stream,tick) {ctx.tick=tick;return {close(){}}}
     export function decodeVoice(ctx) {
-      return {push(data,seq){ctx.played.push(seq);ctx.blocks?.push(data[7])},close(){},reset(){}}
+      return {retryMs(){return ctx.retry?.() || 0},
+        push(data,seq){
+          if(this.retryMs()) {ctx.refused=true;return false}
+          ctx.played.push(seq);ctx.blocks?.push(data[7]);return true
+        },close(){},reset(){}}
     }`}
 }})
 const {createRelay,voiceKeys} = require('../web/relay.js')
@@ -130,7 +134,7 @@ async function congested(a,b,v4,change) {
 
 // Потеря запроса и потеря ответа выглядят одинаково для отправителя.
 // Уже доставленную часть пары нельзя проигрывать второй раз.
-async function lostPost(a,b,accepted) {
+async function lostPost(a,b,accepted,pressure) {
   const sender={}, receiver={played:[],blocks:[]}, frames=[]
   const stream={getAudioTracks:()=>[{enabled:true,readyState:'live'}]}
   const tx=createRelay({session:1,channel:1,privateKey:a.privateKey,context:sender,stream,
@@ -142,14 +146,32 @@ async function lostPost(a,b,accepted) {
   const rx=createRelay({session:2,channel:1,privateKey:b.privateKey,context:receiver,stream,
     exchange:async()=>({frames:frames.splice(0)}),onStatus(){}})
   await tx.add(2,b.publicKey,false,()=>true,assert.fail,true)
-  await rx.add(1,a.publicKey,false,()=>true,assert.fail,true)
+  const route=await rx.add(1,a.publicKey,false,()=>true,assert.fail,true)
+  // The repair block fits, but its neighbour needs the same 55 ms
+  // resequencing window to clear the playout queue.
+  if(pressure) receiver.retry=()=>receiver.played.length===2 ? 28 : 0
   for(let i=1;i<=3;i++) {
     advance(100)
     await sender.tick(block(i))
     await receiver.tick()
   }
-  assert.deepEqual(receiver.blocks,[1,2,3])
-  assert.deepEqual(receiver.played,[1,2,3])
+  if(pressure) {
+    assert.deepEqual(receiver.played,[1,2])
+    advance(27)
+    if(pressure==='mute') route.mute(true)
+    if(pressure==='drain') receiver.retry=null
+    advance(1)
+    if(pressure==='full') {
+      assert.deepEqual(receiver.played,[1,2])
+      advance(27)
+      assert.equal(receiver.refused,true,'Ожидание не должно продлеваться за 55 мс')
+    }
+    advance(100)
+  }
+  if(pressure!=='full') assert.ok(!receiver.refused)
+  const expected=pressure==='mute'||pressure==='full' ? [1,2] : [1,2,3]
+  assert.deepEqual(receiver.blocks,expected)
+  assert.deepEqual(receiver.played,expected)
   tx.close()
   rx.close()
 }
@@ -371,6 +393,7 @@ async function main() {
   await congested(a,b,true)
   for(const change of ['epoch','size','stale']) await congested(a,b,true,change)
   for(const accepted of [true,false]) await lostPost(a,b,accepted)
+  for(const pressure of ['drain','mute','full']) await lostPost(a,b,false,pressure)
   for(const change of [null,'mute','route','idle','denied']) await timeouts(a,b,frames,change)
   await stalled(a,b,frames)
   assert.equal(timers.size,0)

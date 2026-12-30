@@ -725,6 +725,39 @@ async function checkBuffer(page) {
       sample(40),sample(),sample(),sample(),sample(17),sample(17),sample(17)]
   })
   assert.deepEqual(recovery,[null,100,100,100,100,80,100,100,100,80,80,80,55])
+
+  const playout=await page.evaluate(async()=>{
+    const {audioWindow}=await import('/voice.js')
+    const run=(receiver,reset=false)=>{
+      const p={receiver},s={ssrc:7,packetsReceived:0,packetsLost:0,jitter:.001,timestamp:0,
+        totalSamplesReceived:0,concealedSamples:0,concealmentEvents:0,silentConcealedSamples:0,
+        jitterBufferEmittedCount:0,jitterBufferDelay:0,jitterBufferMinimumDelay:0}
+      function step(gap=0,delay=30,min=20) {
+        s.timestamp+=1500
+        s.packetsReceived+=75
+        s.totalSamplesReceived+=72000
+        s.jitterBufferEmittedCount+=72000
+        s.jitterBufferDelay+=72*delay
+        s.jitterBufferMinimumDelay+=72*min
+        if(gap) s.concealmentEvents++
+        s.concealedSamples+=gap*48
+        const report=audioWindow(p,s)
+        if(report.lossPercent!==0 || report.jitterMs!==1) throw Error('Изменились сетевые показатели')
+        return receiver.jitterBufferTarget ?? receiver.playoutDelayHint ?? null
+      }
+      const start=[step(),step(),step(75,80,60)]
+      if(reset) s.ssrc++
+      // A second stall raises the network minimum. The reserve prevented
+      // concealment, so keep it even while the reported jitter is 1 ms.
+      const next=[step(0,130),step(0,130),step(0,130,110),step(0,130),step(0,130),step(0,130)]
+      for(let i=0;i<10;i++) step()
+      return [...start,...next,step()]
+    }
+    return [run({jitterBufferTarget:null}),run({playoutDelayHint:null}),run({jitterBufferTarget:null},true)]
+  })
+  assert.deepEqual(playout[0],[null,null,130,130,130,130,130,130,130,null])
+  assert.deepEqual(playout[1],playout[0].map(n=>n&&n/1000))
+  assert.deepEqual(playout[2],[null,null,130,130,130,100,80,55,null,null])
 }
 
 async function checkUplink(page) {
